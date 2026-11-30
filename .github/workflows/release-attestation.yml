@@ -25,8 +25,20 @@ jobs:
       - name: Verify signed annotated tag
         id: verify_tag
         shell: bash
+        env:
+          # Set at repository scope for each release before pushing the tag.
+          RELEASE_ATTESTATION_TAG_OBJECT_SHA: ${{ vars.RELEASE_ATTESTATION_TAG_OBJECT_SHA }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
+          if ! jq -es 'length == 1 and (.[0].created == true)' "${GITHUB_EVENT_PATH}" > /dev/null; then
+            echo "Release attestation requires a push that creates the tag." >&2
+            exit 1
+          fi
+          if [[ ! "${RELEASE_ATTESTATION_TAG_OBJECT_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Set RELEASE_ATTESTATION_TAG_OBJECT_SHA to the approved annotated tag object ID in lowercase hex." >&2
+            exit 1
+          fi
           if [[ "${GITHUB_REF}" != refs/tags/* ]] || ! git check-ref-format "${GITHUB_REF}"; then
             echo "Release ref must be an exact tag ref." >&2
             exit 1
@@ -41,6 +53,10 @@ jobs:
             exit 1
           fi
           tag_sha="$(jq -r '.object.sha' <<<"${ref_json}")"
+          if [[ "${tag_sha}" != "${RELEASE_ATTESTATION_TAG_OBJECT_SHA}" ]]; then
+            echo "Release tag '${tag}' does not match the approved tag object ID." >&2
+            exit 1
+          fi
           tag_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_sha}")"
           if ! jq -e --arg tag "${tag}" --arg sha "${tag_sha}" '
             .sha == $sha and .tag == $tag and .object.type == "commit" and
