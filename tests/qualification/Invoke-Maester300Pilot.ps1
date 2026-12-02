@@ -118,8 +118,13 @@ try {
 
     # Discover the bundled assessment without executing tenant checks.
     $emptyPath = (New-Item -ItemType Directory -Path (Join-Path $temp.FullName 'catalog')).FullName
-    $catalog = Get-TypedResult @(Invoke-Maester @common -DryRun -Path $emptyPath)
-    if (-not $catalog.Selection.DryRun -or ($catalog.PassedCount + $catalog.FailedCount + $catalog.ErrorCount + $catalog.InvestigateCount) -ne 0) {
+    $catalogOutput = (New-Item -ItemType Directory -Path (Join-Path $temp.FullName 'catalog-output')).FullName
+    $catalog = Get-TypedResult @(Invoke-Maester @common -DryRun -Path $emptyPath -OutputFolder $catalogOutput)
+    if ($catalog.Selection.DryRun -isnot [bool] -or -not $catalog.Selection.DryRun) {
+        throw 'Expected catalog Selection.DryRun to be Boolean true.'
+    }
+    if (($catalog.PassedCount + $catalog.FailedCount + $catalog.ErrorCount + $catalog.InvestigateCount) -ne 0) {
+        throw 'Catalog dry run reported executed checks.'
     }
     if ($catalog.TotalCount -ne 914) { throw 'Unexpected bundled catalog inventory.' }
     foreach ($tag in 'Preview','LongRunning','AD') {
@@ -160,6 +165,10 @@ try {
         if ($xmlRoot.get_Name() -cne 'testsuites' -or [int]$xmlRoot.tests -ne ($result.TotalCount - $result.NotRunCount) -or
             [int]$xmlRoot.failures -ne 1 -or (Get-Item -LiteralPath $html).Length -eq 0) {
             throw "Unexpected JUnit or HTML for $mode."
+        }
+        $failedCases = $xmlRoot.SelectNodes('testsuite/testcase[failure]')
+        if ($failedCases.Count -ne 1 -or $failedCases[0].GetAttribute('name') -cnotlike 'Custom.ADO.9002:*') {
+            throw "Expected ADO.9002 to be the sole JUnit failure for $mode."
         }
         # JUnit projects both native exceptions as skipped. Classify from the
         # typed rows and retain JUnit only as a publisher compatibility check.
