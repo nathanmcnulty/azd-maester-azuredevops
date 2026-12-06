@@ -53,13 +53,13 @@ if (Get-Module Maester, Pester, Microsoft.Graph.Authentication) {
 $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $lock = Get-Content -LiteralPath (Join-Path $repo 'runtime-packages.lock.json') -Raw | ConvertFrom-Json
 $maesterPin = if ($VerifyRollback) {
-    $lock.packages | Where-Object name -CEQ 'Maester'
+    @{ name = 'Maester'; version = '2.2.0'; sha256 = '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C' }
 } else {
-    @{ name = 'Maester'; version = '3.0.0'; sha256 = '56803c2bfe4091dd25f9a3e2be5b946805ddc8794d08c24c9835b096ef663c10' }
+    $lock.packages | Where-Object name -CEQ 'Maester'
 }
-if ($VerifyRollback -and ($maesterPin.version -cne '2.2.0' -or
-    $maesterPin.sha256 -ine '8c8a9757771177bd89785262e6b38385cf5e5c19bb799e4399e77f6439ad699c')) {
-    throw 'Expected the main Maester 2.2.0 rollback pin.'
+if (-not $VerifyRollback -and ($null -eq $maesterPin -or $maesterPin.version -cne '3.0.0' -or
+    $maesterPin.sha256 -ine '56803c2bfe4091dd25f9a3e2be5b946805ddc8794d08c24c9835b096ef663c10')) {
+    throw 'Expected the repository runtime lock to pin Maester 3.0.0.'
 }
 $dependencies = @($lock.packages | Where-Object name -In 'Microsoft.Graph.Authentication','Pester')
 $packages = $dependencies + @($maesterPin)

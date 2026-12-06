@@ -17,6 +17,9 @@ Describe 'Azure DevOps runtime package integrity' {
       $package.version | Should -Match '^\d+(\.\d+){1,3}$'
       $package.sha256 | Should -Match '^[A-F0-9]{64}$'
     }
+    $maester = $lock.packages | Where-Object name -EQ 'Maester'
+    $maester.version | Should -Be '3.0.0'
+    $maester.sha256 | Should -Be '56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10'
   }
 
   It 'rejects changed package bytes before extracting the module' {
@@ -43,15 +46,27 @@ Describe 'Azure DevOps runtime package integrity' {
     Test-Path -LiteralPath (Join-Path $tampered 'Example') | Should -BeFalse
   }
 
-  It 'ships the installer and lock with the pipeline runner using workload identity' {
+  It 'ships the installer, evidence gate, and lock with the pipeline runner using workload identity' {
     $setup = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts/Setup-PostDeploy.ps1') -Raw
     $runner = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts/Invoke-MaesterAzureDevOpsRun.ps1') -Raw
     $pipeline = Get-Content -LiteralPath (Join-Path $repoRoot 'pipelines/template-maester.yml') -Raw
+    $setup | Should -Match "Path = 'scripts/Maester.AssessmentEvidence.psm1'"
     $setup | Should -Match "Path = 'scripts/Install-LockedModules.ps1'"
     $setup | Should -Match "Path = 'runtime-packages.lock.json'"
     $runner | Should -Match 'Install-LockedModules.ps1'
+    $runner | Should -Match 'Maester.AssessmentEvidence.psm1'
     $runner | Should -Match '-FederatedToken \$env:idToken'
     $pipeline | Should -Match 'AzureCLI@2'
     $pipeline | Should -Match 'addSpnToEnvironment: true'
+    $pipeline | Should -Match 'testResultsFormat: JUnit'
+    $pipeline | Should -Match "\[version\]'7\.4'"
+
+    $permissions = Get-Content -LiteralPath (Join-Path $repoRoot 'azd-permissions.json') -Raw | ConvertFrom-Json
+    $setupEvidence = @($permissions.requirements.evidence | Where-Object { $_.path -eq 'scripts/Setup-PostDeploy.ps1' })
+    $setupEvidence.Count | Should -BeGreaterThan 0
+    $actualSetupHash = (Get-FileHash -LiteralPath (Join-Path $repoRoot 'scripts/Setup-PostDeploy.ps1') -Algorithm SHA256).Hash.ToLowerInvariant()
+    foreach ($entry in $setupEvidence) {
+      $entry.sha256 | Should -Be $actualSetupHash
+    }
   }
 }

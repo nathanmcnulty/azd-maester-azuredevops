@@ -1,7 +1,10 @@
 # Maester 3.0.0 offline qualification for Azure DevOps
 
-Keep the deployed default at Maester **2.2.0**. This pilot runs independently
-from the pipeline, generated source, setup, and production package lock.
+This branch promotes the deployed default in `runtime-packages.lock.json` to
+Maester **3.0.0** while keeping the offline pilot and explicit Maester **2.2.0**
+rollback verification independently runnable. See
+[`docs/maester-300-lab-acceptance.md`](maester-300-lab-acceptance.md) for the
+required live-lab acceptance and rollback procedure.
 
 ## Reproduce locally
 

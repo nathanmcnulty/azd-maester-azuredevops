@@ -17,7 +17,7 @@ After `azd init -t nathanmcnulty/azd-maester-azuredevops`, run from the template
 
 ## Versioning and shared components
 
-This template uses the stable Maester module `2.2.0`. Shared azd hooks,
+This template uses the stable Maester module `3.0.0` (SHA-256 pinned in `runtime-packages.lock.json`) with JUnit test publication and a typed assessment evidence gate (`scripts/Maester.AssessmentEvidence.psm1`). Shared azd hooks,
 permission setup, and the optional report web app are vendored from
 `nathanmcnulty/azd-reference` and recorded in `azd-components.lock.json`.
 
@@ -101,6 +101,7 @@ only a repository created by the current environment is removed.
 - azd hooks: `scripts/Run-AzdPreUp.ps1`, `scripts/Run-AzdPreProvision.ps1`, `scripts/Run-AzdPostProvision.ps1`, `scripts/Run-AzdPreDown.ps1`
 - Core provisioning: `scripts/Setup-PostDeploy.ps1`
 - Pipeline runtime script (committed to Azure Repos): `scripts/Invoke-MaesterAzureDevOpsRun.ps1`
+- Assessment evidence gate (committed to Azure Repos): `scripts/Maester.AssessmentEvidence.psm1`
 - Pipeline validation: `scripts/Invoke-PipelineValidation.ps1`
 
 ## Reference docs
