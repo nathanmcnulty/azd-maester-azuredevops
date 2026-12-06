@@ -10,6 +10,48 @@ param(
   [string]$PipelineName,
 
   [Parameter(Mandatory = $false)]
+  [int]$ExpectedPipelineId = 0,
+
+  [Parameter(Mandatory = $false)]
+  [string]$ExpectedRepositoryId = '',
+
+  [Parameter(Mandatory = $false)]
+  [string]$ExpectedYamlPath = '',
+
+  [Parameter(Mandatory = $false)]
+  [string]$ExpectedCommitSha = '',
+
+  [Parameter(Mandatory = $false)]
+  [Collections.IDictionary]$ExpectedSource = $null,
+
+  [Parameter(Mandatory = $false)]
+  [string]$ExpectedTenantId = '',
+
+  [Parameter(Mandatory = $false)]
+  [string]$ExpectedClientId = '',
+
+  [Parameter(Mandatory = $false)]
+  [string]$ExpectedSubscriptionId = '',
+
+  [Parameter(Mandatory = $false)]
+  [string[]]$ExpectedWorkloads = @('Graph'),
+
+  [Parameter(Mandatory = $false)]
+  [bool]$ExpectStorage = $true,
+
+  [Parameter(Mandatory = $false)]
+  [bool]$ExpectWebApp = $false,
+
+  [Parameter(Mandatory = $false)]
+  [bool]$ExpectMail = $false,
+
+  [Parameter(Mandatory = $false)]
+  [string]$StorageAccountName = '',
+
+  [Parameter(Mandatory = $false)]
+  [datetimeoffset]$NotBefore = ([datetimeoffset]::UtcNow.AddMinutes(-5)),
+
+  [Parameter(Mandatory = $false)]
   [string]$Branch = 'main',
 
   [Parameter(Mandatory = $false)]
@@ -27,6 +69,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'PipelineValidation.Core.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'Maester.AssessmentEvidence.psm1') -Force
 
 function ConvertTo-PlainTextToken {
   param(
@@ -176,8 +219,29 @@ if (-not $pipeline) {
   throw "Pipeline '$PipelineName' was not found in project '$AdoProject'."
 }
 
-$run = Start-ADOPSPipeline -Project $AdoProject -Name $PipelineName -Branch $Branch -Organization $AdoOrganization
 $pipelineId = [string](Get-OptionalPropertyValue -InputObject $pipeline -PropertyName 'id')
+if ([string]::IsNullOrWhiteSpace($pipelineId)) {
+  throw "Pipeline '$PipelineName' did not return a pipeline id."
+}
+if ($ExpectedPipelineId -gt 0 -and $pipelineId -cne ([string]$ExpectedPipelineId)) {
+  throw "Pipeline '$PipelineName' resolved to id '$pipelineId', expected '$ExpectedPipelineId'."
+}
+
+$projectEncoded = [System.Uri]::EscapeDataString($AdoProject)
+$definitionUri = "https://dev.azure.com/$AdoOrganization/$projectEncoded/_apis/pipelines/$($pipelineId)?api-version=7.1"
+$definition = Invoke-ADOPSRestMethod -Method GET -Uri $definitionUri
+$null = Assert-PipelineDefinitionBinding `
+  -Definition $definition `
+  -ExpectedPipelineId $pipelineId `
+  -ExpectedRepositoryId $ExpectedRepositoryId `
+  -ExpectedYamlPath $ExpectedYamlPath
+
+$runStartedAt = [datetimeoffset]::UtcNow
+if ($runStartedAt -lt $NotBefore) {
+  $NotBefore = $runStartedAt
+}
+
+$run = Start-ADOPSPipeline -Project $AdoProject -Name $PipelineName -Branch $Branch -Organization $AdoOrganization
 $runId = [string](Get-OptionalPropertyValue -InputObject $run -PropertyName 'id')
 if (-not $runId) {
   throw "Pipeline '$PipelineName' was started but run id could not be determined."
@@ -195,7 +259,7 @@ $runUrl = $null
 $lastStatusMessage = $null
 $notStartedSince = $null
 
-$runDetailsUri = "https://dev.azure.com/$AdoOrganization/$AdoProject/_apis/pipelines/$pipelineId/runs/$($runId)?api-version=7.1-preview.1"
+$runDetailsUri = "https://dev.azure.com/$AdoOrganization/$projectEncoded/_apis/pipelines/$pipelineId/runs/$($runId)?api-version=7.1-preview.1"
 while ((Get-Date) -lt $deadline) {
   $runDetails = Invoke-ADOPSRestMethod -Method GET -Uri $runDetailsUri
   $detailsState = [string](Get-OptionalPropertyValue -InputObject $runDetails -PropertyName 'state')
@@ -233,7 +297,7 @@ while ((Get-Date) -lt $deadline) {
     }
     $notStartedMinutes = [int]([Math]::Floor(((Get-Date) - $notStartedSince).TotalMinutes))
     if ($notStartedMinutes -ge 3) {
-      $pipelinesUrl = "https://dev.azure.com/$AdoOrganization/$AdoProject/_build"
+      $pipelinesUrl = "https://dev.azure.com/$AdoOrganization/$projectEncoded/_build"
       Write-Warning ("Pipeline run has been queued for $notStartedMinutes minute(s) without starting. " +
         "This may indicate all parallel jobs are in use by other in-progress runs. " +
         "Check for stuck in-progress pipeline runs across your ADO organization and cancel them to free a parallel job slot.")
@@ -265,44 +329,147 @@ if ([string]::IsNullOrWhiteSpace($runResult)) {
   $runResult = 'unknown'
 }
 
-$validationPassed = $false
-if ($runResult -eq 'succeeded') {
-  $validationPassed = $true
-}
-elseif ($runResult -eq 'failed') {
-  $isExpectedFailure = Test-ExpectedMaesterFinding -Organization $AdoOrganization -Project $AdoProject -RunId $runId
-  if ($isExpectedFailure) {
-    Write-Warning "Pipeline run '$runId' completed with result 'failed' because Maester reported test findings. Treating this as successful validation."
-    $validationPassed = $true
-  }
-  else {
-    if ($runUrl) {
-      throw "Pipeline run '$runId' completed with result '$runResult'. Details: $runUrl"
-    }
-    throw "Pipeline run '$runId' completed with result '$runResult'."
-  }
-}
-else {
+if ($runResult -notin @('succeeded', 'failed')) {
   if ($runUrl) {
     throw "Pipeline run '$runId' completed with result '$runResult'. Details: $runUrl"
   }
   throw "Pipeline run '$runId' completed with result '$runResult'."
 }
 
-Write-Host "Pipeline validation completed successfully. Run id: $runId"
+# Verify build identity, repository, branch, and exact generated commit SHA.
+$buildUri = "https://dev.azure.com/$AdoOrganization/$projectEncoded/_apis/build/builds/$runId"
+$build = Invoke-ADOPSRestMethod -Method GET -Uri "$buildUri`?api-version=7.1"
+$boundBuild = Assert-PipelineBuildBinding `
+  -Build $build `
+  -ExpectedRunId $runId `
+  -ExpectedPipelineId $pipelineId `
+  -ExpectedRepositoryId $ExpectedRepositoryId `
+  -ExpectedCommitSha $ExpectedCommitSha `
+  -ExpectedBranch $Branch
+
+# Download and verify the staged TestResults artifact and Maester 3.0.0 receipt.
+$artifactInfo = Invoke-ADOPSRestMethod -Method GET -Uri "$buildUri/artifacts?artifactName=TestResults&api-version=7.1"
+$artifactResource = Get-OptionalPropertyValue -InputObject $artifactInfo -PropertyName 'resource'
+$downloadUrl = [string](Get-OptionalPropertyValue -InputObject $artifactResource -PropertyName 'downloadUrl')
+if ([string]::IsNullOrWhiteSpace($downloadUrl)) {
+  throw "Build '$runId' did not publish a downloadable 'TestResults' artifact."
+}
+
+$tempArtifactDir = Join-Path ([IO.Path]::GetTempPath()) ("maester-ado-artifact-" + [guid]::NewGuid().ToString('N'))
+$artifactZipPath = Join-Path $tempArtifactDir 'TestResults.zip'
+$artifactExtractDir = Join-Path $tempArtifactDir 'extracted'
+New-Item -ItemType Directory -Path $artifactExtractDir -Force | Out-Null
+
+$receipt = $null
+$testIngestion = $null
+try {
+  $downloadHeaders = @{ Authorization = "Bearer $devOpsToken" }
+  Invoke-WebRequest -Method GET -Uri $downloadUrl -Headers $downloadHeaders -OutFile $artifactZipPath -ErrorAction Stop | Out-Null
+  Expand-Archive -LiteralPath $artifactZipPath -DestinationPath $artifactExtractDir -Force
+
+  $artifactRoot = Join-Path $artifactExtractDir 'TestResults'
+  if (-not (Test-Path -LiteralPath $artifactRoot -PathType Container)) {
+    $artifactRoot = $artifactExtractDir
+  }
+
+  $receiptPath = Join-Path $artifactRoot 'assessment-evidence.json'
+  if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) {
+    throw "Downloaded 'TestResults' artifact for build '$runId' is missing 'assessment-evidence.json'."
+  }
+
+  $receiptJson = Get-Content -LiteralPath $receiptPath -Raw -ErrorAction Stop
+  $receipt = Assert-MaesterAdoValidationReceipt `
+    -Json $receiptJson `
+    -ExpectedBuildId $runId `
+    -ExpectedPipelineId $pipelineId `
+    -ExpectedRepositoryId $boundBuild.RepositoryId `
+    -ExpectedCommitSha $boundBuild.SourceCommitSha `
+    -ExpectedTenantId $ExpectedTenantId `
+    -ExpectedClientId $ExpectedClientId `
+    -ExpectedSubscriptionId $ExpectedSubscriptionId `
+    -ExpectedSource $ExpectedSource `
+    -ExpectedWorkloads $ExpectedWorkloads `
+    -ExpectStorage $ExpectStorage `
+    -ExpectWebApp $ExpectWebApp `
+    -ExpectMail $ExpectMail `
+    -NotBefore $NotBefore
+
+  $null = Assert-StagedArtifactContents -ArtifactDirectory $artifactRoot -Receipt $receipt
+
+  if ($runResult -eq 'failed') {
+    $isExpectedFailure = Test-ExpectedMaesterFinding `
+      -Organization $AdoOrganization `
+      -Project $AdoProject `
+      -RunId $runId `
+      -ExpectedFailedCount ([int]$receipt.Assessment.Counts.FailedCount)
+    if (-not $isExpectedFailure) {
+      if ($runUrl) {
+        throw "Pipeline run '$runId' completed with result '$runResult' and failed expected-finding classification. Details: $runUrl"
+      }
+      throw "Pipeline run '$runId' completed with result '$runResult' and failed expected-finding classification."
+    }
+    Write-Warning "Pipeline run '$runId' completed with result 'failed' because Maester reported $($receipt.Assessment.Counts.FailedCount) policy finding(s). Verified receipt and artifact; treating as successful validation."
+  }
+
+  # Verify Azure DevOps Test Management ingested the JUnit results for this exact build.
+  $testRunsResponse = Invoke-ADOPSRestMethod -Method GET -Uri "https://dev.azure.com/$AdoOrganization/$projectEncoded/_apis/test/runs?buildIds=$runId&includeRunDetails=true&api-version=7.1"
+  $testRuns = @(Get-OptionalPropertyValue -InputObject $testRunsResponse -PropertyName 'value')
+  $testIngestion = Assert-BuildTestRunIngestion `
+    -TestRuns $testRuns `
+    -ExpectedTotalTests ([int]$receipt.Assessment.JunitTests) `
+    -ExpectedFailedTests ([int]$receipt.Assessment.JunitFailures)
+
+  # Verify configured Azure Storage blob locations match the verified receipt digests.
+  if ($ExpectStorage -and -not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
+    Import-Module Az.Storage -Force -ErrorAction Stop
+    $storageContext = New-AzStorageContext -StorageAccountName $StorageAccountName -UseConnectedAccount
+    $archiveBlobName = [string]$receipt.Publication.ArchiveBlob
+    $downloadedArchivePath = Join-Path $tempArtifactDir 'blob-archive.html.gz'
+    $downloadedLatestPath = Join-Path $tempArtifactDir 'blob-latest.html'
+
+    Get-AzStorageBlobContent -Container 'archive' -Blob $archiveBlobName -Destination $downloadedArchivePath -Context $storageContext -Force -ErrorAction Stop | Out-Null
+    $archiveBlobBytes = [IO.File]::ReadAllBytes($downloadedArchivePath)
+    $archiveBlobSha = Get-BytesSha256Hex -Bytes $archiveBlobBytes
+    if ($archiveBlobSha -cne [string]$receipt.Assessment.ArchiveGzipSha256) {
+      throw "validation.storageArchiveMismatch: Storage blob 'archive/$archiveBlobName' SHA-256 '$archiveBlobSha' disagreed with receipt '$($receipt.Assessment.ArchiveGzipSha256)'."
+    }
+    $archiveDecompressedSha = Get-BytesSha256Hex -Bytes (Expand-GzipBytes -CompressedBytes $archiveBlobBytes)
+    if ($archiveDecompressedSha -cne [string]$receipt.Assessment.ReportSha256) {
+      throw "validation.storageArchiveContentMismatch: Decompressed storage blob 'archive/$archiveBlobName' SHA-256 '$archiveDecompressedSha' disagreed with receipt '$($receipt.Assessment.ReportSha256)'."
+    }
+
+    Get-AzStorageBlobContent -Container 'latest' -Blob 'latest.html' -Destination $downloadedLatestPath -Context $storageContext -Force -ErrorAction Stop | Out-Null
+    $latestBlobSha = Get-BytesSha256Hex -Bytes ([IO.File]::ReadAllBytes($downloadedLatestPath))
+    if ($latestBlobSha -cne [string]$receipt.Assessment.ReportSha256) {
+      throw "validation.storageLatestMismatch: Storage blob 'latest/latest.html' SHA-256 '$latestBlobSha' disagreed with receipt '$($receipt.Assessment.ReportSha256)'."
+    }
+  }
+}
+finally {
+  if (Test-Path -LiteralPath $tempArtifactDir) {
+    Remove-Item -LiteralPath $tempArtifactDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
+Write-Host "Pipeline validation completed successfully. Run id: $runId (commit $($boundBuild.SourceCommitSha), ingested $($testIngestion.IngestedTotalTests) JUnit test(s))"
 if ($runUrl) {
   Write-Host "Run URL: $runUrl"
 }
 
 $result = [pscustomobject]@{
-  ValidationPassed = $validationPassed
-  PipelineName     = $PipelineName
-  PipelineId       = $pipelineId
-  RunId            = $runId
-  FinalState       = $runState
-  FinalResult      = $runResult
-  RunUrl           = $runUrl
-  CompletedAt      = (Get-Date).ToString('o')
+  ValidationPassed   = $true
+  PipelineName       = $PipelineName
+  PipelineId         = $pipelineId
+  RepositoryId       = $boundBuild.RepositoryId
+  SourceCommitSha    = $boundBuild.SourceCommitSha
+  RunId              = $runId
+  FinalState         = $runState
+  FinalResult        = $runResult
+  RunUrl             = $runUrl
+  ReportSha256       = [string]$receipt.Assessment.ReportSha256
+  ArchiveBlob        = [string]$receipt.Publication.ArchiveBlob
+  IngestedJunitTests = $testIngestion.IngestedTotalTests
+  CompletedAt        = (Get-Date).ToString('o')
 }
 
 if ($PassThru) {

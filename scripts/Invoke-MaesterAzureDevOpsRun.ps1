@@ -34,6 +34,9 @@ param(
   [string]$MailRecipient = '',
 
   [Parameter(Mandatory = $false)]
+  [string]$MailSender = '',
+
+  [Parameter(Mandatory = $false)]
   [string]$FailOnTestFailures = 'false'
 )
 
@@ -100,13 +103,13 @@ function Get-JwtTokenSummary {
   $dotCount = ([regex]::Matches($tokenText, '\.')).Count
   if ($dotCount -lt 2) {
     return [pscustomobject]@{
-      AppId  = ''
-      Tid    = ''
-      Aud    = ''
-      IdType = ''
-      HasScp = $false
-      IsJwt  = $false
-      Length = $tokenText.Length
+      AppId    = ''
+      Tid      = ''
+      Aud      = ''
+      IdType   = ''
+      HasScp   = $false
+      IsJwt    = $false
+      Length   = $tokenText.Length
       DotCount = $dotCount
     }
   }
@@ -122,75 +125,79 @@ function Get-JwtTokenSummary {
       }
     }
 
-    $appidClaim = ''
-    if ($claimMap.ContainsKey('appid')) {
-      $appidClaim = [string]$claimMap['appid']
-    }
-
-    $tidClaim = ''
-    if ($claimMap.ContainsKey('tid')) {
-      $tidClaim = [string]$claimMap['tid']
-    }
-
-    $idtypClaim = ''
-    if ($claimMap.ContainsKey('idtyp')) {
-      $idtypClaim = [string]$claimMap['idtyp']
-    }
-
+    $appidClaim = if ($claimMap.ContainsKey('appid')) { [string]$claimMap['appid'] } else { '' }
+    $tidClaim = if ($claimMap.ContainsKey('tid')) { [string]$claimMap['tid'] } else { '' }
+    $idtypClaim = if ($claimMap.ContainsKey('idtyp')) { [string]$claimMap['idtyp'] } else { '' }
     $hasScpClaim = $claimMap.ContainsKey('scp') -and -not [string]::IsNullOrWhiteSpace([string]$claimMap['scp'])
 
     return [pscustomobject]@{
-      AppId  = $appidClaim
-      Tid    = $tidClaim
-      Aud    = [string]$jwt.Audiences -join ','
-      IdType = $idtypClaim
-      HasScp = $hasScpClaim
-      IsJwt  = $true
-      Length = $tokenText.Length
+      AppId    = $appidClaim
+      Tid      = $tidClaim
+      Aud      = [string]$jwt.Audiences -join ','
+      IdType   = $idtypClaim
+      HasScp   = $hasScpClaim
+      IsJwt    = $true
+      Length   = $tokenText.Length
       DotCount = $dotCount
     }
   }
   catch {
     return [pscustomobject]@{
-      AppId  = ''
-      Tid    = ''
-      Aud    = ''
-      IdType = ''
-      HasScp = $false
-      IsJwt  = $false
-      Length = $tokenText.Length
+      AppId    = ''
+      Tid      = ''
+      Aud      = ''
+      IdType   = ''
+      HasScp   = $false
+      IsJwt    = $false
+      Length   = $tokenText.Length
       DotCount = $dotCount
     }
   }
 }
 
-function Compress-FileToGzip {
+function Compress-BytesToGzip {
   param(
     [Parameter(Mandatory = $true)]
-    [string]$InputFilePath,
-
-    [Parameter(Mandatory = $true)]
-    [string]$OutputFilePath
+    [byte[]]$InputBytes
   )
 
-  $inputBytes = [System.IO.File]::ReadAllBytes($InputFilePath)
-  $outputDirectory = Split-Path -Path $OutputFilePath -Parent
-  if (-not (Test-Path -Path $outputDirectory)) {
-    New-Item -Path $outputDirectory -ItemType Directory -Force | Out-Null
-  }
-
-  $outStream = [System.IO.File]::Open($OutputFilePath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write)
+  $memStream = [System.IO.MemoryStream]::new()
   try {
-    $gzipStream = New-Object System.IO.Compression.GzipStream($outStream, [System.IO.Compression.CompressionMode]::Compress)
+    $gzipStream = [System.IO.Compression.GzipStream]::new($memStream, [System.IO.Compression.CompressionMode]::Compress, $true)
     try {
-      $gzipStream.Write($inputBytes, 0, $inputBytes.Length)
+      $gzipStream.Write($InputBytes, 0, $InputBytes.Length)
     }
     finally {
       $gzipStream.Dispose()
     }
+    return ,$memStream.ToArray()
   }
   finally {
-    $outStream.Dispose()
+    $memStream.Dispose()
+  }
+}
+
+function Assert-PrivateStorageContainer {
+  param(
+    [Parameter(Mandatory = $true)]
+    $StorageContext,
+
+    [Parameter(Mandatory = $true)]
+    [string]$ContainerName
+  )
+
+  $container = Get-AzStorageContainer -Name $ContainerName -Context $StorageContext -ErrorAction Stop
+  $publicAccess = $null
+  if ($container.PSObject.Properties['PublicAccess'] -and $null -ne $container.PublicAccess) {
+    $publicAccess = [string]$container.PublicAccess
+  }
+  elseif ($container.PSObject.Properties['CloudBlobContainer'] -and $container.CloudBlobContainer -and
+      $container.CloudBlobContainer.Properties -and $null -ne $container.CloudBlobContainer.Properties.PublicAccess) {
+    $publicAccess = [string]$container.CloudBlobContainer.Properties.PublicAccess
+  }
+
+  if (-not [string]::IsNullOrWhiteSpace($publicAccess) -and $publicAccess -ine 'Off' -and $publicAccess -ine 'None') {
+    throw "assessment.storageContainerNotPrivate: Container '$ContainerName' has PublicAccess='$publicAccess'. Refusing to publish private assessment reports."
   }
 }
 
@@ -203,10 +210,25 @@ Import-Module (Join-Path -Path $PSScriptRoot -ChildPath 'Maester.AssessmentEvide
 
 $includeExchangeBool = ConvertTo-Bool -Value $IncludeExchange
 $includeTeamsBool = ConvertTo-Bool -Value $IncludeTeams
+$includeAzureBool = ConvertTo-Bool -Value $IncludeAzure
 $includeWebAppBool = ConvertTo-Bool -Value $IncludeWebApp
 $failOnTestFailuresBool = ConvertTo-Bool -Value $FailOnTestFailures
 $mailRecipientTrimmed = if ([string]::IsNullOrWhiteSpace($MailRecipient)) { '' } else { $MailRecipient.Trim() }
+$mailSenderTrimmed = if ([string]::IsNullOrWhiteSpace($MailSender)) { '' } else { $MailSender.Trim() }
 $includeMailSendBool = -not [string]::IsNullOrWhiteSpace($mailRecipientTrimmed)
+
+if ($includeMailSendBool -and [string]::IsNullOrWhiteSpace($mailSenderTrimmed)) {
+  throw 'assessment.mailSenderRequired: MailSender must be explicitly configured when MailRecipient is set.'
+}
+if ($includeWebAppBool -and ([string]::IsNullOrWhiteSpace($WebAppName) -or [string]::IsNullOrWhiteSpace($WebAppResourceGroup))) {
+  throw 'assessment.webAppDestinationRequired'
+}
+
+$workingDirectory = Get-Location
+$stagedArtifactFolder = Join-Path -Path $workingDirectory -ChildPath 'published-results'
+if (Test-Path -LiteralPath $stagedArtifactFolder) {
+  Remove-Item -LiteralPath $stagedArtifactFolder -Recurse -Force
+}
 
 Write-Host 'Installing hash-verified PowerShell modules...'
 $lockPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'runtime-packages.lock.json'
@@ -261,7 +283,13 @@ if ([string]::IsNullOrWhiteSpace($SubscriptionId) -or $serviceSubscriptionId -in
 Connect-AzAccount -ServicePrincipal -ApplicationId $env:servicePrincipalId -Tenant $env:tenantId `
   -FederatedToken $env:idToken -Subscription $serviceSubscriptionId -ErrorAction Stop | Out-Null
 
-$azCtx = Get-AzContext -ErrorAction SilentlyContinue
+$azCtx = Get-AzContext -ErrorAction Stop
+if ($includeAzureBool) {
+  if (-not $azCtx -or -not $azCtx.Subscription -or $azCtx.Subscription.Id -ine $SubscriptionId -or
+      -not $azCtx.Tenant -or $azCtx.Tenant.Id -ine $TenantId) {
+    throw 'Azure context does not match the configured Maester tenant and subscription while IncludeAzure=true.'
+  }
+}
 if ($azCtx -and $azCtx.Subscription) {
   Update-AzConfig -DefaultSubscriptionForLogin $azCtx.Subscription.Id -WarningAction SilentlyContinue | Out-Null
 }
@@ -269,7 +297,7 @@ if ($azCtx -and $azCtx.Subscription) {
 Write-Host 'Acquiring Microsoft Graph token and connecting...'
 $graphAccessToken = Get-AzAccessTokenPlainText -ResourceUrl 'https://graph.microsoft.com' -Tenant $TenantId
 $graphSecureToken = ConvertTo-SecureString -String $graphAccessToken -AsPlainText -Force
-Connect-MgGraph -AccessToken $graphSecureToken -NoWelcome
+Connect-MgGraph -AccessToken $graphSecureToken -NoWelcome -ErrorAction Stop
 
 $capabilityEvidence = Get-MaesterRuntimeCapabilities `
   -Context (Get-MgContext) `
@@ -281,28 +309,25 @@ if ($includeExchangeBool) {
   $outlookToken = Get-AzAccessTokenPlainText -ResourceUrl 'https://outlook.office365.com' -Tenant $TenantId
 
   $exoOrganization = $null
-  try {
-    $domainsResponse = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/domains?$select=id,isInitial'
-    if ($domainsResponse -and $domainsResponse.value) {
-      $initialDomain = @($domainsResponse.value | Where-Object { $_.isInitial -eq $true }) | Select-Object -First 1
-      if ($initialDomain -and $initialDomain.id) {
-        $exoOrganization = $initialDomain.id
-      }
+  $domainsResponse = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/domains?$select=id,isInitial' -ErrorAction Stop
+  if ($domainsResponse -and $domainsResponse.value) {
+    $initialDomain = @($domainsResponse.value | Where-Object { $_.isInitial -eq $true }) | Select-Object -First 1
+    if ($initialDomain -and $initialDomain.id) {
+      $exoOrganization = $initialDomain.id
     }
-  }
-  catch {
-    Write-Warning ("Could not resolve tenant initial domain for Exchange. Error: {0}" -f $_.Exception.Message)
   }
 
   $exoBaseArgs = @{
     AccessToken = $outlookToken
     ShowBanner  = $false
+    ErrorAction = 'Stop'
   }
   if (-not [string]::IsNullOrWhiteSpace($ClientId)) {
     $exoBaseArgs['AppId'] = $ClientId
   }
 
   $exoConnected = $false
+  $exoLastError = ''
   $exoMaxAttempts = 3
   $exoRetryDelay = 20
   for ($exoAttempt = 1; $exoAttempt -le $exoMaxAttempts; $exoAttempt++) {
@@ -333,165 +358,161 @@ if ($includeExchangeBool) {
       }
     }
     catch {
+      $exoLastError = $_.Exception.Message
       if ($exoAttempt -lt $exoMaxAttempts) {
-        Write-Warning ("Exchange Online connection attempt {0}/{1} failed: {2}. Retrying in {3}s..." -f $exoAttempt, $exoMaxAttempts, $_.Exception.Message, $exoRetryDelay)
+        Write-Warning ("Exchange Online connection attempt {0}/{1} failed: {2}. Retrying in {3}s..." -f $exoAttempt, $exoMaxAttempts, $exoLastError, $exoRetryDelay)
         Start-Sleep -Seconds $exoRetryDelay
         $exoRetryDelay = [Math]::Min($exoRetryDelay * 2, 120)
-      }
-      else {
-        Write-Warning ("Exchange Online connection failed after {0} attempts. Exchange-related tests may be skipped. Last error: {1}" -f $exoMaxAttempts, $_.Exception.Message)
       }
     }
   }
 
-  if ($exoConnected) {
-    try {
-      $ippsConnectArgs = @{
-        AccessToken = $outlookToken
-        ShowBanner  = $false
-      }
-      if (-not [string]::IsNullOrWhiteSpace($ClientId)) {
-        $ippsConnectArgs['AppId'] = $ClientId
-      }
-      if ($exoOrganization) {
-        $ippsConnectArgs['Organization'] = $exoOrganization
-      }
-      Connect-IPPSSession @ippsConnectArgs | Out-Null
+  if (-not $exoConnected) {
+    throw "Exchange Online connection failed after $exoMaxAttempts attempts while IncludeExchange=true. Last error: $exoLastError"
+  }
 
-      Write-Host 'Security & Compliance (IPPS) connection established.'
-    }
-    catch {
-      Write-Warning ("Security & Compliance (IPPS) connection failed. Compliance-related tests may be skipped. Error: {0}" -f $_.Exception.Message)
-    }
+  $ippsConnectArgs = @{
+    AccessToken = $outlookToken
+    ShowBanner  = $false
+    ErrorAction = 'Stop'
+  }
+  if (-not [string]::IsNullOrWhiteSpace($ClientId)) {
+    $ippsConnectArgs['AppId'] = $ClientId
+  }
+  if ($exoOrganization) {
+    $ippsConnectArgs['Organization'] = $exoOrganization
+  }
+  try {
+    Connect-IPPSSession @ippsConnectArgs | Out-Null
+    Write-Host 'Security & Compliance (IPPS) connection established.'
+  }
+  catch {
+    throw "Security & Compliance (IPPS) connection failed while IncludeExchange=true. Error: $($_.Exception.Message)"
   }
 }
 
 if ($includeTeamsBool) {
   Write-Host 'Connecting to Microsoft Teams with workload identity tokens...'
+  $teamsToken = Get-AzAccessTokenPlainText -ResourceUrl '48ac35b8-9aa8-4d74-927d-1f4a14a0b239' -Tenant $TenantId
+
+  $graphTokenSummary = Get-JwtTokenSummary -Token $graphAccessToken
+  $teamsTokenSummary = Get-JwtTokenSummary -Token $teamsToken
+  Write-Host ("Teams token summary: Graph(idtyp={0}, appid={1}, aud={2}); Teams(idtyp={3}, appid={4}, aud={5})" -f $graphTokenSummary.IdType, $graphTokenSummary.AppId, $graphTokenSummary.Aud, $teamsTokenSummary.IdType, $teamsTokenSummary.AppId, $teamsTokenSummary.Aud)
+
+  if (-not [string]::IsNullOrWhiteSpace($ClientId)) {
+    if (-not [string]::IsNullOrWhiteSpace($graphTokenSummary.AppId) -and $graphTokenSummary.AppId -ine $ClientId) {
+      throw ("Graph access token appid '{0}' does not match expected workload identity client id '{1}'." -f $graphTokenSummary.AppId, $ClientId)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($teamsTokenSummary.AppId) -and $teamsTokenSummary.AppId -ine $ClientId) {
+      throw ("Teams access token appid '{0}' does not match expected workload identity client id '{1}'." -f $teamsTokenSummary.AppId, $ClientId)
+    }
+  }
+
+  $tokenAttempts = @(
+    [pscustomobject]@{
+      Name   = 'graph-resource-url'
+      Tokens = @($graphAccessToken, $teamsToken)
+    }
+  )
+
   try {
-    $teamsToken = Get-AzAccessTokenPlainText -ResourceUrl '48ac35b8-9aa8-4d74-927d-1f4a14a0b239' -Tenant $TenantId
-
-    $graphTokenSummary = Get-JwtTokenSummary -Token $graphAccessToken
-    $teamsTokenSummary = Get-JwtTokenSummary -Token $teamsToken
-    Write-Host ("Teams token summary: Graph(idtyp={0}, appid={1}, aud={2}); Teams(idtyp={3}, appid={4}, aud={5})" -f $graphTokenSummary.IdType, $graphTokenSummary.AppId, $graphTokenSummary.Aud, $teamsTokenSummary.IdType, $teamsTokenSummary.AppId, $teamsTokenSummary.Aud)
-    Write-Host ("Teams token format: GraphIsJwt={0}, TeamsIsJwt={1}, GraphLength={2}, TeamsLength={3}, GraphDots={4}, TeamsDots={5}" -f $graphTokenSummary.IsJwt, $teamsTokenSummary.IsJwt, $graphTokenSummary.Length, $teamsTokenSummary.Length, $graphTokenSummary.DotCount, $teamsTokenSummary.DotCount)
-
-    if (-not [string]::IsNullOrWhiteSpace($ClientId)) {
-      if (-not [string]::IsNullOrWhiteSpace($graphTokenSummary.AppId) -and $graphTokenSummary.AppId -ne $ClientId) {
-        Write-Warning ("Graph access token appid '{0}' does not match expected workload identity client id '{1}'." -f $graphTokenSummary.AppId, $ClientId)
+    $legacyGraphToken = ConvertTo-PlainTextToken -TokenValue (Get-AzAccessToken -ResourceTypeName MSGraph).Token
+    if (-not [string]::IsNullOrWhiteSpace($legacyGraphToken) -and $legacyGraphToken -ne $graphAccessToken) {
+      $tokenAttempts += [pscustomobject]@{
+        Name   = 'graph-resource-type'
+        Tokens = @($legacyGraphToken, $teamsToken)
       }
-      if (-not [string]::IsNullOrWhiteSpace($teamsTokenSummary.AppId) -and $teamsTokenSummary.AppId -ne $ClientId) {
-        Write-Warning ("Teams access token appid '{0}' does not match expected workload identity client id '{1}'." -f $teamsTokenSummary.AppId, $ClientId)
-      }
-    }
-
-    $tokenAttempts = @(
-      [pscustomobject]@{
-        Name   = 'graph-resource-url'
-        Tokens = @($graphAccessToken, $teamsToken)
-      }
-    )
-
-    $legacyGraphToken = $null
-    try {
-      $legacyGraphToken = ConvertTo-PlainTextToken -TokenValue (Get-AzAccessToken -ResourceTypeName MSGraph).Token
-      if (-not [string]::IsNullOrWhiteSpace($legacyGraphToken) -and $legacyGraphToken -ne $graphAccessToken) {
-        $tokenAttempts += [pscustomobject]@{
-          Name   = 'graph-resource-type'
-          Tokens = @($legacyGraphToken, $teamsToken)
-        }
-      }
-    }
-    catch {
-      Write-Verbose ("Could not acquire fallback Graph token via ResourceTypeName. Error: {0}" -f $_.Exception.Message)
-    }
-
-    $teamsConnected = $false
-    $teamsConnectionModes = @(
-      [pscustomobject]@{
-        Name = 'without-tenant'
-        UseTenant = $false
-      },
-      [pscustomobject]@{
-        Name = 'with-tenant'
-        UseTenant = $true
-      }
-    )
-
-    foreach ($attempt in $tokenAttempts) {
-      foreach ($mode in $teamsConnectionModes) {
-        if ($mode.UseTenant -and [string]::IsNullOrWhiteSpace($TenantId)) {
-          continue
-        }
-
-        try {
-          if ($mode.UseTenant) {
-            Connect-MicrosoftTeams -AccessTokens $attempt.Tokens -TenantId $TenantId | Out-Null
-          }
-          else {
-            Connect-MicrosoftTeams -AccessTokens $attempt.Tokens | Out-Null
-          }
-          $teamsConnected = $true
-          Write-Host ("Microsoft Teams connection established (token mode: {0}, auth mode: {1})." -f $attempt.Name, $mode.Name)
-          break
-        }
-        catch {
-          Write-Warning ("Microsoft Teams connection attempt '{0}/{1}' failed: {2}" -f $attempt.Name, $mode.Name, $_.Exception.Message)
-        }
-      }
-
-      if ($teamsConnected) {
-        break
-      }
-    }
-
-    if (-not $teamsConnected) {
-      Write-Warning 'Microsoft Teams connection failed. Teams-related tests may be skipped. Non-interactive app auth requires a supported Teams directory role (for example Teams Administrator or Teams Communications Administrator).'
     }
   }
   catch {
-    Write-Warning ("Microsoft Teams connection failed. Teams-related tests may be skipped. Error: {0}" -f $_.Exception.Message)
+    Write-Verbose ("Could not acquire fallback Graph token via ResourceTypeName. Error: {0}" -f $_.Exception.Message)
+  }
+
+  $teamsConnected = $false
+  $teamsLastError = ''
+  $teamsConnectionModes = @(
+    [pscustomobject]@{ Name = 'without-tenant'; UseTenant = $false },
+    [pscustomobject]@{ Name = 'with-tenant'; UseTenant = $true }
+  )
+
+  foreach ($attempt in $tokenAttempts) {
+    foreach ($mode in $teamsConnectionModes) {
+      if ($mode.UseTenant -and [string]::IsNullOrWhiteSpace($TenantId)) {
+        continue
+      }
+
+      try {
+        if ($mode.UseTenant) {
+          Connect-MicrosoftTeams -AccessTokens $attempt.Tokens -TenantId $TenantId -ErrorAction Stop | Out-Null
+        }
+        else {
+          Connect-MicrosoftTeams -AccessTokens $attempt.Tokens -ErrorAction Stop | Out-Null
+        }
+        $teamsConnected = $true
+        Write-Host ("Microsoft Teams connection established (token mode: {0}, auth mode: {1})." -f $attempt.Name, $mode.Name)
+        break
+      }
+      catch {
+        $teamsLastError = $_.Exception.Message
+        Write-Warning ("Microsoft Teams connection attempt '{0}/{1}' failed: {2}" -f $attempt.Name, $mode.Name, $teamsLastError)
+      }
+    }
+
+    if ($teamsConnected) {
+      break
+    }
+  }
+
+  if (-not $teamsConnected) {
+    throw "Microsoft Teams connection failed while IncludeTeams=true. Non-interactive app auth requires a supported Teams directory role. Last error: $teamsLastError"
   }
 }
 
-$workingDirectory = Get-Location
-$outputFolder = Join-Path -Path $workingDirectory -ChildPath 'test-results'
-if (-not (Test-Path -Path $outputFolder)) {
-  New-Item -Path $outputFolder -ItemType Directory -Force | Out-Null
-}
+$enabledWorkloads = @('Graph')
+if ($includeExchangeBool) { $enabledWorkloads += @('ExchangeOnline', 'SecurityCompliance') }
+if ($includeTeamsBool) { $enabledWorkloads += 'Teams' }
+if ($includeAzureBool) { $enabledWorkloads += 'Azure' }
 
-$resultsXmlPath = Join-Path -Path $outputFolder -ChildPath 'test-results.xml'
-$reportPath = Join-Path -Path $outputFolder -ChildPath 'assessment.html'
-$latestHtmlPath = Join-Path -Path $outputFolder -ChildPath 'latest.html'
+$excludedTestIds = Get-Maester300ExcludedTestIdsForDisabledWorkloads `
+  -IncludeExchange $includeExchangeBool `
+  -IncludeTeams $includeTeamsBool `
+  -IncludeAzure $includeAzureBool
+
+$runId = [guid]::NewGuid().ToString('D')
+$rawOutputFolder = (New-Item -ItemType Directory -Path (Join-Path -Path $tempRoot -ChildPath "maester-raw-$runId") -Force).FullName
+$resultsXmlPath = Join-Path -Path $rawOutputFolder -ChildPath 'test-results.xml'
 
 $pesterConfiguration = New-PesterConfiguration
 $pesterConfiguration.TestResult.Enabled = $true
 $pesterConfiguration.TestResult.OutputFormat = 'JUnitXml'
 $pesterConfiguration.TestResult.OutputPath = $resultsXmlPath
 
-$emptyCustomPath = (New-Item -ItemType Directory -Path (Join-Path -Path $tempRoot -ChildPath "maester-empty-custom-$([guid]::NewGuid().ToString('N'))") -Force).FullName
+$emptyCustomPath = (New-Item -ItemType Directory -Path (Join-Path -Path $tempRoot -ChildPath "maester-empty-custom-$runId") -Force).FullName
 $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
 $maesterOutput = @()
 try {
-  # Isolate drift discovery by default and run only the built-in Maester 3.0.0 catalog.
+  # Isolate drift discovery by default and bind selection to the generated workload configuration.
   [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
-  Write-Host 'Running Maester 3.0.0 built-in tests...'
+  Write-Host ("Running Maester 3.0.0 built-in tests (workloads: {0}; excluded tests: {1})..." -f ($enabledWorkloads -join ', '), $excludedTestIds.Count)
   # Pipelines must stay non-interactive; never allow device-code/browser auth prompts.
   $maesterInvokeParameters = @{
-    Path                = $emptyCustomPath
-    PesterConfiguration = $pesterConfiguration
-    OutputHtmlFile      = $reportPath
-    Config              = @{}
-    SkipPack            = $true
-    NonInteractive      = $true
-    NoLogo              = $true
-    DisableTelemetry    = $true
-    SkipVersionCheck    = $true
-    PassThru            = $true
-    OutputMode          = 'Plain'
-    WarningAction       = 'SilentlyContinue'
+    Path                 = $emptyCustomPath
+    PesterConfiguration  = $pesterConfiguration
+    OutputFolder         = $rawOutputFolder
+    OutputFolderFileName = 'assessment'
+    Config               = @{ Metadata = @{ RunId = $runId } }
+    ExcludeTestId        = $excludedTestIds
+    SkipPack             = $true
+    SkipGraphConnect     = $true
+    NonInteractive       = $true
+    NoLogo               = $true
+    DisableTelemetry     = $true
+    SkipVersionCheck     = $true
+    PassThru             = $true
+    OutputMode           = 'Plain'
+    WarningAction        = 'SilentlyContinue'
   }
-  $maesterOutput = @(Invoke-Maester @maesterInvokeParameters)
+  $maesterOutput = @(Invoke-Maester @maesterInvokeParameters 2>&1)
 }
 finally {
   $restoreDriftRoot = if ($null -eq $previousDriftRoot) { [System.Management.Automation.Language.NullString]::Value } else { $previousDriftRoot }
@@ -499,9 +520,22 @@ finally {
   Remove-Item -LiteralPath $emptyCustomPath -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# Validate typed outcomes, qualifying core controls (MT.1068/MT.1069), JUnit
-# compatibility, and deterministic HTML report binding BEFORE promoting reports.
-$assessmentEvidence = Get-MaesterAssessmentEvidence -Output $maesterOutput -JunitPath $resultsXmlPath -ReportPath $reportPath
+# Validate decoded run identity, row types, enabled workload coverage, JUnit cases,
+# and exact HTML/JSON/JUnit byte snapshots BEFORE any external publication or staging.
+$verifiedReportBytes = $null
+$verifiedJsonBytes = $null
+$verifiedJunitBytes = $null
+$assessmentEvidence = Get-MaesterAssessmentEvidence `
+  -Output $maesterOutput `
+  -RunId $runId `
+  -OutputDirectory $rawOutputFolder `
+  -JunitPath $resultsXmlPath `
+  -ExpectedTenantIds @($TenantId) `
+  -EnabledWorkloads $enabledWorkloads `
+  -VerifiedReportBytes ([ref]$verifiedReportBytes) `
+  -VerifiedJsonBytes ([ref]$verifiedJsonBytes) `
+  -VerifiedJunitBytes ([ref]$verifiedJunitBytes)
+
 Write-Host ("Assessment counts: Total={0}; Passed={1}; Failed={2}; Error={3}; Investigate={4}; Skipped={5}; NotRun={6}" -f `
   $assessmentEvidence.Counts.TotalCount, `
   $assessmentEvidence.Counts.PassedCount, `
@@ -511,84 +545,119 @@ Write-Host ("Assessment counts: Total={0}; Passed={1}; Failed={2}; Error={3}; In
   $assessmentEvidence.Counts.SkippedCount, `
   $assessmentEvidence.Counts.NotRunCount)
 
-Copy-Item -LiteralPath $reportPath -Destination $latestHtmlPath -Force -ErrorAction Stop
-Write-Host "Selected verified Maester HTML report: $(Split-Path -Path $reportPath -Leaf)"
+$timestamp = [datetimeoffset]::UtcNow.ToString('yyyyMMdd-HHmmss')
+$archiveBlobName = "maester-report-$timestamp-$($runId.Replace('-', '')).html.gz"
+$archiveGzipBytes = Compress-BytesToGzip -InputBytes $verifiedReportBytes
+$archiveGzipSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($archiveGzipBytes)).ToLowerInvariant()
+$assessmentEvidence['ArchiveGzipSha256'] = $archiveGzipSha256
+
+$tempPublishDir = (New-Item -ItemType Directory -Path (Join-Path -Path $tempRoot -ChildPath "maester-publish-$runId") -Force).FullName
+$tempLatestHtmlPath = Join-Path -Path $tempPublishDir -ChildPath 'latest.html'
+$tempArchiveGzipPath = Join-Path -Path $tempPublishDir -ChildPath $archiveBlobName
+[IO.File]::WriteAllBytes($tempLatestHtmlPath, $verifiedReportBytes)
+[IO.File]::WriteAllBytes($tempArchiveGzipPath, $archiveGzipBytes)
 
 $publication = [ordered]@{
-  Archive = 'Disabled'
-  Latest  = 'Disabled'
-  WebApp  = 'Disabled'
-  Mail    = 'Disabled'
+  Archive     = 'Disabled'
+  ArchiveBlob = $archiveBlobName
+  Latest      = 'Disabled'
+  WebApp      = 'Disabled'
+  Mail        = 'Disabled'
 }
 
-$timestamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
-$archiveGzipPath = Join-Path -Path $outputFolder -ChildPath "maester-report-$timestamp.html.gz"
-Compress-FileToGzip -InputFilePath $latestHtmlPath -OutputFilePath $archiveGzipPath
+try {
+  if (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
+    Write-Host "Uploading verified reports to private storage account '$StorageAccountName' (archive before latest)..."
+    $storageContext = New-AzStorageContext -StorageAccountName $StorageAccountName -UseConnectedAccount
 
-if (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
-  Write-Host "Uploading reports to storage account '$StorageAccountName'..."
-  $storageContext = New-AzStorageContext -StorageAccountName $StorageAccountName -UseConnectedAccount
+    Assert-PrivateStorageContainer -StorageContext $storageContext -ContainerName 'archive'
+    Assert-PrivateStorageContainer -StorageContext $storageContext -ContainerName 'latest'
 
-  Set-AzStorageBlobContent -File $latestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force -ErrorAction Stop | Out-Null
-  $publication.Latest = 'Published'
-  Set-AzStorageBlobContent -File $archiveGzipPath -Container 'archive' -Blob (Split-Path -Path $archiveGzipPath -Leaf) -Context $storageContext -Force -ErrorAction Stop | Out-Null
-  $publication.Archive = 'Published'
-}
-else {
-  Write-Warning 'StorageAccountName was not provided. Skipping report upload to Azure Storage.'
-}
+    # Publish immutable archive FIRST; never advance latest if archive upload fails.
+    Set-AzStorageBlobContent -File $tempArchiveGzipPath -Container 'archive' -Blob $archiveBlobName -Context $storageContext -Force -ErrorAction Stop | Out-Null
+    Get-AzStorageBlob -Container 'archive' -Blob $archiveBlobName -Context $storageContext -ErrorAction Stop | Out-Null
+    $publication.Archive = 'Published'
 
-if ($includeWebAppBool -and -not [string]::IsNullOrWhiteSpace($WebAppName) -and -not [string]::IsNullOrWhiteSpace($WebAppResourceGroup)) {
-  Write-Host "Publishing latest report to Web App '$WebAppName'..."
-  $webPackageDir = Join-Path -Path $outputFolder -ChildPath 'webapp-package'
-  if (Test-Path -Path $webPackageDir) {
-    Remove-Item -Path $webPackageDir -Recurse -Force
+    Set-AzStorageBlobContent -File $tempLatestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force -ErrorAction Stop | Out-Null
+    Get-AzStorageBlob -Container 'latest' -Blob 'latest.html' -Context $storageContext -ErrorAction Stop | Out-Null
+    $publication.Latest = 'Published'
   }
-  New-Item -Path $webPackageDir -ItemType Directory -Force | Out-Null
-
-  Copy-Item -Path $latestHtmlPath -Destination (Join-Path -Path $webPackageDir -ChildPath 'index.html') -Force
-
-  $zipPath = Join-Path -Path $outputFolder -ChildPath 'webapp-latest.zip'
-  if (Test-Path -Path $zipPath) {
-    Remove-Item -Path $zipPath -Force
+  else {
+    Write-Warning 'StorageAccountName was not provided. Skipping report upload to Azure Storage.'
   }
-  Compress-Archive -Path (Join-Path -Path $webPackageDir -ChildPath '*') -DestinationPath $zipPath -Force
 
-  Publish-AzWebApp -ResourceGroupName $WebAppResourceGroup -Name $WebAppName -ArchivePath $zipPath -Force -ErrorAction Stop | Out-Null
-  $publication.WebApp = 'Published'
-}
-elseif ($includeWebAppBool) {
-  throw 'assessment.webAppDestinationRequired'
-}
+  if ($includeWebAppBool) {
+    Write-Host "Publishing verified report snapshot to Web App '$WebAppName'..."
+    $webPackageDir = Join-Path -Path $tempPublishDir -ChildPath 'webapp-package'
+    New-Item -Path $webPackageDir -ItemType Directory -Force | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path -Path $webPackageDir -ChildPath 'index.html'), $verifiedReportBytes)
 
-# Never send inline from Invoke-Maester before the health gate passes.
-if ($includeMailSendBool) {
-  $assessmentResult = @($maesterOutput | Where-Object { $null -ne $_ -and $_.PSObject.Properties['Tests'] })[0]
-  Send-MtMail -MaesterResults $assessmentResult -Recipient $mailRecipientTrimmed -UserId $mailRecipientTrimmed -ErrorAction Stop | Out-Null
-  $publication.Mail = 'Sent'
-}
+    $zipPath = Join-Path -Path $tempPublishDir -ChildPath 'webapp-latest.zip'
+    Compress-Archive -Path (Join-Path -Path $webPackageDir -ChildPath '*') -DestinationPath $zipPath -Force
 
-# Serialize sanitized assessment evidence receipt alongside the private report artifact.
-$receipt = [ordered]@{
-  SchemaVersion = 1
-  Kind          = 'MaesterAzureDevOpsAssessment'
-  BuildId       = [string]$env:BUILD_BUILDID
-  StartedAt     = $assessmentStartedAt.ToString('o')
-  CompletedAt   = [datetimeoffset]::UtcNow.ToString('o')
-  Source        = $evidenceSource
-  Runtime       = [ordered]@{
-    PowerShell   = $PSVersionTable.PSVersion.ToString()
-    DotNet       = [Environment]::Version.ToString()
-    Edition      = $PSVersionTable.PSEdition
-    OS           = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
-    Architecture = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
-    Modules      = $evidenceModules
+    Publish-AzWebApp -ResourceGroupName $WebAppResourceGroup -Name $WebAppName -ArchivePath $zipPath -Force -ErrorAction Stop | Out-Null
+    $publication.WebApp = 'Published'
   }
-  Permissions   = $capabilityEvidence
-  Assessment    = $assessmentEvidence
-  Publication   = $publication
+
+  # Never send inline from Invoke-Maester before the health gate passes.
+  # Use Send-Maester300Mail (-CreateBodyOnly + direct Graph sendMail) with explicit approved sender.
+  if ($includeMailSendBool) {
+    $mailResult = Send-Maester300Mail `
+      -MaesterResults $maesterOutput[0] `
+      -Recipient $mailRecipientTrimmed `
+      -SenderUserId $mailSenderTrimmed
+    $publication.Mail = $mailResult.Status
+  }
+
+  # Stage ONLY the evidence-accepted byte snapshots and receipt for ADO artifact/JUnit publishers.
+  New-Item -Path $stagedArtifactFolder -ItemType Directory -Force | Out-Null
+  $stagedReportPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'assessment.html'
+  $stagedLatestPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'latest.html'
+  $stagedJsonPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'assessment.json'
+  $stagedJunitPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'test-results.xml'
+  $stagedArchivePath = Join-Path -Path $stagedArtifactFolder -ChildPath $archiveBlobName
+  $stagedReceiptPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'assessment-evidence.json'
+
+  [IO.File]::WriteAllBytes($stagedReportPath, $verifiedReportBytes)
+  [IO.File]::WriteAllBytes($stagedLatestPath, $verifiedReportBytes)
+  [IO.File]::WriteAllBytes($stagedJsonPath, $verifiedJsonBytes)
+  [IO.File]::WriteAllBytes($stagedJunitPath, $verifiedJunitBytes)
+  [IO.File]::WriteAllBytes($stagedArchivePath, $archiveGzipBytes)
+
+  $receipt = [ordered]@{
+    SchemaVersion   = 1
+    Kind            = 'MaesterAzureDevOpsAssessment'
+    BuildId         = [string]$env:BUILD_BUILDID
+    PipelineId      = [string]$env:SYSTEM_DEFINITIONID
+    RepositoryId    = [string]$env:BUILD_REPOSITORY_ID
+    SourceCommitSha = ([string]$env:BUILD_SOURCEVERSION).ToLowerInvariant()
+    TenantId        = [string]$TenantId
+    ClientId        = [string]$ClientId
+    SubscriptionId  = [string]$SubscriptionId
+    StartedAt       = $assessmentStartedAt.ToString('o')
+    CompletedAt     = [datetimeoffset]::UtcNow.ToString('o')
+    Source          = $evidenceSource
+    Runtime         = [ordered]@{
+      PowerShell   = $PSVersionTable.PSVersion.ToString()
+      DotNet       = [Environment]::Version.ToString()
+      Edition      = $PSVersionTable.PSEdition
+      OS           = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
+      Architecture = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
+      Modules      = $evidenceModules
+    }
+    Permissions     = $capabilityEvidence
+    Assessment      = $assessmentEvidence
+    Publication     = $publication
+  }
+  $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $stagedReceiptPath -Encoding utf8 -ErrorAction Stop
+
+  # Release ADO artifact and JUnit publishers ONLY after verified staging completes.
+  Write-Host '##vso[task.setvariable variable=MAESTER_EVIDENCE_ACCEPTED]true'
 }
-$receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path -Path $outputFolder -ChildPath 'assessment-evidence.json') -Encoding utf8 -ErrorAction Stop
+finally {
+  Remove-Item -LiteralPath $rawOutputFolder -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $tempPublishDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 $failureCount = $assessmentEvidence.Counts.FailedCount
 if ($failureCount -gt 0) {
@@ -602,6 +671,6 @@ if ($failureCount -gt 0) {
 }
 
 Write-Host 'Maester pipeline run completed successfully.'
-Write-Host "Results XML: $resultsXmlPath"
-Write-Host "Latest HTML: $latestHtmlPath"
-Write-Host "Archive gzip: $archiveGzipPath"
+Write-Host "Staged Results XML: $stagedJunitPath"
+Write-Host "Staged Latest HTML: $stagedLatestPath"
+Write-Host "Staged Archive gzip: $stagedArchivePath"

@@ -25,7 +25,9 @@ variables:
   SubscriptionId: '__SUBSCRIPTION_ID__'
   ClientId: '__CLIENT_ID__'
   MailRecipient: '__MAIL_RECIPIENT__'
+  MailSender: '__MAIL_SENDER__'
   FailOnTestFailures: '__FAIL_ON_TEST_FAILURES__'
+  MAESTER_EVIDENCE_ACCEPTED: 'false'
 
 jobs:
 - job: MaesterRun
@@ -66,17 +68,18 @@ jobs:
         -SubscriptionId "$(SubscriptionId)"
         -ClientId "$(ClientId)"
         -MailRecipient "$(MailRecipient)"
+        -MailSender "$(MailSender)"
         -FailOnTestFailures $(FailOnTestFailures)
 
-  - publish: $(System.DefaultWorkingDirectory)/test-results
+  - publish: $(System.DefaultWorkingDirectory)/published-results
     displayName: Publish Maester Html Report
     artifact: TestResults
-    condition: always()
+    condition: and(succeededOrFailed(), eq(variables['MAESTER_EVIDENCE_ACCEPTED'], 'true'))
 
   - task: PublishTestResults@2
     displayName: Publish Pester Test Results
-    condition: always()
+    condition: and(succeededOrFailed(), eq(variables['MAESTER_EVIDENCE_ACCEPTED'], 'true'))
     inputs:
       testResultsFormat: JUnit
-      testResultsFiles: '**/test-results.xml'
+      testResultsFiles: 'published-results/test-results.xml'
       failTaskOnFailedTests: false

@@ -2,9 +2,9 @@
 
 This plan defines the required live-lab verification gates before promoting
 Maester **3.0.0** on the normal `azd-maester-azuredevops` deployment pipeline.
-No mutable Azure, Entra, or Azure DevOps actions are performed during source
-preparation; every step below must be executed by an authorized operator in an
-isolated disposable lab.
+No mutable Azure, Entra, or Azure DevOps actions are performed during offline
+preparation; every command below must be executed by an authorized operator in
+an isolated disposable lab.
 
 ## Scope, prerequisites, and open-stack boundaries
 
@@ -18,152 +18,395 @@ isolated disposable lab.
 - **No silent feature discard**: All existing `origin/main` options
   (`IncludeExchange`, `IncludeTeams`, `IncludeAzure`, `IncludeWebApp`,
   `MailRecipient`, `FailOnTestFailures`, `Minimal`/`Extended` profiles) are
-  preserved. `MailRecipient` is validated against connected `Mail.Send` scope
-  and sent via `Send-MtMail` only after the assessment evidence gate passes.
-  If an existing deployment requires Maester 2.2.0 custom Pester tests or
-  cannot run PowerShell 7.4+ on its agent, retain the exact prior `origin/main`
-  commit (`74cb37751469e9bbc19d60a0cff6fb0ea79dfa5b`) before running `azd up`.
-- **Open prerequisite stacks not merged blindly**:
+  preserved.
+  - Enabled workloads (`ExchangeOnline`/`SecurityCompliance`, `Teams`, `Azure`)
+    fail closed on connection errors and require catalog-backed execution
+    evidence in `assessment-evidence.json`.
+  - Mail delivery requires explicit `MAIL_RECIPIENT`, explicit approved
+    `MAIL_SENDER` (with mailbox-scoped Exchange RBAC for Applications or
+    `ApplicationAccessPolicy`), and explicit `APPROVE_MAIL_SEND_GRANT=true`.
+    The worker builds the payload via `Send-MtMail -CreateBodyOnly` and posts
+    directly to Graph `/users/<MAIL_SENDER>/sendMail`, recording `Mail = "Sent"`
+    only after Graph accepts the request.
+- **Open prerequisite stacks not merged blindly (gated before writes)**:
   - **PR #36** (`codex/maester-230-full-assessment`, `ad904219e256e34fc5a809e6f337923f15670da2`,
-    dependent on `azd-reference#134` hooks 2.1.0 + delegated coordinator 1.1.0)
-    still owns the administrator-created public setup client, staged federated
-    consent coordinator, and optional approved drift (`MT.1060`). On this
-    `origin/main` candidate, setup continues to use the vendored
-    `azd-maester-hooks` `0.1.7` tenant-bound Graph grant flow and keeps drift
-    isolated/disabled by default.
-  - **PR #39** (`codex/maester-owned-lifecycle`, `c66f1e6d16ee52f6a212599ddce1987629363075`,
-    dependent on PR #36 and `azd-reference#137` hooks 3.0.1) still owns
-    pre-provision resource ownership capture, `postdown` verified Azure absence
-    before external cleanup, and lock-removal preflight. On this `origin/main`
-    candidate, `azd down` uses the existing `predown` best-effort cleanup, so
-    disposable lab scoping and explicit before/after cleanup verification below
-    are mandatory.
+    dependent on `azd-reference#134`) owns the administrator-created public setup
+    client and staged federated consent coordinator. Until #36 lands,
+    `scripts/Setup-PostDeploy.ps1` gates Graph grant mutations before writes via
+    `scripts/AdoConsentGate.psm1`:
+    - **Narrow lab test mode (zero Graph grant writes)**: Set
+      `SKIP_GRAPH_GRANT_CHANGES=true` (or `-SkipGraphGrantChanges`) against an
+      **already-approved workload identity** in the lab. Setup verifies all
+      required Graph application roles are already present and makes zero Graph
+      grant writes (failing closed if any role is missing).
+    - **Grant-changing lab mode**: Requires explicit operator approval
+      (`APPROVE_GRAPH_GRANT_CHANGES=true` / `-ApproveGraphGrantChanges`, and
+      `APPROVE_MAIL_SEND_GRANT=true` if `Mail.Send` is requested) after
+      reviewing `azd-permissions.json`.
+  - **PR #39** (`codex/maester-owned-lifecycle`, `c66f1e6d16ee52f6a212599ddce1987629363075`)
+    owns `postdown` verified Azure absence and lock-removal preflight. Until #39
+    lands, disposable lab scoping and the explicit post-cleanup comparison
+    commands in Section 6 are mandatory.
+- **Azure RBAC scope accuracy**:
+  - Base RBAC always assigns `Reader` on the solution resource group,
+    `Storage Blob Data Contributor` on the solution storage account, and
+    `Storage Blob Data Reader` on the storage account for the operator (plus
+    optional `Website Contributor` on the Web App when `IncludeWebApp=true`).
+  - When `IncludeAzure=true`, `scripts/Setup-PostDeploy.ps1` assigns `Reader` at
+    `AZURE_RBAC_SCOPES`, which **defaults to subscription scope
+    `/subscriptions/<subscriptionId>`** unless narrower scopes (such as a lab
+    resource group) are explicitly set in `AZURE_RBAC_SCOPES`.
 
-## 1. Disposable lab scoping and pre-run inventory
+## Choose your lab path
 
-1. Select a dedicated disposable Azure resource group, a disposable Azure
-   DevOps project (or isolated disposable repository + service connection +
-   pipeline within a lab project), and a non-production Entra tenant.
-2. Record the pre-deployment baseline before running `azd up`:
-   - Existing Entra app registrations / service principals matching the lab
-     environment prefix.
-   - Target subscription ID, tenant ID, Azure DevOps organization/project, and
-     selected `PermissionProfile` (`Minimal` first for least-privilege proof;
-     optionally `Extended` in a second pass).
-3. If upgrading an existing 2.2.0 lab deployment instead of fresh deploy,
-   capture the **exact prior generated repository commit SHA** and download and
-   SHA-256 hash:
-   - Prior `TestResults` artifact (`latest.html`, `test-results.xml`,
-     `maester-report-*.html.gz`).
-   - Prior storage blobs `latest/latest.html` and latest `archive/*.html.gz`.
-   - Prior Web App `index.html` (if `IncludeWebApp=true`).
+Two distinct lab paths are supported. **Never run Section 5 rollback on a fresh
+deploy that skipped capturing an actual 2.2.0 baseline.**
 
-## 2. Deploy and verify least-privilege WIF and scopes
+- **Path A — Upgrade + Exact Rollback (recommended for release promotion)**:
+  1. Start from an actual deployed `2.2.0` (`74cb37751469e9bbc19d60a0cff6fb0ea79dfa5b`)
+     lab environment (or deploy `2.2.0` first to a fresh disposable lab).
+  2. Run **Section 1 (Path A)** to capture the exact 2.2.0 baseline snapshot,
+     generated repo files, and 2.2.0 report/blob bytes.
+  3. Run **Sections 2, 3, and 4** to upgrade to `3.0.0`, verify strict bindings,
+     and validate repeated runs.
+  4. Run **Section 5** to roll back to the exact retained `2.2.0` files and
+     verify the restored `2.2.0` pipeline actually executes.
+  5. Run **Section 6** to clean up and verify pre-existing grants survive.
+- **Path B — Fresh 3.0.0 Deploy + Cleanup (no 2.2.0 rollback)**:
+  1. Run **Section 1 (Path B)** to capture the pre-deployment baseline snapshot
+     (existing principals, grants, and ADO objects).
+  2. Run **Sections 2, 3, and 4** to deploy and validate `3.0.0`.
+  3. Skip Section 5 (no prior 2.2.0 baseline exists on this environment) and run
+     **Section 6** to clean up and verify pre-existing grants survive.
 
-1. Run `azd up -e <lab-env>` from the candidate branch.
-2. Verify Azure DevOps service connection and Entra workload identity:
-   - Service connection uses Workload Identity Federation (`CreationMode=Manual`,
-     no client secret or certificate).
-   - Federated identity credential issuer, subject, and audience match the
-     disposable Azure DevOps project/service connection exactly.
-   - Workload service principal holds only the requested Graph application
-     roles (`Minimal`: 8 read roles; `Extended`: 19 read roles).
-   - `ReportSettings.ReadWrite.All` is **not** granted.
-   - `Mail.Send` is **not** granted unless `MAIL_RECIPIENT` was explicitly set.
-   - Azure RBAC is limited to `Reader` on the lab resource group, `Storage Blob
-     Data Contributor` on the lab storage account, and (only if Web App enabled)
-     `Website Contributor` on the lab Web App.
-3. Verify generated Azure DevOps repository commit contains all five expected
-   files:
-   - `azure-pipelines.yml` (PowerShell >= 7.4 check + `testResultsFormat: JUnit`)
-   - `scripts/Invoke-MaesterAzureDevOpsRun.ps1`
-   - `scripts/Maester.AssessmentEvidence.psm1`
-   - `scripts/Install-LockedModules.ps1`
-   - `runtime-packages.lock.json` (Maester `3.0.0`, SHA-256
-     `56803C2BFE4091DD25F9A3E2BE5B946805DDC8794D08C24C9835B096EF663C10`)
+---
 
-## 3. Windows agent pipeline execution and artifact/report bytes
+## 1. Disposable lab scoping and executable pre-run baseline capture
 
-1. Confirm the pipeline runs on the `windows-2022` hosted agent with PowerShell
-   `>= 7.4` (`Verify PowerShell baseline` succeeds).
-2. Confirm `Run Maester` verifies and loads isolated `Maester/3.0.0`,
-   `Microsoft.Graph.Authentication/2.41.0`, and `Pester/6.2.0`.
-3. Download the published `TestResults` artifact and verify exact files and
-   SHA-256 hashes:
-   - `assessment-evidence.json`:
-     - `Assessment.Outcome == "Completed"`
-     - `Assessment.MaesterVersion == "3.0.0"`
-     - `Assessment.Counts.ErrorCount == 0`
-     - `Assessment.CoreCases."MT.1068"` and `Assessment.CoreCases."MT.1069"` are
-       each `"Passed"` or `"Failed"` (proving real Graph execution, not skipped)
-     - `Assessment.JunitErrors == 0` and
-       `Assessment.JunitTests == TotalCount - NotRunCount`
-     - `Permissions.ReportSettingsWriteObserved == false`
-   - `assessment.html` and `latest.html` have identical SHA-256 matching
-     `Assessment.ReportSha256`.
-   - `test-results.xml` has SHA-256 matching `Assessment.JunitSha256` and is
-     ingested by Azure DevOps `PublishTestResults@2` (`JUnit` format) in the
-     Tests tab.
-   - `maester-report-<timestamp>.html.gz` decompresses cleanly to the exact
-     bytes of `latest.html`.
-4. Compare storage and optional Web App bytes against the artifact:
-   - Blob `latest/latest.html` SHA-256 equals `Assessment.ReportSha256`.
-   - Blob `archive/maester-report-<timestamp>.html.gz` SHA-256 equals the
-     artifact gzip SHA-256.
-   - If `IncludeWebApp=true`, open the deployed report as an authorized group
-     member, verify summary/filters/details render with no console/CSP errors,
-     and confirm anonymous/unauthorized requests are denied.
-5. Verify failure-toggle behavior (`FailOnTestFailures=true` and `false`):
-   - With policy findings (`FailedCount > 0`, `ErrorCount == 0`), `true` emits
-     `AZD_MAESTER_RESULT=FINDINGS;FAILED=<N>` after publishing reports and
-     `Invoke-PipelineValidation.ps1` classifies it as expected findings.
-   - With a forced runtime/permission failure (e.g., revoked scope or invalid
-     token in a negative test), `Get-MaesterAssessmentEvidence` fails BEFORE
-     overwriting `latest/latest.html` or emitting `AZD_MAESTER_RESULT=FINDINGS`.
+Select a dedicated **private** Azure DevOps project (`visibility == "private"`),
+a disposable Azure resource group, and a non-production Entra tenant.
+
+```powershell
+# Common lab variables (fill in for your isolated lab)
+$LabDir        = Join-Path $PWD "lab-evidence-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+$TenantId      = '<lab-tenant-id>'
+$Subscription  = '<lab-subscription-id>'
+$ResourceGroup = '<lab-rg>'
+$AdoOrg        = '<lab-ado-org>'
+$AdoProject    = '<lab-private-ado-project>'
+$AdoRepo       = '<lab-ado-repo>'
+$AdoPipeline   = '<lab-ado-pipeline>'
+$AdoScName     = '<lab-ado-service-connection>'
+$EnvName       = '<lab-azd-env>'
+New-Item -ItemType Directory -Path $LabDir -Force | Out-Null
+
+$adoToken = (az account get-access-token --subscription $Subscription --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv).Trim()
+$adoHeaders = @{ Authorization = "Bearer $adoToken" }
+$graphToken = (az account get-access-token --tenant $TenantId --resource https://graph.microsoft.com --query accessToken -o tsv).Trim()
+$graphHeaders = @{ Authorization = "Bearer $graphToken" }
+$projEnc = [uri]::EscapeDataString($AdoProject)
+
+# 1. Verify ADO project is strictly private
+$project = Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/_apis/projects/$($projEnc)?api-version=7.1" -Headers $adoHeaders
+if ($project.visibility -ine 'private') { throw "Project '$AdoProject' is not private ($($project.visibility))." }
+
+# 2. Capture pre-run Entra principals, Graph appRoleAssignments, Azure RBAC, and ADO state
+$appPrefix = "sc-app-maester-$($EnvName.ToLowerInvariant())"
+$apps = (Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/applications?`$filter=startswith(displayName,'$appPrefix')&`$select=id,appId,displayName" -Headers $graphHeaders).value
+$principalSnapshots = foreach ($app in @($apps)) {
+  $sp = @((Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '$($app.appId)'&`$select=id,appId,displayName" -Headers $graphHeaders).value)[0]
+  $graphRoles = if ($sp) { (Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$($sp.id)/appRoleAssignments" -Headers $graphHeaders).value } else { @() }
+  $dirRoles = if ($sp) { (Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/roleManagement/directory/roleAssignments?`$filter=principalId eq '$($sp.id)'" -Headers $graphHeaders).value } else { @() }
+  $fics = (Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/applications/$($app.id)/federatedIdentityCredentials" -Headers $graphHeaders).value
+  [ordered]@{
+    AppObjectId = $app.id; AppId = $app.appId; DisplayName = $app.displayName
+    ServicePrincipalObjectId = if ($sp) { $sp.id } else { $null }
+    GraphAppRoleAssignments  = @($graphRoles | Select-Object id, principalId, resourceId, appRoleId)
+    DirectoryRoleAssignments = @($dirRoles | Select-Object id, principalId, roleDefinitionId, directoryScopeId)
+    FederatedCredentials     = @($fics | Select-Object id, name, issuer, subject)
+  }
+}
+
+$subRbac = az role assignment list --subscription $Subscription --all --output json | ConvertFrom-Json
+$repos = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/git/repositories?api-version=7.1" -Headers $adoHeaders).value
+$pipelines = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/pipelines?api-version=7.1" -Headers $adoHeaders).value
+$endpoints = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/serviceendpoint/endpoints?api-version=7.1" -Headers $adoHeaders).value
+
+$baseline = [ordered]@{
+  CapturedAt       = [datetimeoffset]::UtcNow.ToString('o')
+  TenantId         = $TenantId
+  SubscriptionId   = $Subscription
+  ResourceGroup    = $ResourceGroup
+  Project          = [ordered]@{ Id = $project.id; Name = $project.name; Visibility = $project.visibility }
+  Principals       = @($principalSnapshots)
+  AzureRbac        = @($subRbac | Select-Object id, principalId, roleDefinitionId, roleDefinitionName, scope)
+  AdoRepositories  = @($repos | Select-Object id, name, defaultBranch, remoteUrl)
+  AdoPipelines     = @($pipelines | Select-Object id, name, folder)
+  AdoEndpoints     = @($endpoints | Select-Object id, name, type, isShared)
+}
+$baseline | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $LabDir 'baseline-inventory.json') -Encoding utf8
+```
+
+### Path A additional capture (exact 2.2.0 repository, pipeline, schedule, and report bytes)
+
+Run this **only for Path A** before upgrading to `3.0.0`:
+
+```powershell
+$repoObj = @($repos | Where-Object name -IEQ $AdoRepo)[0]
+$pipeObj = @($pipelines | Where-Object name -IEQ $AdoPipeline)[0]
+$pipeDef = Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/pipelines/$($pipeObj.id)?api-version=7.1" -Headers $adoHeaders
+$pipeDef | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $LabDir 'baseline-220-pipeline-definition.json') -Encoding utf8
+
+# Clone exact 2.2.0 repo commit and retain exact generated files + SHA-256 manifest
+$baselineRepoDir = Join-Path $LabDir 'baseline-220-repo'
+git -c "http.extraheader=AUTHORIZATION: bearer $adoToken" clone $repoObj.remoteUrl $baselineRepoDir
+$baseline220Commit = (git -C $baselineRepoDir rev-parse HEAD).Trim()
+$baselineFiles = Get-ChildItem -LiteralPath $baselineRepoDir -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } | ForEach-Object {
+  [ordered]@{
+    Path   = [IO.Path]::GetRelativePath($baselineRepoDir, $_.FullName).Replace('\', '/')
+    Sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+  }
+}
+[ordered]@{
+  CommitSha      = $baseline220Commit
+  RepositoryId   = $repoObj.id
+  PipelineId     = $pipeObj.id
+  YamlPath       = $pipeDef.configuration.path
+  GeneratedFiles = @($baselineFiles)
+} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $LabDir 'baseline-220-source.json') -Encoding utf8
+
+# Retain prior 2.2.0 storage blobs and SHA-256 digests
+$storageName = (azd env get-value STORAGE_ACCOUNT_NAME -e $EnvName).Trim()
+$priorBlobsDir = Join-Path $LabDir 'baseline-220-blobs'
+New-Item -ItemType Directory -Path $priorBlobsDir -Force | Out-Null
+az storage blob download --account-name $storageName --container-name latest --name latest.html --file (Join-Path $priorBlobsDir 'latest.html') --auth-mode login | Out-Null
+$latestArchiveName = (az storage blob list --account-name $storageName --container-name archive --auth-mode login --query "sort_by([*], &properties.lastModified)[-1].name" -o tsv).Trim()
+if ($latestArchiveName) {
+  az storage blob download --account-name $storageName --container-name archive --name $latestArchiveName --file (Join-Path $priorBlobsDir $latestArchiveName) --auth-mode login | Out-Null
+}
+Get-ChildItem -LiteralPath $priorBlobsDir -File | Get-FileHash -Algorithm SHA256 | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $LabDir 'baseline-220-blob-hashes.json') -Encoding utf8
+```
+
+---
+
+## 2. Deploy 3.0.0 and verify WIF, pipeline-scoped authorization, and exact grants
+
+1. Choose consent mode explicitly before running `azd up -e $EnvName`:
+   - Narrow lab mode (existing approved workload identity, zero Graph grant writes):
+     `azd env set SKIP_GRAPH_GRANT_CHANGES true -e $EnvName`
+   - Grant-changing lab mode (after reviewing `azd-permissions.json`):
+     `azd env set APPROVE_GRAPH_GRANT_CHANGES true -e $EnvName`
+   - Keep `MAIL_RECIPIENT` unset unless explicitly testing scoped mail (which
+     also requires `MAIL_SENDER` and `APPROVE_MAIL_SEND_GRANT=true`).
+2. Run `azd up -e $EnvName` from the candidate branch.
+3. Run the post-deploy verification script to prove exact pipeline-scoped
+   authorization (`allPipelines.authorized == false`), exact workload grants,
+   and exact RBAC scopes:
+
+```powershell
+$adoToken = (az account get-access-token --subscription $Subscription --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv).Trim()
+$adoHeaders = @{ Authorization = "Bearer $adoToken" }
+$graphToken = (az account get-access-token --tenant $TenantId --resource https://graph.microsoft.com --query accessToken -o tsv).Trim()
+$graphHeaders = @{ Authorization = "Bearer $graphToken" }
+$projEnc = [uri]::EscapeDataString($AdoProject)
+
+$pipelineId = [int](azd env get-value AZDO_PIPELINE_ID -e $EnvName).Trim()
+$repoId     = (azd env get-value AZDO_REPOSITORY_ID -e $EnvName).Trim()
+$scId       = (azd env get-value AZDO_SERVICE_CONNECTION_ID -e $EnvName).Trim()
+$spObjId    = (azd env get-value AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID -e $EnvName).Trim()
+$commitSha  = (azd env get-value AZDO_PIPELINE_COMMIT_SHA -e $EnvName).Trim()
+
+# 1. Verify WIF service connection and repo authorize ONLY $pipelineId (allPipelines == false)
+$scPerms = Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/pipelines/pipelinePermissions/endpoint/$($scId)?api-version=7.1-preview.1" -Headers $adoHeaders
+$repoPerms = Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/pipelines/pipelinePermissions/repository/$($project.id).$($repoId)?api-version=7.1-preview.1" -Headers $adoHeaders
+if ($scPerms.allPipelines.authorized -eq $true) { throw 'FAIL: WIF service connection authorizes allPipelines.' }
+if (@($scPerms.pipelines | Where-Object { $_.authorized -eq $true }).Count -ne 1 -or
+    @($scPerms.pipelines | Where-Object { $_.id -eq $pipelineId -and $_.authorized -eq $true }).Count -ne 1) {
+  throw "FAIL: WIF service connection is not restricted exclusively to pipeline $pipelineId."
+}
+if ($repoPerms.allPipelines.authorized -eq $true) { throw 'FAIL: Repository authorizes allPipelines.' }
+if (@($repoPerms.pipelines | Where-Object { $_.id -eq $pipelineId -and $_.authorized -eq $true }).Count -ne 1) {
+  throw "FAIL: Repository does not authorize pipeline $pipelineId."
+}
+
+# 2. Capture post-deploy Graph appRoleAssignments and Azure RBAC with exact assignment IDs & scopes
+$postGraph = (Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$spObjId/appRoleAssignments" -Headers $graphHeaders).value
+$postRbac = az role assignment list --assignee $spObjId --all --output json | ConvertFrom-Json
+[ordered]@{
+  CapturedAt         = [datetimeoffset]::UtcNow.ToString('o')
+  PipelineId         = $pipelineId
+  CommitSha          = $commitSha
+  ServiceConnection  = $scPerms
+  RepositoryPerms    = $repoPerms
+  GraphAssignments   = @($postGraph | Select-Object id, principalId, resourceId, appRoleId)
+  WorkloadAzureRbac  = @($postRbac | Select-Object id, principalId, roleDefinitionId, roleDefinitionName, scope)
+} | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $LabDir 'post-deploy-300-grants.json') -Encoding utf8
+```
+
+Confirm:
+- `ReportSettings.ReadWrite.All` is **not** assigned.
+- `Mail.Send` is **not** assigned unless `MAIL_RECIPIENT`, `MAIL_SENDER`, and
+  `APPROVE_MAIL_SEND_GRANT=true` were explicitly supplied.
+- When `IncludeAzure=false`, workload `Reader` is scoped only to the lab
+  resource group; when `IncludeAzure=true`, verify `WorkloadAzureRbac` matches
+  `AZURE_RBAC_SCOPES` (subscription scope by default).
+
+---
+
+## 3. Windows agent execution, artifact/JUnit ingestion, and private blob readback
+
+`Setup-PostDeploy.ps1` invokes `scripts/Invoke-PipelineValidation.ps1` bound to
+the exact pipeline ID, repository ID, YAML path, commit SHA, source hashes,
+enabled workloads, and storage account. Independently verify the build's
+downloaded `TestResults` artifact, JUnit ingestion, and private storage blobs:
+
+```powershell
+$runId = (azd env get-value AZDO_LAST_PIPELINE_RUN_ID -e $EnvName).Trim()
+$storageName = (azd env get-value STORAGE_ACCOUNT_NAME -e $EnvName).Trim()
+
+# Confirm anonymous blob access is denied (allowBlobPublicAccess == false)
+$allowPublic = (az storage account show --name $storageName --resource-group $ResourceGroup --query allowBlobPublicAccess -o tsv).Trim()
+if ($allowPublic -ieq 'true') { throw 'FAIL: Storage account allows public blob access.' }
+
+# Verify ADO build sourceVersion, TestResults artifact, and ingested JUnit test run
+$build = Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/build/builds/$($runId)?api-version=7.1" -Headers $adoHeaders
+if ($build.sourceVersion -ine $commitSha) { throw "FAIL: Build commit $($build.sourceVersion) != $commitSha." }
+$testRuns = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/test/runs?buildIds=$runId&includeRunDetails=true&api-version=7.1" -Headers $adoHeaders).value
+Write-Host "Build $runId commit=$($build.sourceVersion) ingestedTestRuns=$($testRuns.Count) totalTests=$(($testRuns | Measure-Object totalTests -Sum).Sum)"
+```
+
+Verify in the downloaded `TestResults` artifact (`assessment-evidence.json`):
+- Only the 6 staged accepted files exist (`assessment-evidence.json`,
+  `assessment.html`, `latest.html`, `assessment.json`, `test-results.xml`,
+  `maester-report-<timestamp>-<runId>.html.gz`).
+- `Assessment.Outcome == "Completed"`, `Assessment.MaesterVersion == "3.0.0"`,
+  `Assessment.Counts.ErrorCount == 0`, `Assessment.JunitErrors == 0`.
+- `Assessment.CoreCases."MT.1068"` and `"MT.1069"` are each `"Passed"` or
+  `"Failed"`.
+- Every enabled workload in `Assessment.Workloads` (`Graph`, plus enabled
+  `ExchangeOnline`, `SecurityCompliance`, `Teams`, `Azure`) has
+  `ExecutedCount >= 1`.
+- `Publication.Archive == "Published"` and `Publication.Latest == "Published"`,
+  and storage blobs `archive/<ArchiveBlob>` and `latest/latest.html` match
+  `Assessment.ArchiveGzipSha256` and `Assessment.ReportSha256` byte-for-byte.
+- **Negative test**: In a controlled failure (e.g., revoked scope or invalid
+  token), confirm `MAESTER_EVIDENCE_ACCEPTED` stays `false`, neither
+  `Publish Maester Html Report` nor `Publish Pester Test Results` runs,
+  `latest/latest.html` is untouched, and no `sendMail` Graph call is made.
+
+---
 
 ## 4. Repeated run verification
 
-1. Trigger a second manual run of the same pipeline on `windows-2022` without
-   re-running `azd up`.
-2. Confirm:
-   - No duplicate Entra app roles, federated credentials, or service
-     connections are created.
-   - A new `archive/maester-report-<timestamp>.html.gz` blob is added while the
-     prior archive blob remains intact and readable.
-   - `latest/latest.html` updates to the new run's exact `ReportSha256`.
-   - `assessment-evidence.json` records the new build ID, timestamps, and
-     hashes with `ErrorCount == 0` and executed `MT.1068`/`MT.1069`.
+Trigger a second manual run of the same pipeline without re-running `azd up`:
 
-## 5. Rollback to Maester 2.2.0 verification
+```powershell
+& ./scripts/Invoke-PipelineValidation.ps1 `
+  -AdoOrganization $AdoOrg `
+  -AdoProject $AdoProject `
+  -PipelineName $AdoPipeline `
+  -ExpectedPipelineId $pipelineId `
+  -ExpectedRepositoryId $repoId `
+  -ExpectedYamlPath '/azure-pipelines.yml' `
+  -ExpectedCommitSha $commitSha `
+  -ExpectedTenantId $TenantId `
+  -ExpectedClientId (azd env get-value AZDO_WORKLOAD_APP_ID -e $EnvName).Trim() `
+  -ExpectedSubscriptionId $Subscription `
+  -StorageAccountName $storageName `
+  -SubscriptionId $Subscription `
+  -TenantId $TenantId `
+  -PassThru
+```
 
-1. Restore the captured prior **2.2.0** generated pipeline repository files in
-   a new rollback commit on the lab repository (restoring `azure-pipelines.yml`
-   with `testResultsFormat: NUnit`, `scripts/Invoke-MaesterAzureDevOpsRun.ps1`,
-   `scripts/Install-LockedModules.ps1`, and `runtime-packages.lock.json` pinned
-   to Maester `2.2.0` SHA-256
-   `8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C`, and
-   removing `scripts/Maester.AssessmentEvidence.psm1`).
-2. Confirm the pipeline still targets the same tenant, client, subscription,
-   and WIF service connection without modifying ARM or Entra consent.
-3. Run the restored pipeline on `windows-2022` and verify:
-   - `Maester/2.2.0` loads from the verified lock and discovers its embedded
-     Pester tests (`515` test files).
-   - NUnit results publish via `PublishTestResults@2`, `TestResults` artifact
-     publishes, and `latest/latest.html` + `archive/*.html.gz` are readable.
-   - Prior 3.0.0 archive blobs remain intact in `archive`.
+Confirm:
+- No duplicate Entra app roles, federated credentials, or service connections.
+- A new `archive/maester-report-<timestamp>-<runId>.html.gz` blob is added
+  while Run 1's archive blob remains intact and readable.
+- `latest/latest.html` updates to Run 2's exact `ReportSha256`.
 
-## 6. Evidenced consent and resource cleanup
+---
 
-1. Run `azd down -e <lab-env> --force --purge`.
-2. Capture post-cleanup evidence proving complete removal (or explicitly
-   remediating any best-effort `predown` remainder):
-   - Azure resource group `<lab-rg>` is absent.
-   - Azure DevOps pipeline, WIF service connection, and disposable repository
-     (created by the lab environment) are absent.
-   - Entra workload identity app registration, service principal, federated
-     credential, and Graph/Exchange/Teams/Azure role assignments are absent.
-   - Optional Easy Auth Entra app registration and delegated grant (if Web App
-     was tested) are absent.
-   - Compare post-cleanup inventory against Section 1 pre-run inventory to
-     confirm zero unintended mutations to existing deployments or shared
-     tenant objects.
+## 5. Exact rollback to retained 2.2.0 baseline (Path A only)
+
+> **Prerequisite**: Only execute this section on **Path A** where Section 1
+> captured `baseline-220-repo` and `baseline-220-source.json`.
+
+```powershell
+$baselineSource = Get-Content -LiteralPath (Join-Path $LabDir 'baseline-220-source.json') -Raw | ConvertFrom-Json
+$rollbackDir = Join-Path $LabDir 'rollback-work'
+git -c "http.extraheader=AUTHORIZATION: bearer $adoToken" clone $repoObj.remoteUrl $rollbackDir
+git -C $rollbackDir checkout main
+
+# Restore exact retained 2.2.0 file tree (removing 3.0.0-only scripts/Maester.AssessmentEvidence.psm1)
+Get-ChildItem -LiteralPath $rollbackDir -Force | Where-Object Name -NE '.git' | Remove-Item -Recurse -Force
+Get-ChildItem -LiteralPath (Join-Path $LabDir 'baseline-220-repo') -Force | Where-Object Name -NE '.git' | Copy-Item -Destination $rollbackDir -Recurse -Force
+
+git -C $rollbackDir add --all
+git -C $rollbackDir -c user.name='maester-rollback' -c user.email='maester-rollback@local' commit -m "revert: restore retained Maester 2.2.0 baseline ($($baselineSource.CommitSha))"
+git -C $rollbackDir -c "http.extraheader=AUTHORIZATION: bearer $adoToken" push origin main
+$rollbackCommit = (git -C $rollbackDir rev-parse HEAD).Trim()
+
+# Trigger the restored 2.2.0 pipeline and verify it actually executes on $rollbackCommit
+$runBody = @{ resources = @{ repositories = @{ self = @{ refName = 'refs/heads/main' } } } } | ConvertTo-Json -Depth 6
+$rbRun = Invoke-RestMethod -Method POST -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/pipelines/$($baselineSource.PipelineId)/runs?api-version=7.1" -Headers $adoHeaders -Body $runBody -ContentType 'application/json'
+do {
+  Start-Sleep -Seconds 20
+  $rbState = Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/pipelines/$($baselineSource.PipelineId)/runs/$($rbRun.id)?api-version=7.1" -Headers $adoHeaders
+  Write-Host "Rollback run $($rbRun.id): state=$($rbState.state) result=$($rbState.result)"
+} while ($rbState.state -ne 'completed')
+
+$rbBuild = Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/build/builds/$($rbRun.id)?api-version=7.1" -Headers $adoHeaders
+if ($rbBuild.sourceVersion -ine $rollbackCommit) { throw "FAIL: Rollback build ran commit $($rbBuild.sourceVersion), expected $rollbackCommit." }
+if ($rbState.result -notin @('succeeded', 'failed')) { throw "FAIL: Rollback build ended with result $($rbState.result)." }
+
+# Confirm NUnit test run ingested, TestResults artifact published, and 3.0.0 archives still intact
+$rbTestRuns = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/test/runs?buildIds=$($rbRun.id)&includeRunDetails=true&api-version=7.1" -Headers $adoHeaders).value
+if (@($rbTestRuns | Where-Object state -IEQ 'Completed').Count -lt 1) { throw 'FAIL: Restored 2.2.0 run did not ingest NUnit test results.' }
+az storage blob list --account-name $storageName --container-name archive --auth-mode login --query "[].name" -o tsv
+```
+
+Confirm after rollback:
+- Pipeline definition (`id`, `configuration.path`, `configuration.repository.id`,
+  and schedule) matches `baseline-220-pipeline-definition.json`.
+- Graph `appRoleAssignment` IDs and Azure RBAC assignments match baseline.
+- Restored `2.2.0` pipeline ran on `$rollbackCommit`, loaded `Maester/2.2.0`,
+  published NUnit test results + `TestResults` artifact + `latest/latest.html`
+  + new `archive/*.html.gz`, and all prior `3.0.0` archive blobs remain intact.
+
+---
+
+## 6. Evidenced consent and resource cleanup (verifying pre-existing grants survive)
+
+1. Run `azd down -e $EnvName --force --purge`.
+2. Run the post-cleanup comparison against `baseline-inventory.json` to prove
+   every environment-owned resource/grant is absent **and every pre-existing
+   grant/object recorded in `baseline-inventory.json` survived untouched**:
+
+```powershell
+$baseline = Get-Content -LiteralPath (Join-Path $LabDir 'baseline-inventory.json') -Raw | ConvertFrom-Json
+$rgExists = (az group exists --name $ResourceGroup -o tsv).Trim()
+if ($rgExists -ieq 'true') { throw "FAIL: Disposable resource group '$ResourceGroup' still exists." }
+
+$afterRbac = az role assignment list --subscription $Subscription --all --output json | ConvertFrom-Json
+$afterRbacIds = @($afterRbac.id)
+$missingPreExistingRbac = @($baseline.AzureRbac | Where-Object { $_.id -notin $afterRbacIds })
+if ($missingPreExistingRbac.Count -gt 0) {
+  throw "FAIL: Cleanup removed pre-existing Azure RBAC assignment(s): $(($missingPreExistingRbac.id) -join ', ')"
+}
+
+$afterEndpoints = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/serviceendpoint/endpoints?api-version=7.1" -Headers $adoHeaders).value
+if (@($afterEndpoints | Where-Object name -IEQ $AdoScName).Count -gt 0) {
+  throw "FAIL: Lab service connection '$AdoScName' still exists."
+}
+$afterPipelines = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/pipelines?api-version=7.1" -Headers $adoHeaders).value
+if (@($afterPipelines | Where-Object name -IEQ $AdoPipeline).Count -gt 0) {
+  throw "FAIL: Lab pipeline '$AdoPipeline' still exists."
+}
+$afterApps = (Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/applications?`$filter=startswith(displayName,'$appPrefix')&`$select=id,appId,displayName" -Headers $graphHeaders).value
+$baselineAppIds = @($baseline.Principals.AppId)
+$strayApps = @($afterApps | Where-Object { $_.appId -notin $baselineAppIds })
+if ($strayApps.Count -gt 0) {
+  throw "FAIL: Lab workload app registration(s) still exist: $(($strayApps.appId) -join ', ')"
+}
+Write-Host 'Post-cleanup verification passed: lab resources removed and pre-existing grants survived untouched.'
+```

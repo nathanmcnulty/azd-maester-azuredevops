@@ -62,11 +62,14 @@ Describe 'Azure DevOps runtime package integrity' {
     $pipeline | Should -Match "\[version\]'7\.4'"
 
     $permissions = Get-Content -LiteralPath (Join-Path $repoRoot 'azd-permissions.json') -Raw | ConvertFrom-Json
-    $setupEvidence = @($permissions.requirements.evidence | Where-Object { $_.path -eq 'scripts/Setup-PostDeploy.ps1' })
-    $setupEvidence.Count | Should -BeGreaterThan 0
-    $actualSetupHash = (Get-FileHash -LiteralPath (Join-Path $repoRoot 'scripts/Setup-PostDeploy.ps1') -Algorithm SHA256).Hash.ToLowerInvariant()
-    foreach ($entry in $setupEvidence) {
-      $entry.sha256 | Should -Be $actualSetupHash
+    @($permissions.gaps).Count | Should -Be 0
+    $allEvidence = @($permissions.requirements.evidence)
+    $allEvidence.Count | Should -BeGreaterThan 0
+    foreach ($entry in $allEvidence) {
+      $targetFile = Join-Path $repoRoot $entry.path
+      Test-Path -LiteralPath $targetFile -PathType Leaf | Should -BeTrue
+      $actualHash = (Get-FileHash -LiteralPath $targetFile -Algorithm SHA256).Hash.ToLowerInvariant()
+      $entry.sha256 | Should -Be $actualHash
     }
   }
 }

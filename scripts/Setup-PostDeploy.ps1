@@ -68,7 +68,22 @@ param(
   [bool]$ValidatePipelineRun,
 
   [Parameter(Mandatory = $false)]
-  [bool]$FailOnTestFailures
+  [bool]$FailOnTestFailures,
+
+  [Parameter(Mandatory = $false)]
+  [string]$MailRecipient,
+
+  [Parameter(Mandatory = $false)]
+  [string]$MailSender,
+
+  [Parameter(Mandatory = $false)]
+  [switch]$ApproveGraphGrantChanges,
+
+  [Parameter(Mandatory = $false)]
+  [switch]$ApproveMailSendGrant,
+
+  [Parameter(Mandatory = $false)]
+  [switch]$SkipGraphGrantChanges
 )
 
 Set-StrictMode -Version Latest
@@ -233,6 +248,127 @@ function Get-OptionalPropertyValue {
 
   return $null
 }
+function Set-AdoPipelineResourceAuthorization {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$Organization,
+
+    [Parameter(Mandatory = $true)]
+    [string]$Project,
+
+    [Parameter(Mandatory = $true)]
+    [ValidateSet('endpoint', 'repository')]
+    [string]$ResourceType,
+
+    [Parameter(Mandatory = $true)]
+    [string]$ResourceId,
+
+    [Parameter(Mandatory = $true)]
+    [string]$ResourceLabel,
+
+    [Parameter(Mandatory = $true)]
+    [int]$PipelineId,
+
+    [Parameter(Mandatory = $false)]
+    [bool]$OwnedResource = $false,
+
+    [Parameter(Mandatory = $false)]
+    [bool]$RestrictToSinglePipeline = $false,
+
+    [Parameter(Mandatory = $false)]
+    [string]$TenantId
+  )
+
+  if ($PipelineId -le 0) {
+    throw "A valid positive PipelineId is required to authorize $ResourceType '$ResourceLabel'."
+  }
+
+  $projectEncoded = [System.Uri]::EscapeDataString($Project)
+  $permissionsUri = "https://dev.azure.com/$Organization/$projectEncoded/_apis/pipelines/pipelinePermissions/$ResourceType/$($ResourceId)?api-version=7.1-preview.1"
+  $existingResponse = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
+  $existingAllPipelines = $false
+  $existingAuthorizedPipelines = @()
+  if (-not [string]::IsNullOrWhiteSpace($existingResponse.Content)) {
+    $existingPayload = $existingResponse.Content | ConvertFrom-Json
+    if ($existingPayload -and $existingPayload.PSObject.Properties['allPipelines'] -and $existingPayload.allPipelines) {
+      $existingAllPipelines = ConvertTo-BoolOrDefault -Value ([string]$existingPayload.allPipelines.authorized) -Default $false
+    }
+    if ($existingPayload -and $existingPayload.PSObject.Properties['pipelines'] -and $existingPayload.pipelines) {
+      $existingAuthorizedPipelines = @($existingPayload.pipelines | Where-Object {
+          ConvertTo-BoolOrDefault -Value ([string]$_.authorized) -Default $false
+        })
+    }
+  }
+
+  if ($existingAllPipelines -and -not $OwnedResource) {
+    throw "Azure DevOps $ResourceType '$ResourceLabel' currently authorizes all project pipelines (allPipelines=true). Restrict it to pipeline '$PipelineId' or use an environment-owned resource before continuing."
+  }
+
+  $otherAuthorized = @($existingAuthorizedPipelines | Where-Object { [int]$_.id -ne $PipelineId })
+  if ($RestrictToSinglePipeline -and $otherAuthorized.Count -gt 0 -and -not $OwnedResource) {
+    $otherIds = ($otherAuthorized | ForEach-Object { [string]$_.id }) -join ', '
+    throw "Azure DevOps $ResourceType '$ResourceLabel' authorizes unexpected pipeline(s) [$otherIds] in addition to '$PipelineId'."
+  }
+
+  $needsPatch = $existingAllPipelines -or
+    (@($existingAuthorizedPipelines | Where-Object { [int]$_.id -eq $PipelineId }).Count -eq 0) -or
+    ($RestrictToSinglePipeline -and $otherAuthorized.Count -gt 0)
+
+  if ($needsPatch) {
+    Write-Host "Granting pipeline '$PipelineId' access to $ResourceType '$ResourceLabel' (allPipelines=false)..."
+    $pipelineEntries = [Collections.Generic.List[hashtable]]::new()
+    $pipelineEntries.Add(@{ id = $PipelineId; authorized = $true })
+    if ($RestrictToSinglePipeline -and $OwnedResource) {
+      foreach ($other in $otherAuthorized) {
+        $pipelineEntries.Add(@{ id = [int]$other.id; authorized = $false })
+      }
+    }
+
+    $patchBody = @{
+      allPipelines = @{
+        authorized = $false
+      }
+      pipelines = @($pipelineEntries.ToArray())
+    } | ConvertTo-Json -Depth 10 -Compress
+
+    Invoke-AdoRestMethod -Method PATCH -Uri $permissionsUri -TenantId $TenantId -Payload $patchBody | Out-Null
+  }
+
+  $verifiedResponse = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
+  $verifiedAllPipelines = $true
+  $verifiedPipelineAuthorized = $false
+  $verifiedOtherAuthorized = @()
+  if (-not [string]::IsNullOrWhiteSpace($verifiedResponse.Content)) {
+    $verifiedPayload = $verifiedResponse.Content | ConvertFrom-Json
+    $verifiedAllPipelines = if ($verifiedPayload -and $verifiedPayload.PSObject.Properties['allPipelines'] -and $verifiedPayload.allPipelines) {
+      ConvertTo-BoolOrDefault -Value ([string]$verifiedPayload.allPipelines.authorized) -Default $false
+    }
+    else {
+      $false
+    }
+    if ($verifiedPayload -and $verifiedPayload.PSObject.Properties['pipelines'] -and $verifiedPayload.pipelines) {
+      $activePipelines = @($verifiedPayload.pipelines | Where-Object {
+          ConvertTo-BoolOrDefault -Value ([string]$_.authorized) -Default $false
+        })
+      $verifiedPipelineAuthorized = @($activePipelines | Where-Object { [int]$_.id -eq $PipelineId }).Count -eq 1
+      $verifiedOtherAuthorized = @($activePipelines | Where-Object { [int]$_.id -ne $PipelineId })
+    }
+  }
+
+  if ($verifiedAllPipelines) {
+    throw "Azure DevOps $ResourceType '$ResourceLabel' still authorizes all project pipelines after authorization readback."
+  }
+  if (-not $verifiedPipelineAuthorized) {
+    throw "Azure DevOps $ResourceType '$ResourceLabel' was not authorized for pipeline '$PipelineId' after readback."
+  }
+  if ($RestrictToSinglePipeline -and $verifiedOtherAuthorized.Count -gt 0) {
+    $otherIds = ($verifiedOtherAuthorized | ForEach-Object { [string]$_.id }) -join ', '
+    throw "Azure DevOps $ResourceType '$ResourceLabel' still authorizes unexpected pipeline(s) [$otherIds] after readback."
+  }
+
+  return $true
+}
+
 function Test-AdoServiceConnectionAuthorizedForPipelines {
   param(
     [Parameter(Mandatory = $true)]
@@ -247,47 +383,26 @@ function Test-AdoServiceConnectionAuthorizedForPipelines {
     [Parameter(Mandatory = $true)]
     [string]$ServiceConnectionName,
 
+    [Parameter(Mandatory = $true)]
+    [int]$PipelineId,
+
+    [Parameter(Mandatory = $false)]
+    [bool]$OwnedResource = $true,
+
     [Parameter(Mandatory = $false)]
     [string]$TenantId
   )
 
-  $projectEncoded = [System.Uri]::EscapeDataString($Project)
-  $permissionsUri = "https://dev.azure.com/$Organization/$projectEncoded/_apis/pipelines/pipelinePermissions/endpoint/$($ServiceConnectionId)?api-version=7.1-preview.1"
-  $existingResponse = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
-  if (-not [string]::IsNullOrWhiteSpace($existingResponse.Content)) {
-    $existingPayload = $existingResponse.Content | ConvertFrom-Json
-    if ($existingPayload -and $existingPayload.PSObject.Properties['allPipelines']) {
-      $existingAuthorized = ConvertTo-BoolOrDefault -Value ([string]$existingPayload.allPipelines.authorized) -Default $false
-      if ($existingAuthorized) {
-        return $true
-      }
-    }
-  }
-
-  Write-Host "Granting pipeline access to service connection '$ServiceConnectionName'..."
-  $patchBody = @{
-    allPipelines = @{
-      authorized = $true
-    }
-    pipelines = @()
-  } | ConvertTo-Json -Depth 10 -Compress
-
-  Invoke-AdoRestMethod -Method PATCH -Uri $permissionsUri -TenantId $TenantId -Payload $patchBody | Out-Null
-
-  $verifiedResponse = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
-  $verifiedAuthorized = $false
-  if (-not [string]::IsNullOrWhiteSpace($verifiedResponse.Content)) {
-    $verifiedPayload = $verifiedResponse.Content | ConvertFrom-Json
-    if ($verifiedPayload -and $verifiedPayload.PSObject.Properties['allPipelines']) {
-      $verifiedAuthorized = ConvertTo-BoolOrDefault -Value ([string]$verifiedPayload.allPipelines.authorized) -Default $false
-    }
-  }
-
-  if (-not $verifiedAuthorized) {
-    throw "Service connection '$ServiceConnectionName' was not authorized for pipelines. Grant permission in Azure DevOps and rerun setup."
-  }
-
-  return $true
+  return Set-AdoPipelineResourceAuthorization `
+    -Organization $Organization `
+    -Project $Project `
+    -ResourceType 'endpoint' `
+    -ResourceId $ServiceConnectionId `
+    -ResourceLabel $ServiceConnectionName `
+    -PipelineId $PipelineId `
+    -OwnedResource $OwnedResource `
+    -RestrictToSinglePipeline $true `
+    -TenantId $TenantId
 }
 
 function Set-AdoRepositoryAuthorizedForPipelines {
@@ -307,32 +422,75 @@ function Set-AdoRepositoryAuthorizedForPipelines {
     [Parameter(Mandatory = $true)]
     [string]$RepositoryName,
 
+    [Parameter(Mandatory = $true)]
+    [int]$PipelineId,
+
+    [Parameter(Mandatory = $false)]
+    [bool]$OwnedResource = $false,
+
+    [Parameter(Mandatory = $false)]
+    [string]$TenantId
+  )
+
+  $null = Set-AdoPipelineResourceAuthorization `
+    -Organization $Organization `
+    -Project $Project `
+    -ResourceType 'repository' `
+    -ResourceId "$ProjectId.$RepositoryId" `
+    -ResourceLabel $RepositoryName `
+    -PipelineId $PipelineId `
+    -OwnedResource $OwnedResource `
+    -RestrictToSinglePipeline $false `
+    -TenantId $TenantId
+}
+
+function Assert-AdoPipelineBinding {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$Organization,
+
+    [Parameter(Mandatory = $true)]
+    [string]$Project,
+
+    [Parameter(Mandatory = $true)]
+    [int]$PipelineId,
+
+    [Parameter(Mandatory = $true)]
+    [string]$ExpectedRepositoryId,
+
+    [Parameter(Mandatory = $true)]
+    [string]$ExpectedYamlPath,
+
     [Parameter(Mandatory = $false)]
     [string]$TenantId
   )
 
   $projectEncoded = [System.Uri]::EscapeDataString($Project)
-  $permissionsUri = "https://dev.azure.com/$Organization/$projectEncoded/_apis/pipelines/pipelinePermissions/repository/$($ProjectId).$($RepositoryId)?api-version=7.1-preview.1"
-  $existingResponse = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
-  if (-not [string]::IsNullOrWhiteSpace($existingResponse.Content)) {
-    $existingPayload = $existingResponse.Content | ConvertFrom-Json
-    if ($existingPayload -and $existingPayload.PSObject.Properties['allPipelines']) {
-      $existingAuthorized = ConvertTo-BoolOrDefault -Value ([string]$existingPayload.allPipelines.authorized) -Default $false
-      if ($existingAuthorized) {
-        return
-      }
-    }
+  $pipelineUri = "https://dev.azure.com/$Organization/$projectEncoded/_apis/pipelines/$($PipelineId)?api-version=7.1"
+  $response = Invoke-AdoRestMethod -Method GET -Uri $pipelineUri -TenantId $TenantId
+  if ([string]::IsNullOrWhiteSpace($response.Content)) {
+    throw "Azure DevOps pipeline '$PipelineId' definition could not be read for binding verification."
   }
 
-  Write-Host "Granting pipeline access to repository '$RepositoryName'..."
-  $patchBody = @{
-    allPipelines = @{
-      authorized = $true
-    }
-    pipelines   = @()
-  } | ConvertTo-Json -Depth 10 -Compress
+  $definition = $response.Content | ConvertFrom-Json
+  $config = Get-OptionalPropertyValue -InputObject $definition -PropertyNames @('configuration')
+  $configType = [string](Get-OptionalPropertyValue -InputObject $config -PropertyNames @('type'))
+  $actualPath = [string](Get-OptionalPropertyValue -InputObject $config -PropertyNames @('path'))
+  $repoObj = Get-OptionalPropertyValue -InputObject $config -PropertyNames @('repository')
+  $repoType = [string](Get-OptionalPropertyValue -InputObject $repoObj -PropertyNames @('type'))
+  $actualRepoId = [string](Get-OptionalPropertyValue -InputObject $repoObj -PropertyNames @('id'))
 
-  Invoke-AdoRestMethod -Method PATCH -Uri $permissionsUri -TenantId $TenantId -Payload $patchBody | Out-Null
+  $normalizedExpectedPath = '/' + $ExpectedYamlPath.Trim().TrimStart('/')
+  $normalizedActualPath = '/' + $actualPath.Trim().TrimStart('/')
+
+  if ($configType -ine 'yaml' -or $repoType -ine 'azureReposGit' -or
+      $actualRepoId -ine $ExpectedRepositoryId -or $normalizedActualPath -cne $normalizedExpectedPath) {
+    throw ("Azure DevOps pipeline '$PipelineId' does not match the expected generated binding. " +
+      "Expected repo='$ExpectedRepositoryId' path='$normalizedExpectedPath' (yaml/azureReposGit); " +
+      "actual repo='$actualRepoId' path='$normalizedActualPath' ($configType/$repoType).")
+  }
+
+  return $definition
 }
 
 function Test-AzureRoleAssignment {
@@ -450,11 +608,16 @@ function Push-RepositoryFiles {
     }
 
     if (-not $statusOutput) {
+      $commitSha = ((& git -C $tempPath rev-parse HEAD) -join '').Trim()
+      if ($LASTEXITCODE -ne 0) {
+        throw 'git rev-parse HEAD failed.'
+      }
       return [pscustomobject]@{
         Pushed     = $false
         Changed    = $false
         Branch     = $Branch
         Repository = $RepositoryUrl
+        CommitSha  = $commitSha
       }
     }
 
@@ -468,11 +631,17 @@ function Push-RepositoryFiles {
       throw "git push origin $Branch failed."
     }
 
+    $commitSha = ((& git -C $tempPath rev-parse HEAD) -join '').Trim()
+    if ($LASTEXITCODE -ne 0) {
+      throw 'git rev-parse HEAD failed.'
+    }
+
     return [pscustomobject]@{
       Pushed     = $true
       Changed    = $true
       Branch     = $Branch
       Repository = $RepositoryUrl
+      CommitSha  = $commitSha
     }
   }
   finally {
@@ -555,6 +724,8 @@ $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $projectRoot
 
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-SetupHelpers.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'AdoConsentGate.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'Maester.AssessmentEvidence.psm1') -Force
 Import-Module Az.Accounts -Force
 
 $adopsInstallMessage = "PowerShell module 'ADOPS' is required to configure Azure DevOps. Install now to continue postprovision setup."
@@ -685,6 +856,33 @@ if (-not $PSBoundParameters.ContainsKey('FailOnTestFailures')) {
   # and stored env values of 'true' would otherwise propagate indefinitely, causing pipeline failures.
   $FailOnTestFailures = $false
 }
+if (-not $PSBoundParameters.ContainsKey('MailRecipient')) {
+  $MailRecipient = if ($env:MAIL_RECIPIENT) { $env:MAIL_RECIPIENT } else { Get-EnvValue -Lines $envLines -Name 'MAIL_RECIPIENT' }
+}
+if (-not $PSBoundParameters.ContainsKey('MailSender')) {
+  $MailSender = if ($env:MAIL_SENDER) { $env:MAIL_SENDER } else { Get-EnvValue -Lines $envLines -Name 'MAIL_SENDER' }
+}
+if (-not $PSBoundParameters.ContainsKey('ApproveGraphGrantChanges')) {
+  $approveGraphValue = if ($env:APPROVE_GRAPH_GRANT_CHANGES) { $env:APPROVE_GRAPH_GRANT_CHANGES } else { Get-EnvValue -Lines $envLines -Name 'APPROVE_GRAPH_GRANT_CHANGES' }
+  $ApproveGraphGrantChanges = ConvertTo-BoolOrDefault -Value $approveGraphValue -Default $false
+}
+if (-not $PSBoundParameters.ContainsKey('ApproveMailSendGrant')) {
+  $approveMailValue = if ($env:APPROVE_MAIL_SEND_GRANT) { $env:APPROVE_MAIL_SEND_GRANT } else { Get-EnvValue -Lines $envLines -Name 'APPROVE_MAIL_SEND_GRANT' }
+  $ApproveMailSendGrant = ConvertTo-BoolOrDefault -Value $approveMailValue -Default $false
+}
+if (-not $PSBoundParameters.ContainsKey('SkipGraphGrantChanges')) {
+  $skipGraphValue = if ($env:SKIP_GRAPH_GRANT_CHANGES) { $env:SKIP_GRAPH_GRANT_CHANGES } else { Get-EnvValue -Lines $envLines -Name 'SKIP_GRAPH_GRANT_CHANGES' }
+  $SkipGraphGrantChanges = ConvertTo-BoolOrDefault -Value $skipGraphValue -Default $false
+}
+
+$mailConfig = Assert-MaesterMailConfiguration `
+  -MailRecipient ([string]$MailRecipient) `
+  -MailSender ([string]$MailSender) `
+  -ApproveMailSendGrant ([bool]$ApproveMailSendGrant)
+
+if (-not $PushPipelineFiles -and $ValidatePipelineRun) {
+  throw 'ValidatePipelineRun=true requires PushPipelineFiles=true so setup can bind validation to the exact generated commit SHA.'
+}
 
 $SubscriptionId = Test-RequiredValue -Value $SubscriptionId -Name 'SubscriptionId'
 $AdoOrganization = Test-RequiredValue -Value $AdoOrganization -Name 'AdoOrganization'
@@ -769,6 +967,18 @@ $projectInfo = Get-ADOPSProject -Name $AdoProject -Organization $AdoOrganization
 if (-not $projectInfo) {
   throw "Azure DevOps project '$AdoProject' was not found in organization '$AdoOrganization'."
 }
+$projectVisibility = [string](Get-OptionalPropertyValue -InputObject $projectInfo -PropertyNames @('visibility'))
+if ([string]::IsNullOrWhiteSpace($projectVisibility)) {
+  $projectEncodedCheck = [System.Uri]::EscapeDataString($AdoProject)
+  $projectDetailsResponse = Invoke-AdoRestMethod -Method GET -Uri "https://dev.azure.com/$AdoOrganization/_apis/projects/$($projectEncodedCheck)?api-version=7.1" -TenantId $TenantId
+  if (-not [string]::IsNullOrWhiteSpace($projectDetailsResponse.Content)) {
+    $projectDetailsObj = $projectDetailsResponse.Content | ConvertFrom-Json
+    $projectVisibility = [string](Get-OptionalPropertyValue -InputObject $projectDetailsObj -PropertyNames @('visibility'))
+  }
+}
+if ($projectVisibility -ine 'private') {
+  throw "Azure DevOps project '$AdoProject' has visibility '$projectVisibility'. Maester assessment reports and artifacts must only be published to a private Azure DevOps project."
+}
 
 $requestedRepositoryName = $AdoRepositoryName
 $repositoryCreatedByEnvironment = ConvertTo-BoolOrDefault `
@@ -822,14 +1032,8 @@ if ([string]::IsNullOrWhiteSpace($repositoryUrl)) {
 }
 
 $projectId = [string](Get-OptionalPropertyValue -InputObject $projectInfo -PropertyNames @('id'))
-if (-not [string]::IsNullOrWhiteSpace($projectId)) {
-  Set-AdoRepositoryAuthorizedForPipelines `
-    -Organization $AdoOrganization `
-    -Project $AdoProject `
-    -ProjectId $projectId `
-    -RepositoryId $repositoryId `
-    -RepositoryName $AdoRepositoryName `
-    -TenantId $TenantId
+if ([string]::IsNullOrWhiteSpace($projectId)) {
+  throw "Could not determine project id for Azure DevOps project '$AdoProject'."
 }
 
 $serviceConnection = $null
@@ -997,14 +1201,6 @@ $serviceConnection = Set-ADOPSServiceConnection `
   -WorkloadIdentityFederationSubject $workloadSubject `
   -Description "Maester federated identity service connection for environment '$EnvironmentName'"
 
-$serviceConnectionAuthorized = Test-AdoServiceConnectionAuthorizedForPipelines `
-  -Organization $AdoOrganization `
-  -Project $AdoProject `
-  -ServiceConnectionId $serviceConnectionId `
-  -ServiceConnectionName $AdoServiceConnectionName `
-  -TenantId $TenantId
-
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_AUTHORIZED' -Value $serviceConnectionAuthorized.ToString().ToLower()
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_ORGANIZATION' -Value $AdoOrganization
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PROJECT' -Value $AdoProject
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY' -Value $AdoRepositoryName
@@ -1088,14 +1284,37 @@ if ($webAppResource) {
 
 Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'AZDO_BASE_ROLE_ASSIGNMENT_IDS' -Values @($baseRoleAssignmentIds)
 
-Write-Host 'Granting Microsoft Graph permissions for Maester...'
-$mailRecipientForGraph = if ($env:MAIL_RECIPIENT) { $env:MAIL_RECIPIENT.Trim() } else { '' }
-$includeMailSend = -not [string]::IsNullOrWhiteSpace($mailRecipientForGraph)
-& (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Grant-MaesterGraphPermissions.ps1') `
-  -TenantId $TenantId `
+Write-Host 'Evaluating Microsoft Graph permission grant plan for Maester...'
+$includeMailSend = [bool]$mailConfig.Enabled
+$graphSpResponse = Invoke-GraphRestRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'&`$select=id,appId,appRoles" -TenantId $TenantId
+$graphSpMatches = @($graphSpResponse.value)
+if ($graphSpMatches.Count -ne 1) {
+  throw "Expected exactly one Microsoft Graph service principal in tenant '$TenantId', found $($graphSpMatches.Count)."
+}
+$preGraphAssignments = Get-MaesterGraphAppRoleAssignments -PrincipalObjectId $servicePrincipal.Id -TenantId $TenantId
+$graphGrantPlan = Resolve-MaesterGraphGrantPlan `
   -PrincipalObjectId $servicePrincipal.Id `
+  -GraphServicePrincipal $graphSpMatches[0] `
+  -CurrentAssignments $preGraphAssignments `
   -PermissionProfile $PermissionProfile `
   -IncludeMailSend $includeMailSend
+$consentDecision = Assert-MaesterConsentGate `
+  -GrantPlan $graphGrantPlan `
+  -ApproveGraphGrantChanges ([bool]$ApproveGraphGrantChanges) `
+  -ApproveMailSendGrant ([bool]$ApproveMailSendGrant) `
+  -SkipGraphGrantChanges ([bool]$SkipGraphGrantChanges)
+
+Write-Host "Graph consent gate: $($consentDecision.Action) - $($consentDecision.Reason)"
+if ($consentDecision.Action -eq 'ApplyApprovedGrantChanges') {
+  & (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Grant-MaesterGraphPermissions.ps1') `
+    -TenantId $TenantId `
+    -PrincipalObjectId $servicePrincipal.Id `
+    -PermissionProfile $PermissionProfile `
+    -IncludeMailSend $includeMailSend
+}
+$postGraphAssignments = Get-MaesterGraphAppRoleAssignments -PrincipalObjectId $servicePrincipal.Id -TenantId $TenantId
+$graphRoleAssignmentIds = @($postGraphAssignments | Where-Object { $_.PSObject.Properties['id'] -and $_.id } | ForEach-Object { [string]$_.id } | Sort-Object -Unique)
+Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'AZDO_GRAPH_ROLE_ASSIGNMENT_IDS' -Values $graphRoleAssignmentIds
 
 $exchangeSetupStatus = if ($IncludeExchange) { 'pending' } else { 'disabled' }
 $teamsSetupStatus = if ($IncludeTeams) { 'pending' } else { 'disabled' }
@@ -1566,7 +1785,8 @@ $replacementMap = @{
   '__TENANT_ID__' = $TenantId
   '__SUBSCRIPTION_ID__' = $SubscriptionId
   '__CLIENT_ID__' = $aadApplication.AppId
-  '__MAIL_RECIPIENT__' = $(if ($env:MAIL_RECIPIENT) { $env:MAIL_RECIPIENT } else { '' })
+  '__MAIL_RECIPIENT__' = $mailConfig.MailRecipient
+  '__MAIL_SENDER__' = $mailConfig.MailSender
   '__FAIL_ON_TEST_FAILURES__' = $FailOnTestFailures.ToString().ToLower()
 }
 
@@ -1603,6 +1823,7 @@ $pushResult = [pscustomobject]@{
   Changed    = $false
   Branch     = $DefaultBranch
   Repository = $repositoryUrl
+  CommitSha  = ''
 }
 
 $manualFilesPath = $null
@@ -1610,15 +1831,13 @@ if ($PushPipelineFiles) {
   try {
     $pushResult = Push-RepositoryFiles -RepositoryUrl $repositoryUrl -Branch $DefaultBranch -BearerToken $devOpsToken -Files $pipelineFiles
     if ($pushResult.Pushed) {
-      Write-Host "Pipeline files pushed to repository '$AdoRepositoryName' branch '$DefaultBranch'."
+      Write-Host "Pipeline files pushed to repository '$AdoRepositoryName' branch '$DefaultBranch' (commit $($pushResult.CommitSha))."
     }
     elseif (-not $pushResult.Changed) {
-      Write-Host 'Pipeline files were already up to date. No push was required.'
+      Write-Host "Pipeline files were already up to date at commit $($pushResult.CommitSha). No push was required."
     }
   }
   catch {
-    Write-Warning "Automatic pipeline file push failed. Falling back to manual instructions. Error: $($_.Exception.Message)"
-
     $manualFilesPath = Join-Path -Path $projectRoot -ChildPath ("outputs/{0}-pipeline-files" -f $EnvironmentName)
     if (Test-Path -Path $manualFilesPath) {
       Remove-DirectoryQuiet -Path $manualFilesPath
@@ -1634,7 +1853,11 @@ if ($PushPipelineFiles) {
       Set-Content -Path $target -Value $file.Content -Encoding utf8
     }
 
-    Write-Warning "Manual pipeline files created at: $manualFilesPath"
+    Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_FILES_PUSHED' -Value 'false'
+    Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_MANUAL_PIPELINE_FILES_PATH' -Value $manualFilesPath
+    throw ("Automatic pipeline file push to repository '$AdoRepositoryName' failed. " +
+      "Diagnostic files were written to '$manualFilesPath'. Setup stopped to prevent reusing or validating an older pipeline commit. " +
+      "Error: $($_.Exception.Message)")
   }
 }
 
@@ -1642,14 +1865,15 @@ if (-not $PushPipelineFiles) {
   Write-Host 'PushPipelineFiles=false, skipping automatic repository push.'
 }
 
+$expectedCommitSha = [string](Get-OptionalPropertyValue -InputObject $pushResult -PropertyNames @('CommitSha'))
+if ($PushPipelineFiles -and $expectedCommitSha -notmatch '^[0-9a-fA-F]{40}$') {
+  throw "Generated pipeline push did not return a valid 40-character Git commit SHA (got '$expectedCommitSha')."
+}
+
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_FILES_PUSHED' -Value $pushResult.Pushed.ToString().ToLower()
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_COMMIT_SHA' -Value $expectedCommitSha.ToLowerInvariant()
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_FAIL_ON_TEST_FAILURES' -Value $FailOnTestFailures.ToString().ToLower()
-if ($manualFilesPath) {
-  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_MANUAL_PIPELINE_FILES_PATH' -Value $manualFilesPath
-}
-else {
-  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_MANUAL_PIPELINE_FILES_PATH' -Value ''
-}
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_MANUAL_PIPELINE_FILES_PATH' -Value ''
 
 $pipeline = $null
 try {
@@ -1661,26 +1885,52 @@ catch {
 
 if (-not $pipeline) {
   Write-Host "Creating pipeline '$AdoPipelineName'..."
-  try {
-    $pipeline = New-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Repository $AdoRepositoryName -YamlPath "/$pipelineRepoPath" -Organization $AdoOrganization
-  } catch {
-    if ($manualFilesPath) {
-      throw "Pipeline creation failed because the YAML file is not yet in repository '$AdoRepositoryName'. Upload files from '$manualFilesPath' and rerun Setup-PostDeploy.ps1. Error: $($_.Exception.Message)"
-    }
-    throw
-  }
+  $pipeline = New-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Repository $AdoRepositoryName -YamlPath "/$pipelineRepoPath" -Organization $AdoOrganization
 }
 
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_NAME' -Value $AdoPipelineName
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_ID' -Value ([string]$pipeline.id)
+$pipelineIdInt = 0
+if (-not [int]::TryParse([string]$pipeline.id, [ref]$pipelineIdInt) -or $pipelineIdInt -le 0) {
+  throw "Could not determine numeric pipeline id for '$AdoPipelineName'."
+}
 
-$pipelineUrl = "https://dev.azure.com/$AdoOrganization/$AdoProject/_build?definitionId=$($pipeline.id)"
+$null = Assert-AdoPipelineBinding `
+  -Organization $AdoOrganization `
+  -Project $AdoProject `
+  -PipelineId $pipelineIdInt `
+  -ExpectedRepositoryId $repositoryId `
+  -ExpectedYamlPath "/$pipelineRepoPath" `
+  -TenantId $TenantId
+
+Set-AdoRepositoryAuthorizedForPipelines `
+  -Organization $AdoOrganization `
+  -Project $AdoProject `
+  -ProjectId $projectId `
+  -RepositoryId $repositoryId `
+  -RepositoryName $AdoRepositoryName `
+  -PipelineId $pipelineIdInt `
+  -OwnedResource ([bool]$repositoryCreatedByEnvironment) `
+  -TenantId $TenantId
+
+$serviceConnectionAuthorized = Test-AdoServiceConnectionAuthorizedForPipelines `
+  -Organization $AdoOrganization `
+  -Project $AdoProject `
+  -ServiceConnectionId $serviceConnectionId `
+  -ServiceConnectionName $AdoServiceConnectionName `
+  -PipelineId $pipelineIdInt `
+  -OwnedResource $true `
+  -TenantId $TenantId
+
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_AUTHORIZED' -Value $serviceConnectionAuthorized.ToString().ToLower()
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_NAME' -Value $AdoPipelineName
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_ID' -Value ([string]$pipelineIdInt)
+
+$pipelineUrl = "https://dev.azure.com/$AdoOrganization/$AdoProject/_build?definitionId=$pipelineIdInt"
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_URL' -Value $pipelineUrl
 
 $validationResult = [pscustomobject]@{
   ValidationPassed = 'skipped'
   PipelineName     = $AdoPipelineName
-  PipelineId       = $pipeline.id
+  PipelineId       = [string]$pipelineIdInt
   RunId            = 'n/a'
   FinalState       = 'skipped'
   FinalResult      = 'skipped'
@@ -1688,12 +1938,33 @@ $validationResult = [pscustomobject]@{
   CompletedAt      = (Get-Date).ToString('o')
 }
 
+$expectedWorkloads = @('Graph')
+if ($IncludeExchange) { $expectedWorkloads += @('ExchangeOnline', 'SecurityCompliance') }
+if ($IncludeTeams) { $expectedWorkloads += 'Teams' }
+if ($IncludeAzure) { $expectedWorkloads += 'Azure' }
+
 if ($ValidatePipelineRun) {
   Write-Host 'Starting and validating initial Azure DevOps pipeline run...'
+  $expectedSourceHashes = Get-MaesterEvidenceSource -ScriptsRoot $PSScriptRoot -LockPath (Join-Path $projectRoot 'runtime-packages.lock.json')
+  $validationStartedAt = [datetimeoffset]::UtcNow
   $validationResult = & "$PSScriptRoot\Invoke-PipelineValidation.ps1" `
     -AdoOrganization $AdoOrganization `
     -AdoProject $AdoProject `
     -PipelineName $AdoPipelineName `
+    -ExpectedPipelineId $pipelineIdInt `
+    -ExpectedRepositoryId $repositoryId `
+    -ExpectedYamlPath "/$pipelineRepoPath" `
+    -ExpectedCommitSha $expectedCommitSha.ToLowerInvariant() `
+    -ExpectedSource $expectedSourceHashes `
+    -ExpectedTenantId $TenantId `
+    -ExpectedClientId $aadApplication.AppId `
+    -ExpectedSubscriptionId $SubscriptionId `
+    -ExpectedWorkloads $expectedWorkloads `
+    -ExpectStorage ([bool](-not [string]::IsNullOrWhiteSpace($storageResource.name))) `
+    -ExpectWebApp ([bool]$includeWebApp) `
+    -ExpectMail ([bool]$mailConfig.Enabled) `
+    -StorageAccountName $storageResource.name `
+    -NotBefore $validationStartedAt `
     -Branch $DefaultBranch `
     -TimeoutMinutes 30 `
     -SubscriptionId $SubscriptionId `
@@ -1736,6 +2007,11 @@ $summaryLines += "Pipeline auto-push enabled: $($PushPipelineFiles.ToString().To
 $summaryLines += "Pipeline validation enabled: $($ValidatePipelineRun.ToString().ToLower())"
 $summaryLines += "Fail pipeline step on Maester failed tests: $($FailOnTestFailures.ToString().ToLower())"
 $summaryLines += "Pipeline files push result: $($pushResult.Pushed.ToString().ToLower())"
+$summaryLines += "Pipeline commit SHA: $(if ($expectedCommitSha) { $expectedCommitSha.ToLowerInvariant() } else { 'n/a' })"
+$summaryLines += "Graph consent gate action: $($consentDecision.Action)"
+$summaryLines += "Graph app role assignment ids: $(@($graphRoleAssignmentIds) -join ';')"
+$summaryLines += "Mail delivery enabled: $($mailConfig.Enabled.ToString().ToLower())"
+$summaryLines += "Mail sender: $(if ($mailConfig.MailSender) { $mailConfig.MailSender } else { 'n/a' })"
 $summaryLines += "Manual pipeline files path: $(if ($manualFilesPath) { $manualFilesPath } else { 'n/a' })"
 $summaryLines += "Schedule cron: $ScheduleCron"
 $summaryLines += "Default branch: $DefaultBranch"

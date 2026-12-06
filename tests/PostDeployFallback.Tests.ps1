@@ -1,5 +1,9 @@
 BeforeAll {
-  $setupPath = Join-Path $PSScriptRoot '../scripts/Setup-PostDeploy.ps1'
+  $repoRoot = Split-Path $PSScriptRoot -Parent
+  $setupPath = Join-Path $repoRoot 'scripts/Setup-PostDeploy.ps1'
+  Import-Module (Join-Path $repoRoot 'scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1') -Force
+  Import-Module (Join-Path $repoRoot 'scripts/AdoConsentGate.psm1') -Force
+
   $tokens = $null
   $parseErrors = $null
   $setupAst = [Management.Automation.Language.Parser]::ParseFile(
@@ -9,7 +13,14 @@ BeforeAll {
   )
   $parseErrors | Should -BeNullOrEmpty
 
-  foreach ($functionName in @('Push-RepositoryFiles', 'Remove-DirectoryQuiet')) {
+  foreach ($functionName in @(
+      'Get-OptionalPropertyValue',
+      'Set-AdoPipelineResourceAuthorization',
+      'Test-AdoServiceConnectionAuthorizedForPipelines',
+      'Set-AdoRepositoryAuthorizedForPipelines',
+      'Assert-AdoPipelineBinding',
+      'Push-RepositoryFiles',
+      'Remove-DirectoryQuiet')) {
     $definition = $setupAst.FindAll({
         param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName
@@ -39,6 +50,10 @@ Describe 'Azure DevOps repository staging path' {
           return
         }
       }
+      elseif ($args -contains 'rev-parse') {
+        $global:LASTEXITCODE = 0
+        return ('a' * 40)
+      }
       $global:LASTEXITCODE = 0
     }
   }
@@ -59,7 +74,7 @@ Describe 'Azure DevOps repository staging path' {
     }
   }
 
-  It 'uses the platform temporary directory when TEMP is absent and cleans a no-change clone' {
+  It 'uses the platform temporary directory when TEMP is absent, returns CommitSha, and cleans a no-change clone' {
     $result = Push-RepositoryFiles `
       -RepositoryUrl 'https://example.invalid/repository' `
       -Branch 'main' `
@@ -68,6 +83,7 @@ Describe 'Azure DevOps repository staging path' {
 
     $result.Pushed | Should -BeFalse
     $result.Changed | Should -BeFalse
+    $result.CommitSha | Should -Be ('a' * 40)
     $script:cloneDestination | Should -Not -BeNullOrEmpty
     $script:cloneDestination | Should -BeLike "$([IO.Path]::GetTempPath())*"
     Test-Path -LiteralPath $script:cloneDestination | Should -BeFalse
@@ -86,5 +102,96 @@ Describe 'Azure DevOps repository staging path' {
 
     $script:cloneDestination | Should -Not -BeNullOrEmpty
     Test-Path -LiteralPath $script:cloneDestination | Should -BeFalse
+  }
+}
+
+Describe 'Pipeline-scoped WIF endpoint and repository authorization' {
+  BeforeEach {
+    $script:adoCalls = [Collections.Generic.List[object]]::new()
+    $script:currentPermState = @{ allPipelines = @{ authorized = $false }; pipelines = @() }
+
+    function global:Invoke-AdoRestMethod {
+      param([string]$Method, [string]$Uri, [string]$TenantId, [string]$Payload)
+      $script:adoCalls.Add([pscustomobject]@{ Method = $Method; Uri = $Uri; Payload = $Payload })
+      if ($Method -eq 'PATCH') {
+        $patch = $Payload | ConvertFrom-Json
+        $script:currentPermState = @{
+          allPipelines = @{ authorized = [bool]$patch.allPipelines.authorized }
+          pipelines    = @($patch.pipelines)
+        }
+        return [pscustomobject]@{ Content = ($script:currentPermState | ConvertTo-Json -Depth 6) }
+      }
+      return [pscustomobject]@{ Content = ($script:currentPermState | ConvertTo-Json -Depth 6) }
+    }
+  }
+
+  AfterEach {
+    Remove-Item Function:\Invoke-AdoRestMethod -ErrorAction SilentlyContinue
+  }
+
+  It 'authorizes only the exact generated pipeline ID with allPipelines=false and verifies readback' {
+    $ok = Test-AdoServiceConnectionAuthorizedForPipelines `
+      -Organization 'org' -Project 'proj' -ServiceConnectionId 'sc-1' `
+      -ServiceConnectionName 'maester-sc' -PipelineId 42 -OwnedResource $true
+    $ok | Should -BeTrue
+    $patchCall = @($script:adoCalls | Where-Object Method -EQ 'PATCH')
+    $patchCall.Count | Should -Be 1
+    $body = $patchCall[0].Payload | ConvertFrom-Json
+    $body.allPipelines.authorized | Should -BeFalse
+    @($body.pipelines).Count | Should -Be 1
+    $body.pipelines[0].id | Should -Be 42
+    $body.pipelines[0].authorized | Should -BeTrue
+  }
+
+  It 'reconciles owned allPipelines=true back to false while rejecting unowned allPipelines=true' {
+    $script:currentPermState = @{ allPipelines = @{ authorized = $true }; pipelines = @() }
+    { Set-AdoRepositoryAuthorizedForPipelines -Organization 'org' -Project 'proj' -ProjectId 'p1' -RepositoryId 'r1' -RepositoryName 'shared-repo' -PipelineId 42 -OwnedResource $false } |
+      Should -Throw '*authorizes all project pipelines*'
+
+    $script:currentPermState = @{ allPipelines = @{ authorized = $true }; pipelines = @(@{ id = 99; authorized = $true }) }
+    $ok = Test-AdoServiceConnectionAuthorizedForPipelines -Organization 'org' -Project 'proj' -ServiceConnectionId 'sc-1' -ServiceConnectionName 'maester-sc' -PipelineId 42 -OwnedResource $true
+    $ok | Should -BeTrue
+    $script:currentPermState.allPipelines.authorized | Should -BeFalse
+  }
+}
+
+Describe 'Pre-write consent and scoped mail gate (AdoConsentGate)' {
+  It 'requires explicit MAIL_SENDER and APPROVE_MAIL_SEND_GRANT when MAIL_RECIPIENT is set' {
+    (Assert-MaesterMailConfiguration -MailRecipient '' -MailSender '' -ApproveMailSendGrant $false).Enabled | Should -BeFalse
+    { Assert-MaesterMailConfiguration -MailRecipient 'secops@contoso.com' -MailSender '' -ApproveMailSendGrant $true } |
+      Should -Throw '*consent.mailSenderScopeRequired*'
+    { Assert-MaesterMailConfiguration -MailRecipient 'secops@contoso.com' -MailSender 'maester@contoso.com' -ApproveMailSendGrant $false } |
+      Should -Throw '*consent.mailSendScopeApprovalRequired*'
+    $ok = Assert-MaesterMailConfiguration -MailRecipient 'secops@contoso.com' -MailSender 'maester@contoso.com' -ApproveMailSendGrant $true
+    $ok.Enabled | Should -BeTrue
+    $ok.MailSender | Should -Be 'maester@contoso.com'
+  }
+
+  It 'gates missing Graph grants before writes and supports narrow -SkipGraphGrantChanges mode' {
+    $graphSp = [pscustomobject]@{
+      id       = 'graph-sp-id'
+      appId    = '00000003-0000-0000-c000-000000000000'
+      appRoles = @(
+        'Directory.Read.All', 'DirectoryRecommendations.Read.All', 'IdentityRiskEvent.Read.All',
+        'Policy.Read.All', 'Policy.Read.ConditionalAccess', 'RoleManagement.Read.All',
+        'Reports.Read.All', 'UserAuthenticationMethod.Read.All', 'Mail.Send'
+      ) | ForEach-Object { [pscustomobject]@{ id = "id-$_"; value = $_; isEnabled = $true; allowedMemberTypes = @('Application') } }
+    }
+
+    $missingPlan = Resolve-MaesterGraphGrantPlan -PrincipalObjectId 'sp-1' -GraphServicePrincipal $graphSp -CurrentAssignments @() -PermissionProfile 'Minimal' -IncludeMailSend $false
+    $missingPlan.RequiresGrantChanges | Should -BeTrue
+    { Assert-MaesterConsentGate -GrantPlan $missingPlan -ApproveGraphGrantChanges $false -SkipGraphGrantChanges $false } |
+      Should -Throw '*consent.explicitApprovalRequired*'
+    { Assert-MaesterConsentGate -GrantPlan $missingPlan -ApproveGraphGrantChanges $false -SkipGraphGrantChanges $true } |
+      Should -Throw '*consent.grantChangesRequiredWhileSkipped*'
+    (Assert-MaesterConsentGate -GrantPlan $missingPlan -ApproveGraphGrantChanges $true -SkipGraphGrantChanges $false).Action |
+      Should -Be 'ApplyApprovedGrantChanges'
+
+    $satisfiedAssignments = @($graphSp.appRoles | Where-Object value -NE 'Mail.Send' | ForEach-Object {
+        [pscustomobject]@{ id = "assign-$($_.value)"; principalId = 'sp-1'; resourceId = 'graph-sp-id'; appRoleId = $_.id }
+      })
+    $narrowPlan = Resolve-MaesterGraphGrantPlan -PrincipalObjectId 'sp-1' -GraphServicePrincipal $graphSp -CurrentAssignments $satisfiedAssignments -PermissionProfile 'Minimal' -IncludeMailSend $false
+    (Assert-MaesterConsentGate -GrantPlan $narrowPlan -ApproveGraphGrantChanges $false -SkipGraphGrantChanges $true).Action |
+      Should -Be 'NoGrantChangesRequired'
   }
 }
