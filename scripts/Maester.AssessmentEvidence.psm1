@@ -348,8 +348,10 @@ function Get-MaesterAssessmentEvidence {
         $fileProp = $row.PSObject.Properties['ScriptBlockFile']
         $expectedSource = [string]$catEntry.Source
         $expectedFile = ([string]$catEntry.File).Replace('\', '/')
+        $expectedFormat = if ($catEntry.PSObject.Properties['Format']) { [string]$catEntry.Format } else { '' }
         $actualFile = if ($fileProp -and $fileProp.Value -is [string]) { $fileProp.Value.Replace('\', '/') } else { '' }
         if (-not $sourceProp -or $sourceProp.Value -isnot [string] -or -not $equals.Equals($sourceProp.Value, $expectedSource)) { continue }
+        if (-not [string]::IsNullOrWhiteSpace($expectedFormat) -and -not $equals.Equals($row.Format, $expectedFormat)) { continue }
         if (-not [string]::IsNullOrWhiteSpace($expectedFile) -and -not $equals.Equals($actualFile, $expectedFile)) { continue }
         $executedForWorkload.Add($row.Id)
       }
@@ -676,12 +678,15 @@ function Send-Maester300Mail {
     throw 'assessment.mailPayloadInvalid'
   }
 
+  # Graph POST /users/{id}/sendMail returns HTTP 202 Accepted, which establishes
+  # submission acceptance only (not mailbox delivery). Record 'Accepted' unless
+  # separate delivery verification evidence exists.
   $escapedSender = [uri]::EscapeDataString($trimmedSender)
   $sendMailUri = "https://graph.microsoft.com/v1.0/users/$escapedSender/sendMail"
   Invoke-MgGraphRequest -Method POST -Uri $sendMailUri -Body $mailRequestBody -ContentType 'application/json' -ErrorAction Stop | Out-Null
 
   return [ordered]@{
-    Status     = 'Sent'
+    Status     = 'Accepted'
     RequestUri = $sendMailUri
   }
 }
@@ -834,7 +839,7 @@ function Assert-MaesterAdoValidationReceipt {
       throw 'publication'
     }
     if ($r.Publication.WebApp -cne $(if ($ExpectWebApp) { 'Published' } else { 'Disabled' })) { throw 'publication' }
-    if ($r.Publication.Mail -cne $(if ($ExpectMail) { 'Sent' } else { 'Disabled' })) { throw 'publication' }
+    if ($r.Publication.Mail -cne $(if ($ExpectMail) { 'Accepted' } else { 'Disabled' })) { throw 'publication' }
 
     return $r
   }

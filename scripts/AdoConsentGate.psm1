@@ -45,11 +45,14 @@ function Assert-MaesterMailConfiguration {
   param(
     [AllowEmptyString()][string]$MailRecipient = '',
     [AllowEmptyString()][string]$MailSender = '',
-    [bool]$ApproveMailSendGrant = $false
+    [bool]$ApproveMailSendGrant = $false,
+    [bool]$VerifiedEffectiveSenderScope = $false,
+    [AllowEmptyString()][string]$SenderScopeEvidence = ''
   )
 
   $recipientTrimmed = if ([string]::IsNullOrWhiteSpace($MailRecipient)) { '' } else { $MailRecipient.Trim() }
   $senderTrimmed = if ([string]::IsNullOrWhiteSpace($MailSender)) { '' } else { $MailSender.Trim() }
+  $evidenceTrimmed = if ([string]::IsNullOrWhiteSpace($SenderScopeEvidence)) { '' } else { $SenderScopeEvidence.Trim() }
 
   if ([string]::IsNullOrWhiteSpace($recipientTrimmed)) {
     return [pscustomobject]@{
@@ -61,8 +64,7 @@ function Assert-MaesterMailConfiguration {
 
   if ([string]::IsNullOrWhiteSpace($senderTrimmed)) {
     throw ("consent.mailSenderScopeRequired: MAIL_RECIPIENT is configured without an explicit approved sender mailbox (MAIL_SENDER / -MailSender). " +
-      "Using the recipient as UserId does not scope tenant-wide Mail.Send. Configure MAIL_SENDER with mailbox-scoped Exchange RBAC for Applications " +
-      "(or ApplicationAccessPolicy) and retry.")
+      "Using the recipient as UserId does not scope tenant-wide Mail.Send. Configure MAIL_SENDER and prove effective mailbox restriction before enabling mail mode.")
   }
 
   if (-not $ApproveMailSendGrant) {
@@ -70,10 +72,17 @@ function Assert-MaesterMailConfiguration {
       "requires explicit mailbox-scope approval (-ApproveMailSendGrant / APPROVE_MAIL_SEND_GRANT=true) confirming Mail.Send is scoped to '$senderTrimmed'.")
   }
 
+  if (-not $VerifiedEffectiveSenderScope -or [string]::IsNullOrWhiteSpace($evidenceTrimmed)) {
+    throw ("consent.mailSenderScopeNotProven: Mail mode to '$recipientTrimmed' from '$senderTrimmed' remains blocked because effective mailbox restriction " +
+      "is not separately proven. Microsoft documents that Exchange Application RBAC is additive with Entra application Mail.Send and can leave tenant-wide " +
+      "send authority. Prove effective mailbox restriction separately (-VerifiedEffectiveSenderScope with -SenderScopeEvidence) before enabling mail mode.")
+  }
+
   return [pscustomobject]@{
-    Enabled       = $true
-    MailRecipient = $recipientTrimmed
-    MailSender    = $senderTrimmed
+    Enabled             = $true
+    MailRecipient       = $recipientTrimmed
+    MailSender          = $senderTrimmed
+    SenderScopeEvidence = $evidenceTrimmed
   }
 }
 

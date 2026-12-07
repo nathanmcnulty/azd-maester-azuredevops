@@ -177,6 +177,52 @@ function Compress-BytesToGzip {
   }
 }
 
+function Expand-GzipBytes {
+  param(
+    [Parameter(Mandatory = $true)]
+    [byte[]]$CompressedBytes
+  )
+
+  $inputStream = [System.IO.MemoryStream]::new($CompressedBytes, $false)
+  $gzipStream = [System.IO.Compression.GzipStream]::new($inputStream, [System.IO.Compression.CompressionMode]::Decompress)
+  $outputStream = [System.IO.MemoryStream]::new()
+  try {
+    $gzipStream.CopyTo($outputStream)
+    return ,$outputStream.ToArray()
+  }
+  finally {
+    $outputStream.Dispose()
+    $gzipStream.Dispose()
+    $inputStream.Dispose()
+  }
+}
+
+function Assert-PrivateAdoProjectAtPublication {
+  $collectionUri = [string]$env:SYSTEM_COLLECTIONURI
+  $projectIdOrName = if (-not [string]::IsNullOrWhiteSpace([string]$env:SYSTEM_TEAMPROJECTID)) {
+    [string]$env:SYSTEM_TEAMPROJECTID
+  }
+  else {
+    [string]$env:SYSTEM_TEAMPROJECT
+  }
+  $systemToken = [string]$env:SYSTEM_ACCESSTOKEN
+
+  if ([string]::IsNullOrWhiteSpace($collectionUri) -or
+      [string]::IsNullOrWhiteSpace($projectIdOrName) -or
+      [string]::IsNullOrWhiteSpace($systemToken)) {
+    throw 'assessment.projectPrivacyUnverified: SYSTEM_COLLECTIONURI, SYSTEM_TEAMPROJECT/ID, and SYSTEM_ACCESSTOKEN are required to verify Azure DevOps project visibility is private at publication.'
+  }
+
+  $baseUri = $collectionUri.TrimEnd('/')
+  $projectEncoded = [System.Uri]::EscapeDataString($projectIdOrName)
+  $uri = "$baseUri/_apis/projects/$($projectEncoded)?api-version=7.1"
+  $project = Invoke-RestMethod -Method GET -Uri $uri -Headers @{ Authorization = "Bearer $systemToken" } -ErrorAction Stop
+  $visibility = if ($project -and $project.PSObject.Properties['visibility']) { [string]$project.visibility } else { '' }
+  if ($visibility -ine 'private') {
+    throw "assessment.projectNotPrivate: Azure DevOps project '$projectIdOrName' has visibility '$visibility'. Refusing to publish private assessment reports."
+  }
+}
+
 function Assert-PrivateStorageContainer {
   param(
     [Parameter(Mandatory = $true)]
@@ -566,20 +612,54 @@ $publication = [ordered]@{
 }
 
 try {
+  # Verify ADO project privacy at publication time (covers scheduled runs, not just setup).
+  Assert-PrivateAdoProjectAtPublication
+
+  # Stage ONLY the evidence-accepted byte snapshots FIRST so a staging failure
+  # never leaves storage 'latest' advanced without staged ADO artifacts.
+  New-Item -Path $stagedArtifactFolder -ItemType Directory -Force | Out-Null
+  $stagedReportPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'assessment.html'
+  $stagedLatestPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'latest.html'
+  $stagedJsonPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'assessment.json'
+  $stagedJunitPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'test-results.xml'
+  $stagedArchivePath = Join-Path -Path $stagedArtifactFolder -ChildPath $archiveBlobName
+  $stagedReceiptPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'assessment-evidence.json'
+
+  [IO.File]::WriteAllBytes($stagedReportPath, $verifiedReportBytes)
+  [IO.File]::WriteAllBytes($stagedLatestPath, $verifiedReportBytes)
+  [IO.File]::WriteAllBytes($stagedJsonPath, $verifiedJsonBytes)
+  [IO.File]::WriteAllBytes($stagedJunitPath, $verifiedJunitBytes)
+  [IO.File]::WriteAllBytes($stagedArchivePath, $archiveGzipBytes)
+
   if (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
-    Write-Host "Uploading verified reports to private storage account '$StorageAccountName' (archive before latest)..."
+    Write-Host "Uploading verified reports to private storage account '$StorageAccountName' (archive content verified before latest)..."
     $storageContext = New-AzStorageContext -StorageAccountName $StorageAccountName -UseConnectedAccount
 
     Assert-PrivateStorageContainer -StorageContext $storageContext -ContainerName 'archive'
     Assert-PrivateStorageContainer -StorageContext $storageContext -ContainerName 'latest'
 
-    # Publish immutable archive FIRST; never advance latest if archive upload fails.
+    # Publish immutable archive FIRST and verify downloaded archive bytes BEFORE advancing latest.
     Set-AzStorageBlobContent -File $tempArchiveGzipPath -Container 'archive' -Blob $archiveBlobName -Context $storageContext -Force -ErrorAction Stop | Out-Null
-    Get-AzStorageBlob -Container 'archive' -Blob $archiveBlobName -Context $storageContext -ErrorAction Stop | Out-Null
+    $verifiedArchiveDownloadPath = Join-Path -Path $tempPublishDir -ChildPath 'verify-archive.html.gz'
+    Get-AzStorageBlobContent -Container 'archive' -Blob $archiveBlobName -Destination $verifiedArchiveDownloadPath -Context $storageContext -Force -ErrorAction Stop | Out-Null
+    $downloadedArchiveBytes = [IO.File]::ReadAllBytes($verifiedArchiveDownloadPath)
+    $downloadedArchiveSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($downloadedArchiveBytes)).ToLowerInvariant()
+    if ($downloadedArchiveSha -cne $archiveGzipSha256) {
+      throw "assessment.archiveUploadDigestMismatch: Uploaded archive '$archiveBlobName' SHA-256 '$downloadedArchiveSha' disagreed with expected '$archiveGzipSha256'."
+    }
+    $downloadedArchiveExpandedSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData((Expand-GzipBytes -CompressedBytes $downloadedArchiveBytes))).ToLowerInvariant()
+    if ($downloadedArchiveExpandedSha -cne [string]$assessmentEvidence.ReportSha256) {
+      throw "assessment.archiveUploadContentMismatch: Decompressed uploaded archive '$archiveBlobName' SHA-256 '$downloadedArchiveExpandedSha' disagreed with expected '$($assessmentEvidence.ReportSha256)'."
+    }
     $publication.Archive = 'Published'
 
     Set-AzStorageBlobContent -File $tempLatestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force -ErrorAction Stop | Out-Null
-    Get-AzStorageBlob -Container 'latest' -Blob 'latest.html' -Context $storageContext -ErrorAction Stop | Out-Null
+    $verifiedLatestDownloadPath = Join-Path -Path $tempPublishDir -ChildPath 'verify-latest.html'
+    Get-AzStorageBlobContent -Container 'latest' -Blob 'latest.html' -Destination $verifiedLatestDownloadPath -Context $storageContext -Force -ErrorAction Stop | Out-Null
+    $downloadedLatestSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($verifiedLatestDownloadPath))).ToLowerInvariant()
+    if ($downloadedLatestSha -cne [string]$assessmentEvidence.ReportSha256) {
+      throw "assessment.latestUploadDigestMismatch: Uploaded 'latest.html' SHA-256 '$downloadedLatestSha' disagreed with expected '$($assessmentEvidence.ReportSha256)'."
+    }
     $publication.Latest = 'Published'
   }
   else {
@@ -609,21 +689,6 @@ try {
     $publication.Mail = $mailResult.Status
   }
 
-  # Stage ONLY the evidence-accepted byte snapshots and receipt for ADO artifact/JUnit publishers.
-  New-Item -Path $stagedArtifactFolder -ItemType Directory -Force | Out-Null
-  $stagedReportPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'assessment.html'
-  $stagedLatestPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'latest.html'
-  $stagedJsonPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'assessment.json'
-  $stagedJunitPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'test-results.xml'
-  $stagedArchivePath = Join-Path -Path $stagedArtifactFolder -ChildPath $archiveBlobName
-  $stagedReceiptPath = Join-Path -Path $stagedArtifactFolder -ChildPath 'assessment-evidence.json'
-
-  [IO.File]::WriteAllBytes($stagedReportPath, $verifiedReportBytes)
-  [IO.File]::WriteAllBytes($stagedLatestPath, $verifiedReportBytes)
-  [IO.File]::WriteAllBytes($stagedJsonPath, $verifiedJsonBytes)
-  [IO.File]::WriteAllBytes($stagedJunitPath, $verifiedJunitBytes)
-  [IO.File]::WriteAllBytes($stagedArchivePath, $archiveGzipBytes)
-
   $receipt = [ordered]@{
     SchemaVersion   = 1
     Kind            = 'MaesterAzureDevOpsAssessment'
@@ -649,9 +714,10 @@ try {
     Assessment      = $assessmentEvidence
     Publication     = $publication
   }
-  $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $stagedReceiptPath -Encoding utf8 -ErrorAction Stop
+  $receiptJson = $receipt | ConvertTo-Json -Depth 8
+  [IO.File]::WriteAllText($stagedReceiptPath, $receiptJson, [System.Text.UTF8Encoding]::new($false))
 
-  # Release ADO artifact and JUnit publishers ONLY after verified staging completes.
+  # Release ADO artifact and JUnit publishers ONLY after verified staging and receipt write complete.
   Write-Host '##vso[task.setvariable variable=MAESTER_EVIDENCE_ACCEPTED]true'
 }
 finally {

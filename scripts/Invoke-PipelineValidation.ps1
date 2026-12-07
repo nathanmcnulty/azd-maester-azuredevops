@@ -411,13 +411,23 @@ try {
     Write-Warning "Pipeline run '$runId' completed with result 'failed' because Maester reported $($receipt.Assessment.Counts.FailedCount) policy finding(s). Verified receipt and artifact; treating as successful validation."
   }
 
-  # Verify Azure DevOps Test Management ingested the JUnit results for this exact build.
-  $testRunsResponse = Invoke-ADOPSRestMethod -Method GET -Uri "https://dev.azure.com/$AdoOrganization/$projectEncoded/_apis/test/runs?buildIds=$runId&includeRunDetails=true&api-version=7.1"
+  # Verify Azure DevOps Test Management ingested the JUnit results for this exact build using documented buildUri.
+  $buildUri = if (-not [string]::IsNullOrWhiteSpace($boundBuild.BuildUri)) { $boundBuild.BuildUri } else { "vstfs:///Build/Build/$runId" }
+  $encodedBuildUri = [System.Uri]::EscapeDataString($buildUri)
+  $testRunsResponse = Invoke-ADOPSRestMethod -Method GET -Uri "https://dev.azure.com/$AdoOrganization/$projectEncoded/_apis/test/runs?buildUri=$encodedBuildUri&includeRunDetails=true&api-version=7.1"
   $testRuns = @(Get-OptionalPropertyValue -InputObject $testRunsResponse -PropertyName 'value')
+  $expectedJunitTotal = [int]$receipt.Assessment.JunitTests
+  $expectedJunitFailed = [int]$receipt.Assessment.JunitFailures
+  $expectedJunitSkipped = [int]$receipt.Assessment.JunitSkipped
+  $expectedJunitPassed = $expectedJunitTotal - $expectedJunitFailed - $expectedJunitSkipped - [int]$receipt.Assessment.JunitErrors
   $testIngestion = Assert-BuildTestRunIngestion `
     -TestRuns $testRuns `
-    -ExpectedTotalTests ([int]$receipt.Assessment.JunitTests) `
-    -ExpectedFailedTests ([int]$receipt.Assessment.JunitFailures)
+    -ExpectedBuildId $runId `
+    -ExpectedBuildUri $buildUri `
+    -ExpectedTotalTests $expectedJunitTotal `
+    -ExpectedPassedTests $expectedJunitPassed `
+    -ExpectedFailedTests $expectedJunitFailed `
+    -ExpectedSkippedTests $expectedJunitSkipped
 
   # Verify configured Azure Storage blob locations match the verified receipt digests.
   if ($ExpectStorage -and -not [string]::IsNullOrWhiteSpace($StorageAccountName)) {

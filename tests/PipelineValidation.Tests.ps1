@@ -118,13 +118,39 @@ Describe 'Pipeline definition, build commit, receipt, artifact, and JUnit ingest
       Should -Throw '*validation.commitMismatch*'
   }
 
-  It 'verifies ADO Test Management JUnit ingestion against receipt counts' {
-    $runs = @([pscustomobject]@{ state = 'Completed'; totalTests = 42; unanalyzedTests = 3 })
-    $ing = Assert-BuildTestRunIngestion -TestRuns $runs -ExpectedTotalTests 42 -ExpectedFailedTests 3
+  It 'verifies ADO Test Management JUnit ingestion bound to exact build and exact outcomes' {
+    $runs = @([pscustomobject]@{
+        state              = 'Completed'
+        build              = [pscustomobject]@{ id = '99' }
+        buildConfiguration = [pscustomobject]@{ id = 99; buildUri = 'vstfs:///Build/Build/99' }
+        totalTests         = 42
+        passedTests        = 39
+        unanalyzedTests    = 3
+        notApplicableTests = 0
+        incompleteTests    = 0
+      })
+    $ing = Assert-BuildTestRunIngestion -TestRuns $runs -ExpectedBuildId '99' -ExpectedTotalTests 42 -ExpectedPassedTests 39 -ExpectedFailedTests 3 -ExpectedSkippedTests 0
     $ing.IngestedTotalTests | Should -Be 42
+    $ing.IngestedPassedTests | Should -Be 39
+    $ing.IngestedFailedTests | Should -Be 3
 
-    { Assert-BuildTestRunIngestion -TestRuns @() -ExpectedTotalTests 42 -ExpectedFailedTests 3 } | Should -Throw '*validation.junitNotIngested*'
-    { Assert-BuildTestRunIngestion -TestRuns $runs -ExpectedTotalTests 40 -ExpectedFailedTests 3 } | Should -Throw '*validation.junitCountMismatch*'
+    # Reject missing runs, count mismatch, foreign build, and zero-expected vs reported failures
+    { Assert-BuildTestRunIngestion -TestRuns @() -ExpectedBuildId '99' -ExpectedTotalTests 42 -ExpectedFailedTests 3 } | Should -Throw '*validation.junitNotIngested*'
+    { Assert-BuildTestRunIngestion -TestRuns $runs -ExpectedBuildId '99' -ExpectedTotalTests 40 -ExpectedFailedTests 3 } | Should -Throw '*validation.junitCountMismatch*'
+    { Assert-BuildTestRunIngestion -TestRuns $runs -ExpectedBuildId '100' -ExpectedTotalTests 42 -ExpectedFailedTests 3 } | Should -Throw '*validation.junitBuildMismatch*'
+    { Assert-BuildTestRunIngestion -TestRuns $runs -ExpectedBuildId '99' -ExpectedTotalTests 42 -ExpectedPassedTests 42 -ExpectedFailedTests 0 } | Should -Throw '*validation.junitFailureCountMismatch*'
+
+    # Reject unexpected runStatistics outcome (e.g. Error)
+    $errRun = @([pscustomobject]@{
+        state              = 'Completed'
+        build              = [pscustomobject]@{ id = '99' }
+        totalTests         = 2
+        runStatistics      = @(
+          [pscustomobject]@{ outcome = 'Passed'; count = 1 },
+          [pscustomobject]@{ outcome = 'Error'; count = 1 }
+        )
+      })
+    { Assert-BuildTestRunIngestion -TestRuns $errRun -ExpectedBuildId '99' -ExpectedTotalTests 2 -ExpectedPassedTests 2 -ExpectedFailedTests 0 } | Should -Throw '*validation.junitUnexpectedOutcome*'
   }
 
   It 'validates downloaded 3.0 receipt and exact staged artifact files (rejecting unaccepted files)' {
@@ -223,11 +249,21 @@ Describe 'Maester 3.0.0 runner and pipeline contract' {
     $runnerText | Should -Not -Match 'Compliance-related tests may be skipped'
     $runnerText | Should -Not -Match 'Teams-related tests may be skipped'
 
-    # Archive upload must happen BEFORE latest upload
-    $archiveIdx = $runnerText.IndexOf("-Container 'archive'")
-    $latestIdx = $runnerText.IndexOf("-Container 'latest'")
-    $archiveIdx | Should -BeGreaterThan 0
-    $latestIdx | Should -BeGreaterThan $archiveIdx
+    $validatorText = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts/Invoke-PipelineValidation.ps1') -Raw
+    $validatorText | Should -Match '_apis/test/runs\?buildUri='
+    $validatorText | Should -Not -Match '_apis/test/runs\?buildIds='
+
+    # Project privacy verified at publication, staging before storage, archive content verified before latest
+    $privacyIdx = $runnerText.IndexOf('Assert-PrivateAdoProjectAtPublication')
+    $stageIdx = $runnerText.IndexOf('[IO.File]::WriteAllBytes($stagedReportPath')
+    $archiveUploadIdx = $runnerText.IndexOf("Set-AzStorageBlobContent -File `$tempArchiveGzipPath -Container 'archive'")
+    $archiveVerifyIdx = $runnerText.IndexOf("Get-AzStorageBlobContent -Container 'archive'")
+    $latestUploadIdx = $runnerText.IndexOf("Set-AzStorageBlobContent -File `$tempLatestHtmlPath -Container 'latest'")
+    $privacyIdx | Should -BeGreaterThan 0
+    $stageIdx | Should -BeGreaterThan $privacyIdx
+    $archiveUploadIdx | Should -BeGreaterThan $stageIdx
+    $archiveVerifyIdx | Should -BeGreaterThan $archiveUploadIdx
+    $latestUploadIdx | Should -BeGreaterThan $archiveVerifyIdx
 
     # Gate runs before storage, webapp, mail, staging variable, and findings marker
     $gateIndex = $runnerText.IndexOf('Get-MaesterAssessmentEvidence')
@@ -244,7 +280,8 @@ Describe 'Maester 3.0.0 runner and pipeline contract' {
     $acceptVarIndex | Should -BeGreaterThan $mailIndex
     $markerIndex | Should -BeGreaterThan $acceptVarIndex
 
-    # Pipeline YAML gates both publishers on MAESTER_EVIDENCE_ACCEPTED and publishes published-results only
+    # Pipeline YAML maps SYSTEM_ACCESSTOKEN, gates both publishers on MAESTER_EVIDENCE_ACCEPTED, and publishes published-results only
+    $templateText | Should -Match 'SYSTEM_ACCESSTOKEN:\s*\$\(System\.AccessToken\)'
     $templateText | Should -Match "MAESTER_EVIDENCE_ACCEPTED:\s*'false'"
     $templateText | Should -Match 'publish:\s*\$\(System\.DefaultWorkingDirectory\)/published-results'
     $templateText | Should -Match "testResultsFiles:\s*'published-results/test-results\.xml'"

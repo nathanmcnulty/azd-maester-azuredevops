@@ -89,6 +89,40 @@ Describe 'Azure DevOps repository staging path' {
     Test-Path -LiteralPath $script:cloneDestination | Should -BeFalse
   }
 
+  It 'preserves exact runner and lockfile bytes without adding a trailing newline' {
+    $runnerPath = Join-Path $repoRoot 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'
+    $expectedBytes = [IO.File]::ReadAllBytes($runnerPath)
+    $expectedSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($expectedBytes)).ToLowerInvariant()
+    $script:writtenSha = $null
+    $script:writtenLength = -1
+
+    function git {
+      if ($args -contains 'clone') {
+        $script:cloneDestination = [string]$args[-1]
+      }
+      elseif ($args -contains 'add') {
+        $writtenPath = Join-Path $script:cloneDestination 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'
+        $writtenBytes = [IO.File]::ReadAllBytes($writtenPath)
+        $script:writtenLength = $writtenBytes.Length
+        $script:writtenSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($writtenBytes)).ToLowerInvariant()
+      }
+      elseif ($args -contains 'rev-parse') {
+        $global:LASTEXITCODE = 0
+        return ('a' * 40)
+      }
+      $global:LASTEXITCODE = 0
+    }
+
+    $null = Push-RepositoryFiles `
+      -RepositoryUrl 'https://example.invalid/repository' `
+      -Branch 'main' `
+      -BearerToken 'fixture-token' `
+      -Files @([pscustomobject]@{ Path = 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'; Bytes = $expectedBytes })
+
+    $script:writtenLength | Should -Be $expectedBytes.Length
+    $script:writtenSha | Should -Be $expectedSha
+  }
+
   It 'preserves the clone failure and cleans its staging directory when TEMP is absent' {
     $script:failClone = $true
 
@@ -143,10 +177,22 @@ Describe 'Pipeline-scoped WIF endpoint and repository authorization' {
     $body.pipelines[0].authorized | Should -BeTrue
   }
 
-  It 'reconciles owned allPipelines=true back to false while rejecting unowned allPipelines=true' {
+  It 'reconciles owned allPipelines=true back to false while rejecting unowned allPipelines=true and protecting reused endpoints' {
     $script:currentPermState = @{ allPipelines = @{ authorized = $true }; pipelines = @() }
     { Set-AdoRepositoryAuthorizedForPipelines -Organization 'org' -Project 'proj' -ProjectId 'p1' -RepositoryId 'r1' -RepositoryName 'shared-repo' -PipelineId 42 -OwnedResource $false } |
       Should -Throw '*authorizes all project pipelines*'
+
+    # Reused (unowned) service connection with another authorized pipeline must fail closed without revoking it
+    $script:currentPermState = @{ allPipelines = @{ authorized = $false }; pipelines = @(@{ id = 99; authorized = $true }) }
+    { Test-AdoServiceConnectionAuthorizedForPipelines -Organization 'org' -Project 'proj' -ServiceConnectionId 'sc-1' -ServiceConnectionName 'shared-sc' -PipelineId 42 -OwnedResource $false } |
+      Should -Throw '*authorizes unexpected pipeline(s)*'
+
+    # Owned newly created repository restricts to single pipeline and revokes unexpected pipelines
+    $script:currentPermState = @{ allPipelines = @{ authorized = $true }; pipelines = @(@{ id = 99; authorized = $true }) }
+    Set-AdoRepositoryAuthorizedForPipelines -Organization 'org' -Project 'proj' -ProjectId 'p1' -RepositoryId 'r1' -RepositoryName 'owned-repo' -PipelineId 42 -OwnedResource $true
+    $script:currentPermState.allPipelines.authorized | Should -BeFalse
+    @($script:currentPermState.pipelines | Where-Object { $_.authorized -and [int]$_.id -eq 99 }).Count | Should -Be 0
+    @($script:currentPermState.pipelines | Where-Object { $_.authorized -and [int]$_.id -eq 42 }).Count | Should -Be 1
 
     $script:currentPermState = @{ allPipelines = @{ authorized = $true }; pipelines = @(@{ id = 99; authorized = $true }) }
     $ok = Test-AdoServiceConnectionAuthorizedForPipelines -Organization 'org' -Project 'proj' -ServiceConnectionId 'sc-1' -ServiceConnectionName 'maester-sc' -PipelineId 42 -OwnedResource $true
@@ -156,13 +202,15 @@ Describe 'Pipeline-scoped WIF endpoint and repository authorization' {
 }
 
 Describe 'Pre-write consent and scoped mail gate (AdoConsentGate)' {
-  It 'requires explicit MAIL_SENDER and APPROVE_MAIL_SEND_GRANT when MAIL_RECIPIENT is set' {
+  It 'blocks mail unless explicit MAIL_SENDER, APPROVE_MAIL_SEND_GRANT, and proven effective sender scope are supplied' {
     (Assert-MaesterMailConfiguration -MailRecipient '' -MailSender '' -ApproveMailSendGrant $false).Enabled | Should -BeFalse
     { Assert-MaesterMailConfiguration -MailRecipient 'secops@contoso.com' -MailSender '' -ApproveMailSendGrant $true } |
       Should -Throw '*consent.mailSenderScopeRequired*'
     { Assert-MaesterMailConfiguration -MailRecipient 'secops@contoso.com' -MailSender 'maester@contoso.com' -ApproveMailSendGrant $false } |
       Should -Throw '*consent.mailSendScopeApprovalRequired*'
-    $ok = Assert-MaesterMailConfiguration -MailRecipient 'secops@contoso.com' -MailSender 'maester@contoso.com' -ApproveMailSendGrant $true
+    { Assert-MaesterMailConfiguration -MailRecipient 'secops@contoso.com' -MailSender 'maester@contoso.com' -ApproveMailSendGrant $true } |
+      Should -Throw '*consent.mailSenderScopeNotProven*'
+    $ok = Assert-MaesterMailConfiguration -MailRecipient 'secops@contoso.com' -MailSender 'maester@contoso.com' -ApproveMailSendGrant $true -VerifiedEffectiveSenderScope $true -SenderScopeEvidence 'ApplicationAccessPolicy verified for maester@contoso.com'
     $ok.Enabled | Should -BeTrue
     $ok.MailSender | Should -Be 'maester@contoso.com'
   }

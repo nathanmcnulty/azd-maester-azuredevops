@@ -71,8 +71,14 @@ function Assert-PipelineBuildBinding {
     }
   }
 
+  $actualBuildUri = [string](Get-RecordProperty $Build 'uri')
+  if ([string]::IsNullOrWhiteSpace($actualBuildUri)) {
+    $actualBuildUri = "vstfs:///Build/Build/$actualRunId"
+  }
+
   return [pscustomobject]@{
     BuildId         = $actualRunId
+    BuildUri        = $actualBuildUri
     PipelineId      = $actualDefId
     RepositoryId    = $actualRepoId
     SourceCommitSha = $actualCommit.ToLowerInvariant()
@@ -122,37 +128,166 @@ function Assert-BuildTestRunIngestion {
   [CmdletBinding()]
   param(
     [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$TestRuns,
+    [Parameter(Mandatory)][string]$ExpectedBuildId,
     [Parameter(Mandatory)][int]$ExpectedTotalTests,
-    [Parameter(Mandatory)][int]$ExpectedFailedTests
+    [Parameter(Mandatory)][int]$ExpectedFailedTests,
+    [int]$ExpectedPassedTests = -1,
+    [int]$ExpectedSkippedTests = 0,
+    [string]$ExpectedBuildUri = ''
   )
 
-  $completedRuns = @($TestRuns | Where-Object {
-      $null -ne $_ -and [string](Get-RecordProperty $_ 'state') -ieq 'Completed'
-    })
-  if ($completedRuns.Count -lt 1) {
+  $resolvedBuildUri = if (-not [string]::IsNullOrWhiteSpace($ExpectedBuildUri)) {
+    $ExpectedBuildUri
+  }
+  else {
+    "vstfs:///Build/Build/$ExpectedBuildId"
+  }
+  $resolvedExpectedPassed = if ($ExpectedPassedTests -ge 0) {
+    $ExpectedPassedTests
+  }
+  else {
+    $ExpectedTotalTests - $ExpectedFailedTests - $ExpectedSkippedTests
+  }
+  if ($resolvedExpectedPassed -lt 0 -or $ExpectedFailedTests -lt 0 -or $ExpectedSkippedTests -lt 0) {
+    throw 'validation.junitExpectedCountsInvalid: Expected JUnit outcome counts must be non-negative.'
+  }
+
+  $matchedRuns = [Collections.Generic.List[object]]::new()
+  foreach ($run in @($TestRuns)) {
+    if ($null -eq $run) {
+      throw 'validation.junitBuildMismatch: Azure DevOps returned a null test run entry.'
+    }
+
+    $buildObj = Get-RecordProperty $run 'build'
+    $buildConfigObj = Get-RecordProperty $run 'buildConfiguration'
+    $runBuildId = [string](Get-RecordProperty $buildObj 'id')
+    if ([string]::IsNullOrWhiteSpace($runBuildId)) {
+      $runBuildId = [string](Get-RecordProperty $buildConfigObj 'id')
+    }
+    if ([string]::IsNullOrWhiteSpace($runBuildId) -or $runBuildId -cne $ExpectedBuildId) {
+      throw "validation.junitBuildMismatch: Azure DevOps test run was bound to build '$runBuildId', expected '$ExpectedBuildId'."
+    }
+
+    $runBuildUri = [string](Get-RecordProperty $buildConfigObj 'buildUri')
+    if ([string]::IsNullOrWhiteSpace($runBuildUri)) {
+      $runBuildUri = [string](Get-RecordProperty $buildObj 'uri')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($runBuildUri) -and $runBuildUri -ine $resolvedBuildUri) {
+      throw "validation.junitBuildMismatch: Azure DevOps test run buildUri '$runBuildUri' disagreed with expected '$resolvedBuildUri'."
+    }
+
+    $state = [string](Get-RecordProperty $run 'state')
+    if ($state -ine 'Completed') {
+      throw "validation.junitIncomplete: Azure DevOps test run for build '$ExpectedBuildId' is in state '$state' instead of 'Completed'."
+    }
+
+    $matchedRuns.Add($run)
+  }
+
+  if ($matchedRuns.Count -lt 1) {
     throw 'validation.junitNotIngested: No completed Azure DevOps test run was attached to the build.'
   }
 
   $totalIngested = 0
+  $totalPassed = 0
   $totalFailed = 0
-  foreach ($run in $completedRuns) {
-    $runTotal = Get-RecordProperty $run 'totalTests'
-    $runFailed = Get-RecordProperty $run 'unanalyzedTests'
-    if ($null -ne $runTotal) { $totalIngested += [int]$runTotal }
-    if ($null -ne $runFailed) { $totalFailed += [int]$runFailed }
+  $totalSkipped = 0
+
+  foreach ($run in $matchedRuns) {
+    $runTotalProp = Get-RecordProperty $run 'totalTests'
+    if ($null -eq $runTotalProp) {
+      throw 'validation.junitOutcomeMismatch: Azure DevOps test run omitted totalTests.'
+    }
+    $runTotal = [int]$runTotalProp
+
+    $incompleteProp = Get-RecordProperty $run 'incompleteTests'
+    if ($null -ne $incompleteProp -and [int]$incompleteProp -ne 0) {
+      throw "validation.junitOutcomeMismatch: Azure DevOps test run reported $([int]$incompleteProp) incomplete test(s)."
+    }
+
+    $runStats = @(Get-RecordProperty $run 'runStatistics' | Where-Object { $null -ne $_ })
+    $runPassed = 0
+    $runFailed = 0
+    $runSkipped = 0
+
+    if ($runStats.Count -gt 0) {
+      foreach ($stat in $runStats) {
+        $outcome = [string](Get-RecordProperty $stat 'outcome')
+        $countVal = Get-RecordProperty $stat 'count'
+        if ($null -eq $countVal) {
+          throw 'validation.junitOutcomeMismatch: Azure DevOps test runStatistics entry omitted count.'
+        }
+        $countInt = [int]$countVal
+        if ($countInt -lt 0) {
+          throw "validation.junitOutcomeMismatch: Azure DevOps test runStatistics reported negative count '$countInt'."
+        }
+        if ($countInt -eq 0) { continue }
+        switch -Exact ($outcome) {
+          'Passed' { $runPassed += $countInt }
+          'Failed' { $runFailed += $countInt }
+          'NotExecuted' { $runSkipped += $countInt }
+          'NotApplicable' { $runSkipped += $countInt }
+          'None' { $runSkipped += $countInt }
+          default {
+            throw "validation.junitUnexpectedOutcome: Azure DevOps test run reported unexpected outcome '$outcome' with count $countInt."
+          }
+        }
+      }
+      # Cross-check top-level fields if present
+      $passedTop = Get-RecordProperty $run 'passedTests'
+      $failedTop = Get-RecordProperty $run 'unanalyzedTests'
+      $skippedTop = Get-RecordProperty $run 'notApplicableTests'
+      if ($null -ne $passedTop -and [int]$passedTop -ne $runPassed) {
+        throw "validation.junitOutcomeMismatch: Test run passedTests ($([int]$passedTop)) disagreed with runStatistics ($runPassed)."
+      }
+      if ($null -ne $failedTop -and [int]$failedTop -ne $runFailed) {
+        throw "validation.junitOutcomeMismatch: Test run unanalyzedTests ($([int]$failedTop)) disagreed with runStatistics ($runFailed)."
+      }
+      if ($null -ne $skippedTop -and [int]$skippedTop -ne $runSkipped) {
+        throw "validation.junitOutcomeMismatch: Test run notApplicableTests ($([int]$skippedTop)) disagreed with runStatistics ($runSkipped)."
+      }
+    }
+    else {
+      $passedTop = Get-RecordProperty $run 'passedTests'
+      $failedTop = Get-RecordProperty $run 'unanalyzedTests'
+      $skippedTop = Get-RecordProperty $run 'notApplicableTests'
+      if ($null -eq $passedTop -or $null -eq $failedTop) {
+        throw 'validation.junitOutcomeMismatch: Azure DevOps test run omitted passedTests/unanalyzedTests and runStatistics.'
+      }
+      $runPassed = [int]$passedTop
+      $runFailed = [int]$failedTop
+      $runSkipped = if ($null -ne $skippedTop) { [int]$skippedTop } else { 0 }
+    }
+
+    if (($runPassed + $runFailed + $runSkipped) -ne $runTotal) {
+      throw "validation.junitOutcomeMismatch: Test run outcome sum (Passed=$runPassed, Failed=$runFailed, Skipped=$runSkipped) did not equal totalTests ($runTotal)."
+    }
+
+    $totalIngested += $runTotal
+    $totalPassed += $runPassed
+    $totalFailed += $runFailed
+    $totalSkipped += $runSkipped
   }
 
   if ($totalIngested -ne $ExpectedTotalTests) {
     throw "validation.junitCountMismatch: Azure DevOps ingested $totalIngested test(s), expected $ExpectedTotalTests from the verified receipt."
   }
-  if ($ExpectedFailedTests -gt 0 -and $totalFailed -lt $ExpectedFailedTests) {
-    throw "validation.junitFailureCountMismatch: Azure DevOps ingested $totalFailed failed test(s), expected at least $ExpectedFailedTests."
+  if ($totalFailed -ne $ExpectedFailedTests) {
+    throw "validation.junitFailureCountMismatch: Azure DevOps ingested $totalFailed failed test(s), expected exactly $ExpectedFailedTests."
+  }
+  if ($totalPassed -ne $resolvedExpectedPassed) {
+    throw "validation.junitOutcomeMismatch: Azure DevOps ingested $totalPassed passed test(s), expected exactly $resolvedExpectedPassed."
+  }
+  if ($totalSkipped -ne $ExpectedSkippedTests) {
+    throw "validation.junitOutcomeMismatch: Azure DevOps ingested $totalSkipped skipped/not-applicable test(s), expected exactly $ExpectedSkippedTests."
   }
 
   return [pscustomobject]@{
-    CompletedTestRunCount = $completedRuns.Count
+    CompletedTestRunCount = $matchedRuns.Count
     IngestedTotalTests    = $totalIngested
+    IngestedPassedTests   = $totalPassed
     IngestedFailedTests   = $totalFailed
+    IngestedSkippedTests  = $totalSkipped
   }
 }
 

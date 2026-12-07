@@ -5,14 +5,14 @@ BeforeAll {
   $script:fixtureTenantId = '11111111-1111-4111-8111-111111111111'
   $script:fixtureRunId = '22222222-2222-4222-8222-222222222222'
   $script:fixtureCatalog = @(
-    [pscustomobject]@{ Id = 'MT.1068'; Source = 'Maester'; File = 'tests/maester/entra/Test.MT.1068.ps1'; Service = @('Graph') }
-    [pscustomobject]@{ Id = 'MT.1069'; Source = 'Maester'; File = 'tests/maester/entra/Test.MT.1069.ps1'; Service = @('Graph') }
-    [pscustomobject]@{ Id = 'MT.1001'; Source = 'Maester'; File = 'tests/maester/entra/Test.MT.1001.ps1'; Service = @('Graph') }
-    [pscustomobject]@{ Id = 'MT.1002'; Source = 'Maester'; File = 'tests/maester/entra/Test.MT.1002.ps1'; Service = @('Graph') }
-    [pscustomobject]@{ Id = 'EXO.1'; Source = 'Maester'; File = 'tests/maester/exo/Test.EXO.1.ps1'; Service = @('ExchangeOnline') }
-    [pscustomobject]@{ Id = 'IPPS.1'; Source = 'Maester'; File = 'tests/maester/ipps/Test.IPPS.1.ps1'; Service = @('SecurityCompliance') }
-    [pscustomobject]@{ Id = 'TEAMS.1'; Source = 'Maester'; File = 'tests/maester/teams/Test.TEAMS.1.ps1'; Service = @('Teams') }
-    [pscustomobject]@{ Id = 'AZ.1'; Source = 'Maester'; File = 'tests/maester/azure/Test.AZ.1.ps1'; Service = @('Azure') }
+    [pscustomobject]@{ Id = 'MT.1068'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/entra/Test.MT.1068.ps1'; Service = @('Graph') }
+    [pscustomobject]@{ Id = 'MT.1069'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/entra/Test.MT.1069.ps1'; Service = @('Graph') }
+    [pscustomobject]@{ Id = 'MT.1001'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/entra/Test.MT.1001.ps1'; Service = @('Graph') }
+    [pscustomobject]@{ Id = 'MT.1002'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/entra/Test.MT.1002.ps1'; Service = @('Graph') }
+    [pscustomobject]@{ Id = 'EXO.1'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/exo/Test.EXO.1.ps1'; Service = @('ExchangeOnline') }
+    [pscustomobject]@{ Id = 'IPPS.1'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/ipps/Test.IPPS.1.ps1'; Service = @('SecurityCompliance') }
+    [pscustomobject]@{ Id = 'TEAMS.1'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/teams/Test.TEAMS.1.ps1'; Service = @('Teams') }
+    [pscustomobject]@{ Id = 'AZ.1'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/azure/Test.AZ.1.ps1'; Service = @('Azure') }
   )
 
   # Build a lightweight synthetic Maester 3.0.0 module in TestDrive for CI-safe unit tests
@@ -291,6 +291,17 @@ Describe 'Maester 3.0.0 strict assessment evidence gate' {
     { Get-MaesterAssessmentEvidence -Output @($result) -RunId $script:fixtureRunId -OutputDirectory $script:workDir -JunitPath $script:junitPath -ExpectedTenantIds @($script:fixtureTenantId) -EnabledWorkloads @('Graph', 'Azure') } |
       Should -Throw '*assessment.workloadNotExecuted:Azure*'
 
+    $wrongFormatAzureRow = New-NativeRow -Id 'AZ.1' -Result 'Passed' -ScriptBlockFile 'tests/maester/azure/Test.AZ.1.ps1'
+    $wrongFormatAzureRow.Format = 'Pester'
+    $wrongFormatResult = New-Maester300Result -Tests @(
+      (New-NativeRow -Id 'MT.1068' -Result 'Passed'),
+      (New-NativeRow -Id 'MT.1069' -Result 'Passed'),
+      $wrongFormatAzureRow
+    ) -OutputDirectory $script:workDir
+    Write-MatchingArtifacts -Result $wrongFormatResult -OutputDirectory $script:workDir -JunitPath $script:junitPath
+    { Get-MaesterAssessmentEvidence -Output @($wrongFormatResult) -RunId $script:fixtureRunId -OutputDirectory $script:workDir -JunitPath $script:junitPath -ExpectedTenantIds @($script:fixtureTenantId) -EnabledWorkloads @('Graph', 'Azure') } |
+      Should -Throw '*assessment.workloadNotExecuted:Azure*'
+
     $testsWithAzure = @(
       (New-NativeRow -Id 'MT.1068' -Result 'Passed'),
       (New-NativeRow -Id 'MT.1069' -Result 'Passed'),
@@ -356,7 +367,7 @@ Describe 'Truthful app-only Send-Maester300Mail transport' {
     }
     try {
       $res = Send-Maester300Mail -MaesterResults ([pscustomobject]@{ Tests = @() }) -Recipient 'secops@contoso.com' -SenderUserId 'maester-sender@contoso.com'
-      $res.Status | Should -Be 'Sent'
+      $res.Status | Should -Be 'Accepted'
       $script:capturedGraphCalls.Count | Should -Be 1
       $script:capturedGraphCalls[0].Method | Should -Be 'POST'
       $script:capturedGraphCalls[0].Uri | Should -Be 'https://graph.microsoft.com/v1.0/users/maester-sender%40contoso.com/sendMail'

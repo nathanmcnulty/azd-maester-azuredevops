@@ -440,7 +440,7 @@ function Set-AdoRepositoryAuthorizedForPipelines {
     -ResourceLabel $RepositoryName `
     -PipelineId $PipelineId `
     -OwnedResource $OwnedResource `
-    -RestrictToSinglePipeline $false `
+    -RestrictToSinglePipeline $OwnedResource `
     -TenantId $TenantId
 }
 
@@ -594,10 +594,15 @@ function Push-RepositoryFiles {
         New-Item -Path $targetDir -ItemType Directory -Force | Out-Null
       }
 
-      Set-Content -Path $targetPath -Value $file.Content -Encoding utf8
+      if ($file.PSObject.Properties['Bytes'] -and $null -ne $file.Bytes) {
+        [IO.File]::WriteAllBytes($targetPath, [byte[]]$file.Bytes)
+      }
+      else {
+        [IO.File]::WriteAllText($targetPath, [string]$file.Content, [System.Text.UTF8Encoding]::new($false))
+      }
     }
 
-    & git -C $tempPath add --all | Out-Null
+    & git -C $tempPath -c core.autocrlf=false add --all | Out-Null
     if ($LASTEXITCODE -ne 0) {
       throw 'git add failed.'
     }
@@ -1036,6 +1041,10 @@ if ([string]::IsNullOrWhiteSpace($projectId)) {
   throw "Could not determine project id for Azure DevOps project '$AdoProject'."
 }
 
+$previousServiceConnectionId = Get-EnvValue -Lines $envLines -Name 'AZDO_SERVICE_CONNECTION_ID'
+$serviceConnectionCreatedByEnvironment = ConvertTo-BoolOrDefault `
+  -Value (Get-EnvValue -Lines $envLines -Name 'AZDO_SERVICE_CONNECTION_CREATED') `
+  -Default $false
 $serviceConnection = $null
 try {
   $serviceConnection = Get-ADOPSServiceConnection -Project $AdoProject -Name $AdoServiceConnectionName -Organization $AdoOrganization -IncludeFailed -ErrorAction Stop
@@ -1058,6 +1067,15 @@ if (-not $serviceConnection) {
     -CreationMode Manual `
     -AzureScope $serviceConnectionScope `
     -Description "Maester federated identity service connection for environment '$EnvironmentName'"
+  $serviceConnectionCreatedByEnvironment = $true
+}
+else {
+  $foundServiceConnectionId = [string](Get-OptionalPropertyValue -InputObject $serviceConnection -PropertyNames @('id'))
+  if (-not $serviceConnectionCreatedByEnvironment -or
+      [string]::IsNullOrWhiteSpace($previousServiceConnectionId) -or
+      $foundServiceConnectionId -ine $previousServiceConnectionId) {
+    $serviceConnectionCreatedByEnvironment = $false
+  }
 }
 
 $serviceConnectionId = [string](Get-OptionalPropertyValue -InputObject $serviceConnection -PropertyNames @('id'))
@@ -1209,6 +1227,7 @@ Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY_
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY_CREATED' -Value $repositoryCreatedByEnvironment.ToString().ToLower()
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_NAME' -Value $AdoServiceConnectionName
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_ID' -Value $serviceConnectionId
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_CREATED' -Value $serviceConnectionCreatedByEnvironment.ToString().ToLower()
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_APP_ID' -Value $aadApplication.AppId
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_APP_OBJECT_ID' -Value $aadApplication.Id
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID' -Value $servicePrincipal.Id
@@ -1698,11 +1717,25 @@ if ($includeWebApp) {
     $mergedScopeString = $mergedScopes -join ' '
 
     if ($mergedScopeString -ne $existingGrant.scope) {
+      if ($SkipGraphGrantChanges) {
+        throw "consent.grantChangesRequiredWhileSkipped: Narrow lab mode (-SkipGraphGrantChanges) cannot proceed because Easy Auth Web App '$webAppName' requires Graph oauth2PermissionGrants updates ($mergedScopeString)."
+      }
+      if (-not $ApproveGraphGrantChanges) {
+        throw ("consent.explicitApprovalRequired: Updating Easy Auth Graph oauth2PermissionGrants ($mergedScopeString) for Web App '$webAppName' " +
+          "requires the #36 tenant-owned setup client and explicit consent review, or explicit -ApproveGraphGrantChanges / APPROVE_GRAPH_GRANT_CHANGES=true.")
+      }
       $patchGrantBody = @{ scope = $mergedScopeString } | ConvertTo-Json
       Invoke-MgGraphRequest -Method PATCH -Uri "https://graph.microsoft.com/v1.0/oauth2PermissionGrants/$($existingGrant.id)" -Body $patchGrantBody -ContentType 'application/json' | Out-Null
     }
   }
   else {
+    if ($SkipGraphGrantChanges) {
+      throw "consent.grantChangesRequiredWhileSkipped: Narrow lab mode (-SkipGraphGrantChanges) cannot proceed because Easy Auth Web App '$webAppName' requires creating a Graph oauth2PermissionGrants entry ($consentScope)."
+    }
+    if (-not $ApproveGraphGrantChanges) {
+      throw ("consent.explicitApprovalRequired: Creating Easy Auth Graph oauth2PermissionGrants ($consentScope) for Web App '$webAppName' " +
+        "requires the #36 tenant-owned setup client and explicit consent review, or explicit -ApproveGraphGrantChanges / APPROVE_GRAPH_GRANT_CHANGES=true.")
+    }
     $grantBody = @{
       clientId = $easyAuthServicePrincipal.id
       consentType = 'AllPrincipals'
@@ -1766,10 +1799,10 @@ if ([string]::IsNullOrWhiteSpace($pipelineRepoPath)) {
 $pipelineRepoPath = $pipelineRepoPath.TrimStart('/')
 
 $templateContent = Get-Content -Path $pipelineTemplatePath -Raw
-$runnerScriptContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Invoke-MaesterAzureDevOpsRun.ps1') -Raw
-$evidenceModuleContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Maester.AssessmentEvidence.psm1') -Raw
-$moduleInstallerContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Install-LockedModules.ps1') -Raw
-$moduleLockContent = Get-Content -Path (Join-Path -Path $projectRoot -ChildPath 'runtime-packages.lock.json') -Raw
+$runnerScriptBytes = [IO.File]::ReadAllBytes((Join-Path -Path $PSScriptRoot -ChildPath 'Invoke-MaesterAzureDevOpsRun.ps1'))
+$evidenceModuleBytes = [IO.File]::ReadAllBytes((Join-Path -Path $PSScriptRoot -ChildPath 'Maester.AssessmentEvidence.psm1'))
+$moduleInstallerBytes = [IO.File]::ReadAllBytes((Join-Path -Path $PSScriptRoot -ChildPath 'Install-LockedModules.ps1'))
+$moduleLockBytes = [IO.File]::ReadAllBytes((Join-Path -Path $projectRoot -ChildPath 'runtime-packages.lock.json'))
 
 $replacementMap = @{
   '__SERVICE_CONNECTION__' = $AdoServiceConnectionName
@@ -1798,23 +1831,23 @@ foreach ($key in $replacementMap.Keys) {
 $pipelineFiles = @(
   [pscustomobject]@{
     Path = $pipelineRepoPath
-    Content = $renderedPipeline
+    Bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($renderedPipeline)
   },
   [pscustomobject]@{
     Path = 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'
-    Content = $runnerScriptContent
+    Bytes = $runnerScriptBytes
   },
   [pscustomobject]@{
     Path = 'scripts/Maester.AssessmentEvidence.psm1'
-    Content = $evidenceModuleContent
+    Bytes = $evidenceModuleBytes
   },
   [pscustomobject]@{
     Path = 'scripts/Install-LockedModules.ps1'
-    Content = $moduleInstallerContent
+    Bytes = $moduleInstallerBytes
   },
   [pscustomobject]@{
     Path = 'runtime-packages.lock.json'
-    Content = $moduleLockContent
+    Bytes = $moduleLockBytes
   }
 )
 
@@ -1850,7 +1883,12 @@ if ($PushPipelineFiles) {
       if (-not (Test-Path -Path $targetDir)) {
         New-Item -Path $targetDir -ItemType Directory -Force | Out-Null
       }
-      Set-Content -Path $target -Value $file.Content -Encoding utf8
+      if ($file.PSObject.Properties['Bytes'] -and $null -ne $file.Bytes) {
+        [IO.File]::WriteAllBytes($target, [byte[]]$file.Bytes)
+      }
+      else {
+        [IO.File]::WriteAllText($target, [string]$file.Content, [System.Text.UTF8Encoding]::new($false))
+      }
     }
 
     Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_FILES_PUSHED' -Value 'false'
@@ -1917,7 +1955,7 @@ $serviceConnectionAuthorized = Test-AdoServiceConnectionAuthorizedForPipelines `
   -ServiceConnectionId $serviceConnectionId `
   -ServiceConnectionName $AdoServiceConnectionName `
   -PipelineId $pipelineIdInt `
-  -OwnedResource $true `
+  -OwnedResource ([bool]$serviceConnectionCreatedByEnvironment) `
   -TenantId $TenantId
 
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_AUTHORIZED' -Value $serviceConnectionAuthorized.ToString().ToLower()

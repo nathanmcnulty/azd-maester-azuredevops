@@ -22,18 +22,23 @@ an isolated disposable lab.
   - Enabled workloads (`ExchangeOnline`/`SecurityCompliance`, `Teams`, `Azure`)
     fail closed on connection errors and require catalog-backed execution
     evidence in `assessment-evidence.json`.
-  - Mail delivery requires explicit `MAIL_RECIPIENT`, explicit approved
-    `MAIL_SENDER` (with mailbox-scoped Exchange RBAC for Applications or
-    `ApplicationAccessPolicy`), and explicit `APPROVE_MAIL_SEND_GRANT=true`.
-    The worker builds the payload via `Send-MtMail -CreateBodyOnly` and posts
-    directly to Graph `/users/<MAIL_SENDER>/sendMail`, recording `Mail = "Sent"`
-    only after Graph accepts the request.
+  - Mail delivery remains **blocked** unless effective sender-mailbox restriction
+    is separately proven. Microsoft documents that Exchange Application RBAC is
+    additive with Entra application `Mail.Send`, so combining them can leave
+    tenant-wide send authority. Enabling mail mode requires explicit
+    `MAIL_RECIPIENT`, explicit approved `MAIL_SENDER`,
+    `APPROVE_MAIL_SEND_GRANT=true`, and separate verified sender-scope evidence
+    (`-VerifiedEffectiveSenderScope` / `-SenderScopeEvidence`). The worker
+    builds the payload via `Send-MtMail -CreateBodyOnly` and posts directly to
+    Graph `/users/<MAIL_SENDER>/sendMail`, recording `Mail = "Accepted"`
+    (Graph HTTP `202` establishes submission acceptance only, not delivery).
 - **Open prerequisite stacks not merged blindly (gated before writes)**:
   - **PR #36** (`codex/maester-230-full-assessment`, `ad904219e256e34fc5a809e6f337923f15670da2`,
     dependent on `azd-reference#134`) owns the administrator-created public setup
     client and staged federated consent coordinator. Until #36 lands,
-    `scripts/Setup-PostDeploy.ps1` gates Graph grant mutations before writes via
-    `scripts/AdoConsentGate.psm1`:
+    `scripts/Setup-PostDeploy.ps1` gates both workload Graph app-role mutations
+    and optional Web App Easy Auth `oauth2PermissionGrants` writes before
+    execution via `scripts/AdoConsentGate.psm1`:
     - **Narrow lab test mode (zero Graph grant writes)**: Set
       `SKIP_GRAPH_GRANT_CHANGES=true` (or `-SkipGraphGrantChanges`) against an
       **already-approved workload identity** in the lab. Setup verifies all
@@ -132,17 +137,28 @@ $repos = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/g
 $pipelines = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/pipelines?api-version=7.1" -Headers $adoHeaders).value
 $endpoints = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/serviceendpoint/endpoints?api-version=7.1" -Headers $adoHeaders).value
 
+$repoPermissions = foreach ($r in $repos) {
+  $perm = Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/pipelines/pipelinePermissions/repository/$($project.id).$($r.id)?api-version=7.1-preview.1" -Headers $adoHeaders
+  [ordered]@{ RepositoryId = $r.id; Name = $r.name; Permissions = $perm }
+}
+$endpointPermissions = foreach ($ep in $endpoints) {
+  $perm = Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/pipelines/pipelinePermissions/endpoint/$($ep.id)?api-version=7.1-preview.1" -Headers $adoHeaders
+  [ordered]@{ EndpointId = $ep.id; Name = $ep.name; Permissions = $perm }
+}
+
 $baseline = [ordered]@{
-  CapturedAt       = [datetimeoffset]::UtcNow.ToString('o')
-  TenantId         = $TenantId
-  SubscriptionId   = $Subscription
-  ResourceGroup    = $ResourceGroup
-  Project          = [ordered]@{ Id = $project.id; Name = $project.name; Visibility = $project.visibility }
-  Principals       = @($principalSnapshots)
-  AzureRbac        = @($subRbac | Select-Object id, principalId, roleDefinitionId, roleDefinitionName, scope)
-  AdoRepositories  = @($repos | Select-Object id, name, defaultBranch, remoteUrl)
-  AdoPipelines     = @($pipelines | Select-Object id, name, folder)
-  AdoEndpoints     = @($endpoints | Select-Object id, name, type, isShared)
+  CapturedAt             = [datetimeoffset]::UtcNow.ToString('o')
+  TenantId               = $TenantId
+  SubscriptionId         = $Subscription
+  ResourceGroup          = $ResourceGroup
+  Project                = [ordered]@{ Id = $project.id; Name = $project.name; Visibility = $project.visibility }
+  Principals             = @($principalSnapshots)
+  AzureRbac              = @($subRbac | Select-Object id, principalId, roleDefinitionId, roleDefinitionName, scope)
+  AdoRepositories        = @($repos | Select-Object id, name, defaultBranch, remoteUrl)
+  AdoRepositoryPerms     = @($repoPermissions)
+  AdoPipelines           = @($pipelines | Select-Object id, name, folder)
+  AdoEndpoints           = @($endpoints | Select-Object id, name, type, isShared)
+  AdoEndpointPermissions = @($endpointPermissions)
 }
 $baseline | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $LabDir 'baseline-inventory.json') -Encoding utf8
 ```
@@ -161,6 +177,32 @@ $pipeDef | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $LabDi
 $baselineRepoDir = Join-Path $LabDir 'baseline-220-repo'
 git -c "http.extraheader=AUTHORIZATION: bearer $adoToken" clone $repoObj.remoteUrl $baselineRepoDir
 $baseline220Commit = (git -C $baselineRepoDir rev-parse HEAD).Trim()
+
+# Prove the captured baseline commit actually pins Maester 2.2.0 and has a completed baseline build
+$baselineLockPath = Join-Path $baselineRepoDir 'runtime-packages.lock.json'
+if (-not (Test-Path -LiteralPath $baselineLockPath)) {
+  throw 'FAIL: Captured baseline repository is missing runtime-packages.lock.json.'
+}
+$baselineLock = Get-Content -LiteralPath $baselineLockPath -Raw | ConvertFrom-Json
+$baselineMaesterPkg = @($baselineLock.packages | Where-Object { $_.name -ceq 'Maester' })[0]
+if (-not $baselineMaesterPkg -or $baselineMaesterPkg.version -cne '2.2.0' -or
+    $baselineMaesterPkg.sha256 -ine '8c8a9757771177bd89785262e6b38385cf5e5c19bb799e4399e77f6439ad699c') {
+  throw "FAIL: Captured baseline commit '$baseline220Commit' does not pin Maester 2.2.0 (found $($baselineMaesterPkg.version))."
+}
+
+$baselineBuilds = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/build/builds?definitions=$($pipeObj.id)&statusFilter=completed&api-version=7.1" -Headers $adoHeaders).value
+$matchingBaselineBuild = @($baselineBuilds | Where-Object { $_.sourceVersion -ieq $baseline220Commit -and $_.result -in @('succeeded', 'failed') } | Select-Object -First 1)
+if ($matchingBaselineBuild.Count -lt 1) {
+  throw "FAIL: No completed baseline build was found for captured 2.2.0 commit '$baseline220Commit'."
+}
+$baselineTimeline = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/build/builds/$($matchingBaselineBuild[0].id)/timeline?api-version=7.1" -Headers $adoHeaders).records
+foreach ($pubTask in @('Publish Maester Html Report', 'Publish Pester Test Results')) {
+  $taskRec = @($baselineTimeline | Where-Object { $_.type -eq 'Task' -and $_.name -eq $pubTask })
+  if ($taskRec.Count -ne 1 -or $taskRec[0].result -ine 'succeeded') {
+    throw "FAIL: Baseline 2.2.0 build $($matchingBaselineBuild[0].id) did not succeed task '$pubTask'."
+  }
+}
+
 $baselineFiles = Get-ChildItem -LiteralPath $baselineRepoDir -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } | ForEach-Object {
   [ordered]@{
     Path   = [IO.Path]::GetRelativePath($baselineRepoDir, $_.FullName).Replace('\', '/')
@@ -168,11 +210,14 @@ $baselineFiles = Get-ChildItem -LiteralPath $baselineRepoDir -Recurse -File | Wh
   }
 }
 [ordered]@{
-  CommitSha      = $baseline220Commit
-  RepositoryId   = $repoObj.id
-  PipelineId     = $pipeObj.id
-  YamlPath       = $pipeDef.configuration.path
-  GeneratedFiles = @($baselineFiles)
+  CommitSha        = $baseline220Commit
+  BaselineBuildId  = [string]$matchingBaselineBuild[0].id
+  MaesterVersion   = $baselineMaesterPkg.version
+  MaesterSha256    = $baselineMaesterPkg.sha256
+  RepositoryId     = $repoObj.id
+  PipelineId       = $pipeObj.id
+  YamlPath         = $pipeDef.configuration.path
+  GeneratedFiles   = @($baselineFiles)
 } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $LabDir 'baseline-220-source.json') -Encoding utf8
 
 # Retain prior 2.2.0 storage blobs and SHA-256 digests
@@ -359,10 +404,34 @@ $rbBuild = Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/
 if ($rbBuild.sourceVersion -ine $rollbackCommit) { throw "FAIL: Rollback build ran commit $($rbBuild.sourceVersion), expected $rollbackCommit." }
 if ($rbState.result -notin @('succeeded', 'failed')) { throw "FAIL: Rollback build ended with result $($rbState.result)." }
 
-# Confirm NUnit test run ingested, TestResults artifact published, and 3.0.0 archives still intact
-$rbTestRuns = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/test/runs?buildIds=$($rbRun.id)&includeRunDetails=true&api-version=7.1" -Headers $adoHeaders).value
-if (@($rbTestRuns | Where-Object state -IEQ 'Completed').Count -lt 1) { throw 'FAIL: Restored 2.2.0 run did not ingest NUnit test results.' }
-az storage blob list --account-name $storageName --container-name archive --auth-mode login --query "[].name" -o tsv
+# If rollback build ended with 'failed', require that Run Maester is the sole failed task and both publishers succeeded
+$rbTimeline = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/build/builds/$($rbRun.id)/timeline?api-version=7.1" -Headers $adoHeaders).records
+$rbTasks = @($rbTimeline | Where-Object { $_.type -eq 'Task' })
+foreach ($pubTask in @('Publish Maester Html Report', 'Publish Pester Test Results')) {
+  $rec = @($rbTasks | Where-Object { $_.name -eq $pubTask })
+  if ($rec.Count -ne 1 -or $rec[0].result -ine 'succeeded') {
+    throw "FAIL: Rollback build $($rbRun.id) did not succeed task '$pubTask'."
+  }
+}
+$unexpectedFailed = @($rbTasks | Where-Object { $_.result -ieq 'failed' -and $_.name -ne 'Run Maester' })
+if ($unexpectedFailed.Count -gt 0) {
+  throw "FAIL: Rollback build $($rbRun.id) had unexpected failed task(s): $(($unexpectedFailed.name) -join ', ')"
+}
+
+# Confirm NUnit test run ingested for this exact buildUri, TestResults artifact published, and retained 3.0.0 archive bytes intact
+$rbBuildUri = if ($rbBuild.uri) { [string]$rbBuild.uri } else { "vstfs:///Build/Build/$($rbRun.id)" }
+$rbEncodedBuildUri = [System.Uri]::EscapeDataString($rbBuildUri)
+$rbTestRuns = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/test/runs?buildUri=$rbEncodedBuildUri&includeRunDetails=true&api-version=7.1" -Headers $adoHeaders).value
+$rbBoundRuns = @($rbTestRuns | Where-Object { $_.state -ieq 'Completed' -and ([string]$_.build.id -ceq [string]$rbRun.id -or [string]$_.buildConfiguration.id -ceq [string]$rbRun.id) })
+if ($rbBoundRuns.Count -lt 1) { throw "FAIL: Restored 2.2.0 run $($rbRun.id) did not ingest completed NUnit test results bound to buildUri '$rbBuildUri'." }
+
+# Download retained 3.0.0 archive blob and verify exact SHA-256 bytes against the 3.0.0 receipt
+$retained300Path = Join-Path $LabDir "retained-300-$($receipt300.Publication.ArchiveBlob)"
+az storage blob download --account-name $storageName --container-name archive --name $receipt300.Publication.ArchiveBlob --file $retained300Path --auth-mode login | Out-Null
+$retained300Sha = (Get-FileHash -LiteralPath $retained300Path -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($retained300Sha -cne $receipt300.Assessment.ArchiveGzipSha256) {
+  throw "FAIL: Retained 3.0.0 archive blob '$($receipt300.Publication.ArchiveBlob)' SHA-256 '$retained300Sha' disagreed with receipt '$($receipt300.Assessment.ArchiveGzipSha256)'."
+}
 ```
 
 Confirm after rollback:
@@ -394,19 +463,47 @@ if ($missingPreExistingRbac.Count -gt 0) {
   throw "FAIL: Cleanup removed pre-existing Azure RBAC assignment(s): $(($missingPreExistingRbac.id) -join ', ')"
 }
 
+# Verify every pre-existing principal's Graph appRoleAssignments and directoryRoleAssignments survived untouched
+foreach ($basePrincipal in @($baseline.Principals)) {
+  if (-not $basePrincipal.ServicePrincipalObjectId) { continue }
+  $spId = $basePrincipal.ServicePrincipalObjectId
+  $afterGraphRoles = (Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$spId/appRoleAssignments" -Headers $graphHeaders).value
+  $afterGraphRoleIds = @($afterGraphRoles.id)
+  $missingGraphRoles = @($basePrincipal.GraphAppRoleAssignments | Where-Object { $_.id -notin $afterGraphRoleIds })
+  if ($missingGraphRoles.Count -gt 0) {
+    throw "FAIL: Cleanup removed pre-existing Graph appRoleAssignment(s) on '$($basePrincipal.DisplayName)': $(($missingGraphRoles.id) -join ', ')"
+  }
+  $afterDirRoles = (Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/roleManagement/directory/roleAssignments?`$filter=principalId eq '$spId'" -Headers $graphHeaders).value
+  $afterDirRoleIds = @($afterDirRoles.id)
+  $missingDirRoles = @($basePrincipal.DirectoryRoleAssignments | Where-Object { $_.id -notin $afterDirRoleIds })
+  if ($missingDirRoles.Count -gt 0) {
+    throw "FAIL: Cleanup removed pre-existing directory role assignment(s) on '$($basePrincipal.DisplayName)': $(($missingDirRoles.id) -join ', ')"
+  }
+}
+
+$baselineEndpointNames = @($baseline.AdoEndpoints.name)
 $afterEndpoints = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/serviceendpoint/endpoints?api-version=7.1" -Headers $adoHeaders).value
-if (@($afterEndpoints | Where-Object name -IEQ $AdoScName).Count -gt 0) {
-  throw "FAIL: Lab service connection '$AdoScName' still exists."
+if ($AdoScName -notin $baselineEndpointNames -and @($afterEndpoints | Where-Object name -IEQ $AdoScName).Count -gt 0) {
+  throw "FAIL: Environment-created lab service connection '$AdoScName' still exists."
 }
+if ($AdoScName -in $baselineEndpointNames -and @($afterEndpoints | Where-Object name -IEQ $AdoScName).Count -eq 0) {
+  throw "FAIL: Pre-existing service connection '$AdoScName' was unexpectedly deleted."
+}
+
+$baselinePipelineNames = @($baseline.AdoPipelines.name)
 $afterPipelines = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/pipelines?api-version=7.1" -Headers $adoHeaders).value
-if (@($afterPipelines | Where-Object name -IEQ $AdoPipeline).Count -gt 0) {
-  throw "FAIL: Lab pipeline '$AdoPipeline' still exists."
+if ($AdoPipeline -notin $baselinePipelineNames -and @($afterPipelines | Where-Object name -IEQ $AdoPipeline).Count -gt 0) {
+  throw "FAIL: Environment-created lab pipeline '$AdoPipeline' still exists."
 }
+if ($AdoPipeline -in $baselinePipelineNames -and @($afterPipelines | Where-Object name -IEQ $AdoPipeline).Count -eq 0) {
+  throw "FAIL: Pre-existing pipeline '$AdoPipeline' was unexpectedly deleted."
+}
+
 $afterApps = (Invoke-RestMethod -Uri "https://graph.microsoft.com/v1.0/applications?`$filter=startswith(displayName,'$appPrefix')&`$select=id,appId,displayName" -Headers $graphHeaders).value
 $baselineAppIds = @($baseline.Principals.AppId)
 $strayApps = @($afterApps | Where-Object { $_.appId -notin $baselineAppIds })
 if ($strayApps.Count -gt 0) {
   throw "FAIL: Lab workload app registration(s) still exist: $(($strayApps.appId) -join ', ')"
 }
-Write-Host 'Post-cleanup verification passed: lab resources removed and pre-existing grants survived untouched.'
+Write-Host 'Post-cleanup verification passed: environment-owned lab resources removed and pre-existing grants/resources survived untouched.'
 ```
