@@ -493,6 +493,177 @@ function Assert-AdoPipelineBinding {
   return $definition
 }
 
+function Resolve-AdoResourceOwnership {
+  param(
+    [Parameter(Mandatory = $false)]
+    [bool]$PreviouslyCreatedByEnvironment = $false,
+
+    [Parameter(Mandatory = $false)]
+    [string]$PreviousResourceId = '',
+
+    [Parameter(Mandatory = $true)]
+    [string]$CurrentResourceId,
+
+    [Parameter(Mandatory = $false)]
+    [bool]$CreatedNow = $false,
+
+    [Parameter(Mandatory = $false)]
+    [bool]$ReusedFallback = $false
+  )
+
+  if ($CreatedNow) {
+    return $true
+  }
+  if ($ReusedFallback) {
+    return $false
+  }
+  if (-not $PreviouslyCreatedByEnvironment -or [string]::IsNullOrWhiteSpace($PreviousResourceId)) {
+    return $false
+  }
+  return ($CurrentResourceId -ieq $PreviousResourceId)
+}
+
+function Assert-ReusedAdoServiceConnectionBoundary {
+  param(
+    [Parameter(Mandatory = $true)]
+    $ServiceConnection,
+
+    [Parameter(Mandatory = $true)]
+    [string]$Organization,
+
+    [Parameter(Mandatory = $true)]
+    [string]$Project,
+
+    [Parameter(Mandatory = $true)]
+    [string]$ExpectedTenantId,
+
+    [Parameter(Mandatory = $true)]
+    [string]$ExpectedSubscriptionId,
+
+    [Parameter(Mandatory = $true)]
+    [string]$ExpectedScope,
+
+    [Parameter(Mandatory = $false)]
+    [int]$AllowedPipelineId = 0,
+
+    [Parameter(Mandatory = $false)]
+    [string]$TenantId = ''
+  )
+
+  $scId = [string](Get-OptionalPropertyValue -InputObject $ServiceConnection -PropertyNames @('id'))
+  $scName = [string](Get-OptionalPropertyValue -InputObject $ServiceConnection -PropertyNames @('name'))
+  if ([string]::IsNullOrWhiteSpace($scId)) {
+    throw "wif.reusedEndpointInvalid: Reused service connection '$scName' did not return an id."
+  }
+
+  $scType = [string](Get-OptionalPropertyValue -InputObject $ServiceConnection -PropertyNames @('type'))
+  if (-not [string]::IsNullOrWhiteSpace($scType) -and $scType -ine 'azurerm') {
+    throw "wif.reusedEndpointTypeMismatch: Reused service connection '$scName' has type '$scType', expected 'azurerm'."
+  }
+
+  $auth = Get-OptionalPropertyValue -InputObject $ServiceConnection -PropertyNames @('authorization')
+  $scheme = [string](Get-OptionalPropertyValue -InputObject $auth -PropertyNames @('scheme'))
+  if (-not [string]::IsNullOrWhiteSpace($scheme) -and $scheme -ine 'WorkloadIdentityFederation') {
+    throw "wif.reusedEndpointSchemeMismatch: Reused service connection '$scName' uses scheme '$scheme', expected 'WorkloadIdentityFederation'."
+  }
+
+  $params = Get-OptionalPropertyValue -InputObject $auth -PropertyNames @('parameters')
+  $issuer = [string](Get-OptionalPropertyValue -InputObject $params -PropertyNames @('workloadIdentityFederationIssuer'))
+  $subject = [string](Get-OptionalPropertyValue -InputObject $params -PropertyNames @('workloadIdentityFederationSubject'))
+  $spAppId = [string](Get-OptionalPropertyValue -InputObject $params -PropertyNames @('serviceprincipalid', 'servicePrincipalId', 'servicePrincipalID'))
+  $epTenant = [string](Get-OptionalPropertyValue -InputObject $params -PropertyNames @('tenantid', 'tenantId'))
+  $epScope = [string](Get-OptionalPropertyValue -InputObject $params -PropertyNames @('scope'))
+
+  $data = Get-OptionalPropertyValue -InputObject $ServiceConnection -PropertyNames @('data')
+  $epSubscriptionId = [string](Get-OptionalPropertyValue -InputObject $data -PropertyNames @('subscriptionId'))
+  if ([string]::IsNullOrWhiteSpace($epScope)) {
+    $epScope = [string](Get-OptionalPropertyValue -InputObject $data -PropertyNames @('scope'))
+  }
+
+  if ([string]::IsNullOrWhiteSpace($issuer) -or [string]::IsNullOrWhiteSpace($subject)) {
+    throw "wif.reusedEndpointMissingFederation: Reused service connection '$scName' is missing workloadIdentityFederationIssuer or workloadIdentityFederationSubject."
+  }
+  if ([string]::IsNullOrWhiteSpace($spAppId)) {
+    throw "wif.reusedEndpointMissingIdentity: Reused service connection '$scName' does not reference an existing Entra application (serviceprincipalid). Refusing to mutate an unowned endpoint."
+  }
+  if ([string]::IsNullOrWhiteSpace($epTenant) -or $epTenant -ine $ExpectedTenantId) {
+    throw "wif.reusedEndpointTenantMismatch: Reused service connection '$scName' targets tenant '$epTenant', expected '$ExpectedTenantId'."
+  }
+  if ([string]::IsNullOrWhiteSpace($epSubscriptionId) -or $epSubscriptionId -ine $ExpectedSubscriptionId) {
+    throw "wif.reusedEndpointSubscriptionMismatch: Reused service connection '$scName' targets subscription '$epSubscriptionId', expected '$ExpectedSubscriptionId'."
+  }
+  if (-not [string]::IsNullOrWhiteSpace($epScope) -and $epScope -ine $ExpectedScope) {
+    throw "wif.reusedEndpointScopeMismatch: Reused service connection '$scName' targets scope '$epScope', expected '$ExpectedScope'."
+  }
+
+  $projectEncoded = [System.Uri]::EscapeDataString($Project)
+  $permissionsUri = "https://dev.azure.com/$Organization/$projectEncoded/_apis/pipelines/pipelinePermissions/endpoint/$($scId)?api-version=7.1-preview.1"
+  $permResponse = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
+  if (-not [string]::IsNullOrWhiteSpace($permResponse.Content)) {
+    $permPayload = $permResponse.Content | ConvertFrom-Json
+    $allPipelines = if ($permPayload -and $permPayload.PSObject.Properties['allPipelines'] -and $permPayload.allPipelines) {
+      ConvertTo-BoolOrDefault -Value ([string]$permPayload.allPipelines.authorized) -Default $false
+    }
+    else {
+      $false
+    }
+    if ($allPipelines) {
+      throw "wif.reusedEndpointAllPipelines: Reused service connection '$scName' authorizes all project pipelines (allPipelines=true). Refusing to mutate an unowned endpoint."
+    }
+    if ($permPayload -and $permPayload.PSObject.Properties['pipelines'] -and $permPayload.pipelines) {
+      $otherPipelines = @($permPayload.pipelines | Where-Object {
+          (ConvertTo-BoolOrDefault -Value ([string]$_.authorized) -Default $false) -and
+          ([int]$_.id -ne $AllowedPipelineId)
+        })
+      if ($otherPipelines.Count -gt 0) {
+        $otherIds = ($otherPipelines | ForEach-Object { [string]$_.id }) -join ', '
+        throw "wif.reusedEndpointSharedEntitlement: Reused service connection '$scName' already authorizes other pipeline(s) [$otherIds]. Refusing to reuse or mutate a shared endpoint."
+      }
+    }
+  }
+
+  return [pscustomobject]@{
+    ServiceConnectionId = $scId
+    ServicePrincipalId  = $spAppId
+    Issuer              = $issuer
+    Subject             = $subject
+    TenantId            = $epTenant
+    SubscriptionId      = $epSubscriptionId
+    Scope               = $epScope
+  }
+}
+
+function Assert-WorkloadPrivilegeGrantGate {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$PrivilegeName,
+
+    [Parameter(Mandatory = $true)]
+    [string]$PrincipalObjectId,
+
+    [Parameter(Mandatory = $true)]
+    [bool]$AlreadyAssigned,
+
+    [Parameter(Mandatory = $true)]
+    [bool]$SkipGraphGrantChanges,
+
+    [Parameter(Mandatory = $true)]
+    [bool]$ApproveGraphGrantChanges
+  )
+
+  if ($AlreadyAssigned) {
+    return 'AlreadyAssigned'
+  }
+  if ($SkipGraphGrantChanges) {
+    throw "consent.grantChangesRequiredWhileSkipped: Narrow lab mode (-SkipGraphGrantChanges) cannot proceed because $PrivilegeName is missing on workload identity '$PrincipalObjectId'."
+  }
+  if (-not $ApproveGraphGrantChanges) {
+    throw ("consent.explicitApprovalRequired: Assigning $PrivilegeName to workload identity '$PrincipalObjectId' " +
+      "requires the #36 tenant-owned setup client and explicit consent review, or explicit -ApproveGraphGrantChanges / APPROVE_GRAPH_GRANT_CHANGES=true.")
+  }
+  return 'ApplyApprovedGrantChanges'
+}
+
 function Test-AzureRoleAssignment {
   param(
     [Parameter(Mandatory = $true)]
@@ -986,9 +1157,12 @@ if ($projectVisibility -ine 'private') {
 }
 
 $requestedRepositoryName = $AdoRepositoryName
-$repositoryCreatedByEnvironment = ConvertTo-BoolOrDefault `
+$previousRepositoryId = Get-EnvValue -Lines $envLines -Name 'AZDO_REPOSITORY_ID'
+$previousRepositoryCreated = ConvertTo-BoolOrDefault `
   -Value (Get-EnvValue -Lines $envLines -Name 'AZDO_REPOSITORY_CREATED') `
   -Default $false
+$repositoryCreatedNow = $false
+$repositoryReusedFallback = $false
 $repository = $null
 try {
   $repository = Get-ADOPSRepository -Project $AdoProject -Repository $AdoRepositoryName -Organization $AdoOrganization -ErrorAction Stop
@@ -1012,6 +1186,7 @@ if (-not $repository) {
 
   if ($emptyRepositoryCandidate) {
     $repository = $emptyRepositoryCandidate
+    $repositoryReusedFallback = $true
     $candidateName = [string](Get-OptionalPropertyValue -InputObject $repository -PropertyNames @('name'))
     if (-not [string]::IsNullOrWhiteSpace($candidateName)) {
       $AdoRepositoryName = $candidateName
@@ -1021,6 +1196,7 @@ if (-not $repository) {
   else {
     Write-Host "Creating Azure DevOps repository '$AdoRepositoryName'..."
     $repository = New-ADOPSRepository -Name $AdoRepositoryName -Project $AdoProject -Organization $AdoOrganization
+    $repositoryCreatedNow = $true
     $repositoryCreatedByEnvironment = $true
   }
 }
@@ -1035,6 +1211,12 @@ if ([string]::IsNullOrWhiteSpace($repositoryId)) {
 if ([string]::IsNullOrWhiteSpace($repositoryUrl)) {
   throw "Could not determine clone URL for repository '$AdoRepositoryName'."
 }
+$repositoryCreatedByEnvironment = Resolve-AdoResourceOwnership `
+  -PreviouslyCreatedByEnvironment $previousRepositoryCreated `
+  -PreviousResourceId $previousRepositoryId `
+  -CurrentResourceId $repositoryId `
+  -CreatedNow $repositoryCreatedNow `
+  -ReusedFallback $repositoryReusedFallback
 
 $projectId = [string](Get-OptionalPropertyValue -InputObject $projectInfo -PropertyNames @('id'))
 if ([string]::IsNullOrWhiteSpace($projectId)) {
@@ -1042,9 +1224,10 @@ if ([string]::IsNullOrWhiteSpace($projectId)) {
 }
 
 $previousServiceConnectionId = Get-EnvValue -Lines $envLines -Name 'AZDO_SERVICE_CONNECTION_ID'
-$serviceConnectionCreatedByEnvironment = ConvertTo-BoolOrDefault `
+$previousServiceConnectionCreated = ConvertTo-BoolOrDefault `
   -Value (Get-EnvValue -Lines $envLines -Name 'AZDO_SERVICE_CONNECTION_CREATED') `
   -Default $false
+$serviceConnectionCreatedNow = $false
 $serviceConnection = $null
 try {
   $serviceConnection = Get-ADOPSServiceConnection -Project $AdoProject -Name $AdoServiceConnectionName -Organization $AdoOrganization -IncludeFailed -ErrorAction Stop
@@ -1067,20 +1250,39 @@ if (-not $serviceConnection) {
     -CreationMode Manual `
     -AzureScope $serviceConnectionScope `
     -Description "Maester federated identity service connection for environment '$EnvironmentName'"
-  $serviceConnectionCreatedByEnvironment = $true
-}
-else {
-  $foundServiceConnectionId = [string](Get-OptionalPropertyValue -InputObject $serviceConnection -PropertyNames @('id'))
-  if (-not $serviceConnectionCreatedByEnvironment -or
-      [string]::IsNullOrWhiteSpace($previousServiceConnectionId) -or
-      $foundServiceConnectionId -ine $previousServiceConnectionId) {
-    $serviceConnectionCreatedByEnvironment = $false
-  }
+  $serviceConnectionCreatedNow = $true
 }
 
 $serviceConnectionId = [string](Get-OptionalPropertyValue -InputObject $serviceConnection -PropertyNames @('id'))
 if ([string]::IsNullOrWhiteSpace($serviceConnectionId)) {
   throw "Could not determine service connection id for '$AdoServiceConnectionName'."
+}
+$serviceConnectionCreatedByEnvironment = Resolve-AdoResourceOwnership `
+  -PreviouslyCreatedByEnvironment $previousServiceConnectionCreated `
+  -PreviousResourceId $previousServiceConnectionId `
+  -CurrentResourceId $serviceConnectionId `
+  -CreatedNow $serviceConnectionCreatedNow
+
+if (-not $serviceConnectionCreatedByEnvironment) {
+  $existingNamedPipelineId = 0
+  try {
+    $existingNamedPipeline = Get-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Organization $AdoOrganization -ErrorAction Stop
+    if ($existingNamedPipeline -and $existingNamedPipeline.id) {
+      [void][int]::TryParse([string]$existingNamedPipeline.id, [ref]$existingNamedPipelineId)
+    }
+  }
+  catch {
+    $existingNamedPipelineId = 0
+  }
+  $null = Assert-ReusedAdoServiceConnectionBoundary `
+    -ServiceConnection $serviceConnection `
+    -Organization $AdoOrganization `
+    -Project $AdoProject `
+    -ExpectedTenantId $TenantId `
+    -ExpectedSubscriptionId $SubscriptionId `
+    -ExpectedScope $serviceConnectionScope `
+    -AllowedPipelineId $existingNamedPipelineId `
+    -TenantId $TenantId
 }
 
 $serviceConnectionAuthorization = Get-OptionalPropertyValue -InputObject $serviceConnection -PropertyNames @('authorization')
@@ -1116,7 +1318,12 @@ if (-not [string]::IsNullOrWhiteSpace($appRegistrationAppId)) {
   }
 }
 
-if ($aadApplication -and -not [string]::IsNullOrWhiteSpace($aadApplication.DisplayName) -and $aadApplication.DisplayName -ne $workloadIdentityDisplayName) {
+if (-not $serviceConnectionCreatedByEnvironment) {
+  if (-not $aadApplication) {
+    throw "wif.reusedEndpointAppNotFound: Reused service connection '$AdoServiceConnectionName' references Entra appId '$appRegistrationAppId' which was not found. Refusing to create or swap an application on an unowned endpoint."
+  }
+}
+elseif ($aadApplication -and -not [string]::IsNullOrWhiteSpace($aadApplication.DisplayName) -and $aadApplication.DisplayName -ne $workloadIdentityDisplayName) {
   Write-Warning "Service connection currently references app '$($aadApplication.DisplayName)' ($($aadApplication.AppId)). Expected '$workloadIdentityDisplayName'. Using environment-specific app registration instead."
   $aadApplication = $null
 }
@@ -1172,6 +1379,9 @@ catch {
 }
 
 if (-not $servicePrincipal) {
+  if (-not $serviceConnectionCreatedByEnvironment) {
+    throw "wif.reusedEndpointSpNotFound: Reused service connection '$AdoServiceConnectionName' references appId '$($aadApplication.AppId)' without an existing service principal. Refusing to mutate an unowned endpoint."
+  }
   Write-Host "Creating service principal for appId '$($aadApplication.AppId)'..."
   $createSpBody = @{ appId = $aadApplication.AppId } | ConvertTo-Json -Depth 10
   $createdSp = Invoke-MgGraphRequest -Method POST -Uri 'https://graph.microsoft.com/v1.0/servicePrincipals' -Body $createSpBody -ContentType 'application/json'
@@ -1193,6 +1403,9 @@ catch {
 
 $matchingFederatedCredential = @($federatedCredentials | Where-Object { $_.issuer -eq $workloadIssuer -and $_.subject -eq $workloadSubject }) | Select-Object -First 1
 if (-not $matchingFederatedCredential) {
+  if (-not $serviceConnectionCreatedByEnvironment) {
+    throw "wif.reusedEndpointFederationMismatch: Reused service connection '$AdoServiceConnectionName' does not have an existing federated credential on app '$($aadApplication.AppId)' matching issuer '$workloadIssuer' and subject '$workloadSubject'. Refusing to mutate an unowned endpoint."
+  }
   Write-Host 'Creating Entra federated credential for Azure DevOps service connection...'
   $federatedCredentialName = "ado-$($EnvironmentName.ToLower())"
   $federatedCredentialBody = @{
@@ -1205,19 +1418,24 @@ if (-not $matchingFederatedCredential) {
 
   $null = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/applications/$($aadApplication.Id)/federatedIdentityCredentials" -Body $federatedCredentialBody -ContentType 'application/json'
 }
-Write-Host 'Finalizing Azure DevOps service connection with Entra app details...'
-$serviceConnection = Set-ADOPSServiceConnection `
-  -Organization $AdoOrganization `
-  -Project $AdoProject `
-  -ServiceEndpointId $serviceConnectionId `
-  -ConnectionName $AdoServiceConnectionName `
-  -TenantId $TenantId `
-  -SubscriptionName $subscriptionName `
-  -SubscriptionId $SubscriptionId `
-  -ServicePrincipalId $aadApplication.AppId `
-  -WorkloadIdentityFederationIssuer $workloadIssuer `
-  -WorkloadIdentityFederationSubject $workloadSubject `
-  -Description "Maester federated identity service connection for environment '$EnvironmentName'"
+if ($serviceConnectionCreatedByEnvironment) {
+  Write-Host 'Finalizing Azure DevOps service connection with Entra app details...'
+  $serviceConnection = Set-ADOPSServiceConnection `
+    -Organization $AdoOrganization `
+    -Project $AdoProject `
+    -ServiceEndpointId $serviceConnectionId `
+    -ConnectionName $AdoServiceConnectionName `
+    -TenantId $TenantId `
+    -SubscriptionName $subscriptionName `
+    -SubscriptionId $SubscriptionId `
+    -ServicePrincipalId $aadApplication.AppId `
+    -WorkloadIdentityFederationIssuer $workloadIssuer `
+    -WorkloadIdentityFederationSubject $workloadSubject `
+    -Description "Maester federated identity service connection for environment '$EnvironmentName'"
+}
+else {
+  Write-Host "Verified reused Azure DevOps service connection '$AdoServiceConnectionName' without mutating endpoint or federation."
+}
 
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_ORGANIZATION' -Value $AdoOrganization
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PROJECT' -Value $AdoProject
@@ -1372,17 +1590,35 @@ if ($IncludeExchange -and $exchangeSetupStatus -eq 'pending') {
     $exchangeResourceAppId = '00000002-0000-0ff1-ce00-000000000000'
     $exchangeManageAsAppRoleId = [Guid]'dc50a0fb-09a3-484d-be87-e023b12c6440'
 
-    $newAssignmentId = Grant-ServicePrincipalAppRoleAssignment -PrincipalObjectId $servicePrincipal.Id -ResourceAppId $exchangeResourceAppId -AppRoleId $exchangeManageAsAppRoleId
-    if ($newAssignmentId) {
-      $exoAppRoleAssignmentIds += $newAssignmentId
-      Write-Host 'Assigned Exchange.ManageAsApp to the Azure DevOps workload identity.'
+    $exoAssigned = @($postGraphAssignments | Where-Object {
+        $_.PSObject.Properties['appRoleId'] -and ([string]$_.appRoleId -ieq $exchangeManageAsAppRoleId.ToString())
+      }).Count -gt 0
+    $exoGrantAction = Assert-WorkloadPrivilegeGrantGate `
+      -PrivilegeName 'Exchange.ManageAsApp' `
+      -PrincipalObjectId $servicePrincipal.Id `
+      -AlreadyAssigned $exoAssigned `
+      -SkipGraphGrantChanges ([bool]$SkipGraphGrantChanges) `
+      -ApproveGraphGrantChanges ([bool]$ApproveGraphGrantChanges)
+
+    if ($exoGrantAction -eq 'AlreadyAssigned') {
+      Write-Host 'Exchange.ManageAsApp is already assigned to the Azure DevOps workload identity.'
     }
     else {
-      Write-Host 'Exchange.ManageAsApp is already assigned to the Azure DevOps workload identity.'
+      $newAssignmentId = Grant-ServicePrincipalAppRoleAssignment -PrincipalObjectId $servicePrincipal.Id -ResourceAppId $exchangeResourceAppId -AppRoleId $exchangeManageAsAppRoleId
+      if ($newAssignmentId) {
+        $exoAppRoleAssignmentIds += $newAssignmentId
+        Write-Host 'Assigned Exchange.ManageAsApp to the Azure DevOps workload identity.'
+      }
+      else {
+        Write-Host 'Exchange.ManageAsApp is already assigned to the Azure DevOps workload identity.'
+      }
     }
     $exchangeAppRoleOk = $true
   }
   catch {
+    if ($_.Exception.Message -like 'consent.*') {
+      throw
+    }
     $action = Resolve-StepFailureAction -StepName 'Exchange app role assignment (Exchange.ManageAsApp)' -Message $_.Exception.Message
     if ($action -eq 'Stop') {
       throw
@@ -1495,27 +1731,54 @@ if ($IncludeTeams -and $teamsSetupStatus -eq 'pending') {
       'Teams Administrator'
     )
 
-    $teamsRoleConfigured = $false
+    # Preflight existing Teams directory role assignments BEFORE any POST mutation.
+    $existingDirRoleResponse = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/roleManagement/directory/roleAssignments?`$filter=principalId eq '$($servicePrincipal.Id)'&`$select=id,roleDefinitionId"
+    $existingDirRoleDefIds = @($existingDirRoleResponse.value | Where-Object { $_ -and $_.roleDefinitionId } | ForEach-Object { [string]$_.roleDefinitionId })
+    $existingTeamsRoleAssigned = $false
     $selectedTeamsRole = $null
-    $lastTeamsRoleError = $null
     foreach ($candidateRole in $teamsRoleCandidates) {
-      try {
-        $newTeamsRoleAssignmentId = Test-DirectoryRoleAssignment -PrincipalObjectId $servicePrincipal.Id -RoleDisplayName $candidateRole
-        if ($newTeamsRoleAssignmentId) {
-          $teamsRoleAssignmentIds += $newTeamsRoleAssignmentId
-          Write-Host "Assigned Entra directory role '$candidateRole' to the Azure DevOps workload identity."
-        }
-        else {
-          Write-Host "Entra directory role '$candidateRole' is already assigned to the Azure DevOps workload identity."
-        }
-
+      $escapedRole = $candidateRole -replace "'", "''"
+      $defResponse = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/roleManagement/directory/roleDefinitions?`$filter=displayName eq '$escapedRole'&`$select=id,displayName"
+      $defIds = @($defResponse.value | Where-Object { $_ -and $_.id } | ForEach-Object { [string]$_.id })
+      if (@($defIds | Where-Object { $_ -in $existingDirRoleDefIds }).Count -gt 0) {
+        $existingTeamsRoleAssigned = $true
         $selectedTeamsRole = $candidateRole
-        $teamsRoleConfigured = $true
         break
       }
-      catch {
-        $lastTeamsRoleError = $_
-        Write-Warning ("Teams role assignment attempt failed for role '{0}': {1}" -f $candidateRole, $_.Exception.Message)
+    }
+
+    $teamsGrantAction = Assert-WorkloadPrivilegeGrantGate `
+      -PrivilegeName 'Teams directory role (Teams Reader / Teams Administrator)' `
+      -PrincipalObjectId $servicePrincipal.Id `
+      -AlreadyAssigned $existingTeamsRoleAssigned `
+      -SkipGraphGrantChanges ([bool]$SkipGraphGrantChanges) `
+      -ApproveGraphGrantChanges ([bool]$ApproveGraphGrantChanges)
+
+    $teamsRoleConfigured = ($teamsGrantAction -eq 'AlreadyAssigned')
+    $lastTeamsRoleError = $null
+    if ($teamsRoleConfigured) {
+      Write-Host "Entra directory role '$selectedTeamsRole' is already assigned to the Azure DevOps workload identity."
+    }
+    else {
+      foreach ($candidateRole in $teamsRoleCandidates) {
+        try {
+          $newTeamsRoleAssignmentId = Test-DirectoryRoleAssignment -PrincipalObjectId $servicePrincipal.Id -RoleDisplayName $candidateRole
+          if ($newTeamsRoleAssignmentId) {
+            $teamsRoleAssignmentIds += $newTeamsRoleAssignmentId
+            Write-Host "Assigned Entra directory role '$candidateRole' to the Azure DevOps workload identity."
+          }
+          else {
+            Write-Host "Entra directory role '$candidateRole' is already assigned to the Azure DevOps workload identity."
+          }
+
+          $selectedTeamsRole = $candidateRole
+          $teamsRoleConfigured = $true
+          break
+        }
+        catch {
+          $lastTeamsRoleError = $_
+          Write-Warning ("Teams role assignment attempt failed for role '{0}': {1}" -f $candidateRole, $_.Exception.Message)
+        }
       }
     }
 
@@ -1533,6 +1796,9 @@ if ($IncludeTeams -and $teamsSetupStatus -eq 'pending') {
     $teamsSetupStatus = 'configured'
   }
   catch {
+    if ($_.Exception.Message -like 'consent.*') {
+      throw
+    }
     $action = Resolve-StepFailureAction -StepName 'Teams directory role assignment' -Message $_.Exception.Message
     if ($action -eq 'Stop') {
       throw
@@ -1828,7 +2094,20 @@ foreach ($key in $replacementMap.Keys) {
   $renderedPipeline = $renderedPipeline.Replace($key, [string]$replacementMap[$key])
 }
 
+$gitAttributesContent = @(
+  '# Preserve exact byte digests for evidence-hashed runtime files across core.autocrlf=true checkouts (e.g. windows-2022 agents).'
+  'scripts/Invoke-MaesterAzureDevOpsRun.ps1 -text'
+  'scripts/Maester.AssessmentEvidence.psm1 -text'
+  'scripts/Install-LockedModules.ps1 -text'
+  'runtime-packages.lock.json -text'
+) -join "`n"
+$gitAttributesContent += "`n"
+
 $pipelineFiles = @(
+  [pscustomobject]@{
+    Path = '.gitattributes'
+    Bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($gitAttributesContent)
+  },
   [pscustomobject]@{
     Path = $pipelineRepoPath
     Bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($renderedPipeline)
@@ -1913,6 +2192,11 @@ Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_CO
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_FAIL_ON_TEST_FAILURES' -Value $FailOnTestFailures.ToString().ToLower()
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_MANUAL_PIPELINE_FILES_PATH' -Value ''
 
+$previousPipelineId = Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_ID'
+$previousPipelineCreated = ConvertTo-BoolOrDefault `
+  -Value (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_CREATED') `
+  -Default $false
+$pipelineCreatedNow = $false
 $pipeline = $null
 try {
   $pipeline = Get-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Organization $AdoOrganization -ErrorAction Stop
@@ -1924,12 +2208,18 @@ catch {
 if (-not $pipeline) {
   Write-Host "Creating pipeline '$AdoPipelineName'..."
   $pipeline = New-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Repository $AdoRepositoryName -YamlPath "/$pipelineRepoPath" -Organization $AdoOrganization
+  $pipelineCreatedNow = $true
 }
 
 $pipelineIdInt = 0
 if (-not [int]::TryParse([string]$pipeline.id, [ref]$pipelineIdInt) -or $pipelineIdInt -le 0) {
   throw "Could not determine numeric pipeline id for '$AdoPipelineName'."
 }
+$pipelineCreatedByEnvironment = Resolve-AdoResourceOwnership `
+  -PreviouslyCreatedByEnvironment $previousPipelineCreated `
+  -PreviousResourceId $previousPipelineId `
+  -CurrentResourceId ([string]$pipelineIdInt) `
+  -CreatedNow $pipelineCreatedNow
 
 $null = Assert-AdoPipelineBinding `
   -Organization $AdoOrganization `
@@ -1961,6 +2251,7 @@ $serviceConnectionAuthorized = Test-AdoServiceConnectionAuthorizedForPipelines `
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_AUTHORIZED' -Value $serviceConnectionAuthorized.ToString().ToLower()
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_NAME' -Value $AdoPipelineName
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_ID' -Value ([string]$pipelineIdInt)
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_CREATED' -Value $pipelineCreatedByEnvironment.ToString().ToLower()
 
 $pipelineUrl = "https://dev.azure.com/$AdoOrganization/$AdoProject/_build?definitionId=$pipelineIdInt"
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_URL' -Value $pipelineUrl

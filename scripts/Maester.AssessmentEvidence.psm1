@@ -708,6 +708,39 @@ function Assert-EvidenceStrings {
   }
 }
 
+function ConvertFrom-StrictJsonElement {
+  param([Text.Json.JsonElement]$Element)
+
+  switch ($Element.ValueKind) {
+    ([Text.Json.JsonValueKind]::Object) {
+      $map = [ordered]@{}
+      $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      foreach ($property in $Element.EnumerateObject()) {
+        if (-not $seen.Add($property.Name)) { throw 'duplicate' }
+        $map[$property.Name] = ConvertFrom-StrictJsonElement -Element $property.Value
+      }
+      return $map
+    }
+    ([Text.Json.JsonValueKind]::Array) {
+      $list = [Collections.Generic.List[object]]::new()
+      foreach ($item in $Element.EnumerateArray()) {
+        $list.Add((ConvertFrom-StrictJsonElement -Element $item))
+      }
+      return ,$list.ToArray()
+    }
+    ([Text.Json.JsonValueKind]::String) { return $Element.GetString() }
+    ([Text.Json.JsonValueKind]::Number) {
+      [long]$longVal = 0
+      if ($Element.TryGetInt64([ref]$longVal)) { return $longVal }
+      return $Element.GetDouble()
+    }
+    ([Text.Json.JsonValueKind]::True) { return $true }
+    ([Text.Json.JsonValueKind]::False) { return $false }
+    ([Text.Json.JsonValueKind]::Null) { return $null }
+    default { throw 'invalidJsonValueKind' }
+  }
+}
+
 function Assert-MaesterAdoValidationReceipt {
   [CmdletBinding()]
   param(
@@ -733,25 +766,11 @@ function Assert-MaesterAdoValidationReceipt {
     if ($Json.Length -gt 65536) { throw 'oversized' }
     $doc = [Text.Json.JsonDocument]::Parse($Json)
     try {
-      $stack = [Collections.Generic.Stack[Text.Json.JsonElement]]::new()
-      $stack.Push($doc.RootElement)
-      while ($stack.Count) {
-        $element = $stack.Pop()
-        if ($element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
-          $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-          foreach ($property in $element.EnumerateObject()) {
-            if (-not $names.Add($property.Name)) { throw 'duplicate' }
-            $stack.Push($property.Value)
-          }
-        }
-        elseif ($element.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
-          foreach ($item in $element.EnumerateArray()) { $stack.Push($item) }
-        }
-      }
+      # Parse directly from System.Text.Json so ISO-8601 strings stay strings under PowerShell 7.4+
+      # without relying on PowerShell 7.5-only ConvertFrom-Json date-handling switches.
+      $r = ConvertFrom-StrictJsonElement -Element $doc.RootElement
     }
     finally { $doc.Dispose() }
-
-    $r = ConvertFrom-Json -InputObject $Json -AsHashtable -DateKind String -ErrorAction Stop
     Assert-EvidenceObject $r @('SchemaVersion', 'Kind', 'BuildId', 'PipelineId', 'RepositoryId', 'SourceCommitSha', 'TenantId', 'ClientId', 'SubscriptionId', 'StartedAt', 'CompletedAt', 'Source', 'Runtime', 'Permissions', 'Assessment', 'Publication')
     Assert-EvidenceStrings $r @('Kind', 'BuildId', 'PipelineId', 'RepositoryId', 'SourceCommitSha', 'TenantId', 'ClientId', 'SubscriptionId', 'StartedAt', 'CompletedAt')
     Assert-EvidenceObject $r.Source @('RunnerSha256', 'GateSha256', 'InstallerSha256', 'PackageLockSha256')

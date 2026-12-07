@@ -22,10 +22,13 @@ an isolated disposable lab.
   - Enabled workloads (`ExchangeOnline`/`SecurityCompliance`, `Teams`, `Azure`)
     fail closed on connection errors and require catalog-backed execution
     evidence in `assessment-evidence.json`.
-  - Mail delivery remains **blocked** unless effective sender-mailbox restriction
-    is separately proven. Microsoft documents that Exchange Application RBAC is
-    additive with Entra application `Mail.Send`, so combining them can leave
-    tenant-wide send authority. Enabling mail mode requires explicit
+  - **Mail delivery is unavailable through normal `azd up` / `Setup-PostDeploy.ps1`**
+    unless effective sender-mailbox restriction can be separately proved.
+    Microsoft documents that Exchange Application RBAC is additive with Entra
+    application `Mail.Send`, so combining them can leave tenant-wide send
+    authority. `Setup-PostDeploy.ps1` does not assert effective mailbox
+    restriction, so setting `MAIL_RECIPIENT` fails closed with
+    `consent.mailSenderScopeNotProven`. Enabling mail mode requires explicit
     `MAIL_RECIPIENT`, explicit approved `MAIL_SENDER`,
     `APPROVE_MAIL_SEND_GRANT=true`, and separate verified sender-scope evidence
     (`-VerifiedEffectiveSenderScope` / `-SenderScopeEvidence`). The worker
@@ -313,11 +316,25 @@ $storageName = (azd env get-value STORAGE_ACCOUNT_NAME -e $EnvName).Trim()
 $allowPublic = (az storage account show --name $storageName --resource-group $ResourceGroup --query allowBlobPublicAccess -o tsv).Trim()
 if ($allowPublic -ieq 'true') { throw 'FAIL: Storage account allows public blob access.' }
 
-# Verify ADO build sourceVersion, TestResults artifact, and ingested JUnit test run
+# Verify ADO build sourceVersion, retain verified 3.0.0 receipt, and verify ingested JUnit test run via buildUri
 $build = Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/build/builds/$($runId)?api-version=7.1" -Headers $adoHeaders
 if ($build.sourceVersion -ine $commitSha) { throw "FAIL: Build commit $($build.sourceVersion) != $commitSha." }
-$testRuns = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/test/runs?buildIds=$runId&includeRunDetails=true&api-version=7.1" -Headers $adoHeaders).value
+$buildUri = if ($build.uri) { [string]$build.uri } else { "vstfs:///Build/Build/$runId" }
+$encodedBuildUri = [System.Uri]::EscapeDataString($buildUri)
+$testRuns = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/test/runs?buildUri=$encodedBuildUri&includeRunDetails=true&api-version=7.1" -Headers $adoHeaders).value
 Write-Host "Build $runId commit=$($build.sourceVersion) ingestedTestRuns=$($testRuns.Count) totalTests=$(($testRuns | Measure-Object totalTests -Sum).Sum)"
+
+# Retain each verified 3.0.0 assessment-evidence.json receipt for post-rollback archive verification
+$receipts300Dir = Join-Path $LabDir 'verified-300-receipts'
+New-Item -ItemType Directory -Path $receipts300Dir -Force | Out-Null
+$artifactInfo = Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/build/builds/$runId/artifacts?artifactName=TestResults&api-version=7.1" -Headers $adoHeaders
+$artifactZip = Join-Path $LabDir "testresults-300-$runId.zip"
+$artifactExtract = Join-Path $LabDir "testresults-300-$runId"
+Invoke-RestMethod -Uri $artifactInfo.resource.downloadUrl -Headers $adoHeaders -OutFile $artifactZip
+Expand-Archive -LiteralPath $artifactZip -DestinationPath $artifactExtract -Force
+$receiptFile = Get-ChildItem -LiteralPath $artifactExtract -Recurse -Filter 'assessment-evidence.json' | Select-Object -First 1
+if (-not $receiptFile) { throw "FAIL: Verified 3.0.0 build $runId TestResults artifact is missing assessment-evidence.json." }
+Copy-Item -LiteralPath $receiptFile.FullName -Destination (Join-Path $receipts300Dir "receipt-300-$runId.json") -Force
 ```
 
 Verify in the downloaded `TestResults` artifact (`assessment-evidence.json`):
@@ -382,17 +399,34 @@ $rollbackDir = Join-Path $LabDir 'rollback-work'
 git -c "http.extraheader=AUTHORIZATION: bearer $adoToken" clone $repoObj.remoteUrl $rollbackDir
 git -C $rollbackDir checkout main
 
-# Restore exact retained 2.2.0 file tree (removing 3.0.0-only scripts/Maester.AssessmentEvidence.psm1)
+# Restore exact retained 2.2.0 file tree (removing 3.0.0-only scripts/Maester.AssessmentEvidence.psm1 and .gitattributes)
 Get-ChildItem -LiteralPath $rollbackDir -Force | Where-Object Name -NE '.git' | Remove-Item -Recurse -Force
 Get-ChildItem -LiteralPath (Join-Path $LabDir 'baseline-220-repo') -Force | Where-Object Name -NE '.git' | Copy-Item -Destination $rollbackDir -Recurse -Force
 
-git -C $rollbackDir add --all
+# Compare restored Git tree file-for-file and byte-for-byte against baseline-220-source.json BEFORE pushing
+$restoredFiles = @(Get-ChildItem -LiteralPath $rollbackDir -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } | ForEach-Object {
+  [ordered]@{
+    Path   = [IO.Path]::GetRelativePath($rollbackDir, $_.FullName).Replace('\', '/')
+    Sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+  }
+} | Sort-Object Path)
+$expectedBaselineFiles = @($baselineSource.GeneratedFiles | Sort-Object Path)
+if ($restoredFiles.Count -ne $expectedBaselineFiles.Count) {
+  throw "FAIL: Restored 2.2.0 Git tree file count ($($restoredFiles.Count)) disagreed with baseline ($($expectedBaselineFiles.Count))."
+}
+for ($i = 0; $i -lt $expectedBaselineFiles.Count; $i++) {
+  if ($restoredFiles[$i].Path -cne $expectedBaselineFiles[$i].Path -or $restoredFiles[$i].Sha256 -cne $expectedBaselineFiles[$i].Sha256) {
+    throw "FAIL: Restored 2.2.0 tree mismatch at '$($restoredFiles[$i].Path)' (expected '$($expectedBaselineFiles[$i].Path)' sha=$($expectedBaselineFiles[$i].Sha256), got sha=$($restoredFiles[$i].Sha256))."
+  }
+}
+
+git -C $rollbackDir -c core.autocrlf=false add --all
 git -C $rollbackDir -c user.name='maester-rollback' -c user.email='maester-rollback@local' commit -m "revert: restore retained Maester 2.2.0 baseline ($($baselineSource.CommitSha))"
 git -C $rollbackDir -c "http.extraheader=AUTHORIZATION: bearer $adoToken" push origin main
 $rollbackCommit = (git -C $rollbackDir rev-parse HEAD).Trim()
 
-# Trigger the restored 2.2.0 pipeline and verify it actually executes on $rollbackCommit
-$runBody = @{ resources = @{ repositories = @{ self = @{ refName = 'refs/heads/main' } } } } | ConvertTo-Json -Depth 6
+# Trigger the restored 2.2.0 pipeline at the exact $rollbackCommit and verify build readback
+$runBody = @{ resources = @{ repositories = @{ self = @{ refName = 'refs/heads/main'; version = $rollbackCommit } } } } | ConvertTo-Json -Depth 6
 $rbRun = Invoke-RestMethod -Method POST -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/pipelines/$($baselineSource.PipelineId)/runs?api-version=7.1" -Headers $adoHeaders -Body $runBody -ContentType 'application/json'
 do {
   Start-Sleep -Seconds 20
@@ -404,7 +438,16 @@ $rbBuild = Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/
 if ($rbBuild.sourceVersion -ine $rollbackCommit) { throw "FAIL: Rollback build ran commit $($rbBuild.sourceVersion), expected $rollbackCommit." }
 if ($rbState.result -notin @('succeeded', 'failed')) { throw "FAIL: Rollback build ended with result $($rbState.result)." }
 
-# If rollback build ended with 'failed', require that Run Maester is the sole failed task and both publishers succeeded
+# Confirm NUnit test run ingested for this exact buildUri and bound to $rbBuild.id
+$rbBuildUri = if ($rbBuild.uri) { [string]$rbBuild.uri } else { "vstfs:///Build/Build/$($rbRun.id)" }
+$rbEncodedBuildUri = [System.Uri]::EscapeDataString($rbBuildUri)
+$rbTestRuns = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/test/runs?buildUri=$rbEncodedBuildUri&includeRunDetails=true&api-version=7.1" -Headers $adoHeaders).value
+$rbBoundRuns = @($rbTestRuns | Where-Object { $_.state -ieq 'Completed' -and ([string]$_.build.id -ceq [string]$rbRun.id -or [string]$_.buildConfiguration.id -ceq [string]$rbRun.id) })
+if ($rbBoundRuns.Count -lt 1) { throw "FAIL: Restored 2.2.0 run $($rbRun.id) did not ingest completed NUnit test results bound to buildUri '$rbBuildUri'." }
+$rbNunitFailed = ($rbBoundRuns | Measure-Object unanalyzedTests -Sum).Sum
+
+# Require both publishers succeeded; if rollback build failed, require Run Maester to be the sole failed task
+# AND require actual 2.2 findings marker/count in the runner log to match NUnit failed count (reject operational errors)
 $rbTimeline = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/build/builds/$($rbRun.id)/timeline?api-version=7.1" -Headers $adoHeaders).records
 $rbTasks = @($rbTimeline | Where-Object { $_.type -eq 'Task' })
 foreach ($pubTask in @('Publish Maester Html Report', 'Publish Pester Test Results')) {
@@ -417,20 +460,34 @@ $unexpectedFailed = @($rbTasks | Where-Object { $_.result -ieq 'failed' -and $_.
 if ($unexpectedFailed.Count -gt 0) {
   throw "FAIL: Rollback build $($rbRun.id) had unexpected failed task(s): $(($unexpectedFailed.name) -join ', ')"
 }
+if ($rbState.result -eq 'failed') {
+  $rbRunnerTask = @($rbTasks | Where-Object { $_.name -eq 'Run Maester' })[0]
+  if (-not $rbRunnerTask -or $rbRunnerTask.result -ine 'failed' -or -not $rbRunnerTask.log -or -not $rbRunnerTask.log.url) {
+    throw "FAIL: Rollback build $($rbRun.id) failed without a verifiable failed 'Run Maester' task log."
+  }
+  $rbRunnerLog = [string](Invoke-RestMethod -Uri $rbRunnerTask.log.url -Headers $adoHeaders)
+  if ($rbRunnerLog -notmatch '(?m)AZD_MAESTER_RESULT=FINDINGS;FAILED=([1-9][0-9]*)\r?$') {
+    throw "FAIL: Rollback build $($rbRun.id) failed due to an operational error (missing 2.2 findings marker AZD_MAESTER_RESULT=FINDINGS;FAILED=<N>)."
+  }
+  $rbMarkerFailed = [int]$Matches[1]
+  if ($rbMarkerFailed -ne [int]$rbNunitFailed) {
+    throw "FAIL: Rollback 2.2 findings marker count ($rbMarkerFailed) disagreed with ingested NUnit failed test count ($rbNunitFailed)."
+  }
+}
 
-# Confirm NUnit test run ingested for this exact buildUri, TestResults artifact published, and retained 3.0.0 archive bytes intact
-$rbBuildUri = if ($rbBuild.uri) { [string]$rbBuild.uri } else { "vstfs:///Build/Build/$($rbRun.id)" }
-$rbEncodedBuildUri = [System.Uri]::EscapeDataString($rbBuildUri)
-$rbTestRuns = (Invoke-RestMethod -Uri "https://dev.azure.com/$AdoOrg/$projEnc/_apis/test/runs?buildUri=$rbEncodedBuildUri&includeRunDetails=true&api-version=7.1" -Headers $adoHeaders).value
-$rbBoundRuns = @($rbTestRuns | Where-Object { $_.state -ieq 'Completed' -and ([string]$_.build.id -ceq [string]$rbRun.id -or [string]$_.buildConfiguration.id -ceq [string]$rbRun.id) })
-if ($rbBoundRuns.Count -lt 1) { throw "FAIL: Restored 2.2.0 run $($rbRun.id) did not ingest completed NUnit test results bound to buildUri '$rbBuildUri'." }
-
-# Download retained 3.0.0 archive blob and verify exact SHA-256 bytes against the 3.0.0 receipt
-$retained300Path = Join-Path $LabDir "retained-300-$($receipt300.Publication.ArchiveBlob)"
-az storage blob download --account-name $storageName --container-name archive --name $receipt300.Publication.ArchiveBlob --file $retained300Path --auth-mode login | Out-Null
-$retained300Sha = (Get-FileHash -LiteralPath $retained300Path -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($retained300Sha -cne $receipt300.Assessment.ArchiveGzipSha256) {
-  throw "FAIL: Retained 3.0.0 archive blob '$($receipt300.Publication.ArchiveBlob)' SHA-256 '$retained300Sha' disagreed with receipt '$($receipt300.Assessment.ArchiveGzipSha256)'."
+# Download EVERY retained 3.0.0 archive blob from verified-300-receipts/ and verify exact SHA-256 bytes remain intact
+$retainedReceipts = @(Get-ChildItem -LiteralPath (Join-Path $LabDir 'verified-300-receipts') -Filter 'receipt-300-*.json' -File)
+if ($retainedReceipts.Count -lt 1) {
+  throw 'FAIL: No retained 3.0.0 receipts found in verified-300-receipts/ to verify archive preservation.'
+}
+foreach ($rf in $retainedReceipts) {
+  $receipt300 = Get-Content -LiteralPath $rf.FullName -Raw | ConvertFrom-Json
+  $retained300Path = Join-Path $LabDir "retained-300-$($receipt300.Publication.ArchiveBlob)"
+  az storage blob download --account-name $storageName --container-name archive --name $receipt300.Publication.ArchiveBlob --file $retained300Path --auth-mode login | Out-Null
+  $retained300Sha = (Get-FileHash -LiteralPath $retained300Path -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($retained300Sha -cne $receipt300.Assessment.ArchiveGzipSha256) {
+    throw "FAIL: Retained 3.0.0 archive blob '$($receipt300.Publication.ArchiveBlob)' SHA-256 '$retained300Sha' disagreed with receipt '$($receipt300.Assessment.ArchiveGzipSha256)'."
+  }
 }
 ```
 

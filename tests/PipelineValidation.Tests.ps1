@@ -114,12 +114,18 @@ Describe 'Pipeline definition, build commit, receipt, artifact, and JUnit ingest
     $bound = Assert-PipelineBuildBinding -Build $build -ExpectedRunId '99' -ExpectedPipelineId '17' -ExpectedRepositoryId 'repo-guid-1' -ExpectedCommitSha $commit -ExpectedBranch 'main'
     $bound.SourceCommitSha | Should -Be $commit
 
+    $queueBody = New-PipelineRunRequestBody -Branch 'main' -CommitSha $commit | ConvertFrom-Json
+    $queueBody.resources.repositories.self.refName | Should -Be 'refs/heads/main'
+    $queueBody.resources.repositories.self.version | Should -Be $commit
+    { New-PipelineRunRequestBody -Branch 'main' -CommitSha 'not-a-sha' } | Should -Throw '*validation.invalidCommitSha*'
+
     { Assert-PipelineBuildBinding -Build $build -ExpectedRunId '99' -ExpectedPipelineId '17' -ExpectedRepositoryId 'repo-guid-1' -ExpectedCommitSha $oldCommit -ExpectedBranch 'main' } |
       Should -Throw '*validation.commitMismatch*'
   }
 
-  It 'verifies ADO Test Management JUnit ingestion bound to exact build and exact outcomes' {
+  It 'verifies ADO Test Management JUnit ingestion bound to exact build, resolves omitted zero counters via detailed results, and rejects None' {
     $runs = @([pscustomobject]@{
+        id                 = 501
         state              = 'Completed'
         build              = [pscustomobject]@{ id = '99' }
         buildConfiguration = [pscustomobject]@{ id = 99; buildUri = 'vstfs:///Build/Build/99' }
@@ -140,17 +146,51 @@ Describe 'Pipeline definition, build commit, receipt, artifact, and JUnit ingest
     { Assert-BuildTestRunIngestion -TestRuns $runs -ExpectedBuildId '100' -ExpectedTotalTests 42 -ExpectedFailedTests 3 } | Should -Throw '*validation.junitBuildMismatch*'
     { Assert-BuildTestRunIngestion -TestRuns $runs -ExpectedBuildId '99' -ExpectedTotalTests 42 -ExpectedPassedTests 42 -ExpectedFailedTests 0 } | Should -Throw '*validation.junitFailureCountMismatch*'
 
-    # Reject unexpected runStatistics outcome (e.g. Error)
-    $errRun = @([pscustomobject]@{
+    # Omitted zero unanalyzedTests resolved via build-bound detailed test results
+    $omittedZeroRun = @([pscustomobject]@{
+        id                 = 502
         state              = 'Completed'
         build              = [pscustomobject]@{ id = '99' }
+        buildConfiguration = [pscustomobject]@{ id = 99; buildUri = 'vstfs:///Build/Build/99' }
         totalTests         = 2
-        runStatistics      = @(
+        passedTests        = 2
+      })
+    Test-BuildTestRunNeedsDetailedResults -TestRun $omittedZeroRun[0] | Should -BeTrue
+    { Assert-BuildTestRunIngestion -TestRuns $omittedZeroRun -ExpectedBuildId '99' -ExpectedTotalTests 2 -ExpectedPassedTests 2 -ExpectedFailedTests 0 } |
+      Should -Throw '*validation.junitOutcomeAmbiguous*'
+
+    $detailedOk = @{
+      '502' = @(
+        [pscustomobject]@{ testRun = [pscustomobject]@{ id = '502' }; build = [pscustomobject]@{ id = '99' }; outcome = 'Passed' },
+        [pscustomobject]@{ testRun = [pscustomobject]@{ id = '502' }; build = [pscustomobject]@{ id = '99' }; outcome = 'Passed' }
+      )
+    }
+    $resolvedIng = Assert-BuildTestRunIngestion -TestRuns $omittedZeroRun -ExpectedBuildId '99' -ExpectedTotalTests 2 -ExpectedPassedTests 2 -ExpectedFailedTests 0 -TestResultsByRunId $detailedOk
+    $resolvedIng.IngestedPassedTests | Should -Be 2
+    $resolvedIng.IngestedFailedTests | Should -Be 0
+
+    # Reject None outcome in BOTH runStatistics and detailed results (None is not a supported skip)
+    $noneStatRun = @([pscustomobject]@{
+        id            = 503
+        state         = 'Completed'
+        build         = [pscustomobject]@{ id = '99' }
+        totalTests    = 2
+        runStatistics = @(
           [pscustomobject]@{ outcome = 'Passed'; count = 1 },
-          [pscustomobject]@{ outcome = 'Error'; count = 1 }
+          [pscustomobject]@{ outcome = 'None'; count = 1 }
         )
       })
-    { Assert-BuildTestRunIngestion -TestRuns $errRun -ExpectedBuildId '99' -ExpectedTotalTests 2 -ExpectedPassedTests 2 -ExpectedFailedTests 0 } | Should -Throw '*validation.junitUnexpectedOutcome*'
+    { Assert-BuildTestRunIngestion -TestRuns $noneStatRun -ExpectedBuildId '99' -ExpectedTotalTests 2 -ExpectedPassedTests 1 -ExpectedFailedTests 0 -ExpectedSkippedTests 1 } |
+      Should -Throw '*validation.junitUnexpectedOutcome*'
+
+    $detailedWithNone = @{
+      '502' = @(
+        [pscustomobject]@{ testRun = [pscustomobject]@{ id = '502' }; build = [pscustomobject]@{ id = '99' }; outcome = 'Passed' },
+        [pscustomobject]@{ testRun = [pscustomobject]@{ id = '502' }; build = [pscustomobject]@{ id = '99' }; outcome = 'None' }
+      )
+    }
+    { Assert-BuildTestRunIngestion -TestRuns $omittedZeroRun -ExpectedBuildId '99' -ExpectedTotalTests 2 -ExpectedPassedTests 1 -ExpectedFailedTests 0 -ExpectedSkippedTests 1 -TestResultsByRunId $detailedWithNone } |
+      Should -Throw '*validation.junitUnexpectedOutcome*'
   }
 
   It 'validates downloaded 3.0 receipt and exact staged artifact files (rejecting unaccepted files)' {
@@ -252,6 +292,9 @@ Describe 'Maester 3.0.0 runner and pipeline contract' {
     $validatorText = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts/Invoke-PipelineValidation.ps1') -Raw
     $validatorText | Should -Match '_apis/test/runs\?buildUri='
     $validatorText | Should -Not -Match '_apis/test/runs\?buildIds='
+    $validatorText | Should -Match 'New-PipelineRunRequestBody'
+    $evidenceModuleText = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts/Maester.AssessmentEvidence.psm1') -Raw
+    $evidenceModuleText | Should -Not -Match '-DateKind'
 
     # Project privacy verified at publication, staging before storage, archive content verified before latest
     $privacyIdx = $runnerText.IndexOf('Assert-PrivateAdoProjectAtPublication')

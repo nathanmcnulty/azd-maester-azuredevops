@@ -241,7 +241,13 @@ if ($runStartedAt -lt $NotBefore) {
   $NotBefore = $runStartedAt
 }
 
-$run = Start-ADOPSPipeline -Project $AdoProject -Name $PipelineName -Branch $Branch -Organization $AdoOrganization
+if (-not [string]::IsNullOrWhiteSpace($ExpectedCommitSha)) {
+  $runPayload = New-PipelineRunRequestBody -Branch $Branch -CommitSha $ExpectedCommitSha
+  $run = Invoke-ADOPSRestMethod -Method POST -Uri "https://dev.azure.com/$AdoOrganization/$projectEncoded/_apis/pipelines/$pipelineId/runs?api-version=7.1" -Body $runPayload
+}
+else {
+  $run = Start-ADOPSPipeline -Project $AdoProject -Name $PipelineName -Branch $Branch -Organization $AdoOrganization
+}
 $runId = [string](Get-OptionalPropertyValue -InputObject $run -PropertyName 'id')
 if (-not $runId) {
   throw "Pipeline '$PipelineName' was started but run id could not be determined."
@@ -416,6 +422,25 @@ try {
   $encodedBuildUri = [System.Uri]::EscapeDataString($buildUri)
   $testRunsResponse = Invoke-ADOPSRestMethod -Method GET -Uri "https://dev.azure.com/$AdoOrganization/$projectEncoded/_apis/test/runs?buildUri=$encodedBuildUri&includeRunDetails=true&api-version=7.1"
   $testRuns = @(Get-OptionalPropertyValue -InputObject $testRunsResponse -PropertyName 'value')
+  $testResultsByRunId = @{}
+  foreach ($tr in $testRuns) {
+    if ($null -ne $tr -and (Test-BuildTestRunNeedsDetailedResults -TestRun $tr)) {
+      $trId = [string](Get-OptionalPropertyValue -InputObject $tr -PropertyName 'id')
+      if (-not [string]::IsNullOrWhiteSpace($trId)) {
+        $collected = [Collections.Generic.List[object]]::new()
+        $skip = 0
+        $pageSize = 1000
+        for ($page = 0; $page -lt 100; $page++) {
+          $resPage = Invoke-ADOPSRestMethod -Method GET -Uri "https://dev.azure.com/$AdoOrganization/$projectEncoded/_apis/test/Runs/$trId/results?`$top=$pageSize&`$skip=$skip&api-version=7.1"
+          $items = @(Get-OptionalPropertyValue -InputObject $resPage -PropertyName 'value')
+          foreach ($item in $items) { $collected.Add($item) }
+          if ($items.Count -lt $pageSize) { break }
+          $skip += $pageSize
+        }
+        $testResultsByRunId[$trId] = @($collected.ToArray())
+      }
+    }
+  }
   $expectedJunitTotal = [int]$receipt.Assessment.JunitTests
   $expectedJunitFailed = [int]$receipt.Assessment.JunitFailures
   $expectedJunitSkipped = [int]$receipt.Assessment.JunitSkipped
@@ -427,7 +452,8 @@ try {
     -ExpectedTotalTests $expectedJunitTotal `
     -ExpectedPassedTests $expectedJunitPassed `
     -ExpectedFailedTests $expectedJunitFailed `
-    -ExpectedSkippedTests $expectedJunitSkipped
+    -ExpectedSkippedTests $expectedJunitSkipped `
+    -TestResultsByRunId $testResultsByRunId
 
   # Verify configured Azure Storage blob locations match the verified receipt digests.
   if ($ExpectStorage -and -not [string]::IsNullOrWhiteSpace($StorageAccountName)) {

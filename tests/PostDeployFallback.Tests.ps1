@@ -3,6 +3,8 @@ BeforeAll {
   $setupPath = Join-Path $repoRoot 'scripts/Setup-PostDeploy.ps1'
   Import-Module (Join-Path $repoRoot 'scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1') -Force
   Import-Module (Join-Path $repoRoot 'scripts/AdoConsentGate.psm1') -Force
+  Import-Module (Join-Path $repoRoot 'scripts/AdoOwnershipGuard.psm1') -Force
+  Import-Module (Join-Path $repoRoot 'scripts/Maester.AssessmentEvidence.psm1') -Force
 
   $tokens = $null
   $parseErrors = $null
@@ -19,6 +21,9 @@ BeforeAll {
       'Test-AdoServiceConnectionAuthorizedForPipelines',
       'Set-AdoRepositoryAuthorizedForPipelines',
       'Assert-AdoPipelineBinding',
+      'Resolve-AdoResourceOwnership',
+      'Assert-ReusedAdoServiceConnectionBoundary',
+      'Assert-WorkloadPrivilegeGrantGate',
       'Push-RepositoryFiles',
       'Remove-DirectoryQuiet')) {
     $definition = $setupAst.FindAll({
@@ -136,6 +141,147 @@ Describe 'Azure DevOps repository staging path' {
 
     $script:cloneDestination | Should -Not -BeNullOrEmpty
     Test-Path -LiteralPath $script:cloneDestination | Should -BeFalse
+  }
+}
+
+Describe 'Real Git push and core.autocrlf=true checkout byte preservation' {
+  It 'preserves all four evidence-hashed files across production Push-RepositoryFiles and a fresh core.autocrlf=true checkout' {
+    $bareDir = Join-Path $TestDrive ("bare-" + [guid]::NewGuid().ToString('N') + '.git')
+    $checkoutDir = Join-Path $TestDrive ("checkout-" + [guid]::NewGuid().ToString('N'))
+    & git init --bare $bareDir | Out-Null
+    $LASTEXITCODE | Should -Be 0
+
+    $expectedSource = Get-MaesterEvidenceSource -ScriptsRoot (Join-Path $repoRoot 'scripts') -LockPath (Join-Path $repoRoot 'runtime-packages.lock.json')
+    $gitAttributesContent = @(
+      'scripts/Invoke-MaesterAzureDevOpsRun.ps1 -text'
+      'scripts/Maester.AssessmentEvidence.psm1 -text'
+      'scripts/Install-LockedModules.ps1 -text'
+      'runtime-packages.lock.json -text'
+    ) -join "`n"
+    $gitAttributesContent += "`n"
+
+    $filesToPush = @(
+      [pscustomobject]@{ Path = '.gitattributes'; Bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($gitAttributesContent) },
+      [pscustomobject]@{ Path = 'azure-pipelines.yml'; Bytes = [System.Text.UTF8Encoding]::new($false).GetBytes("trigger: none`n") },
+      [pscustomobject]@{ Path = 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'; Bytes = [IO.File]::ReadAllBytes((Join-Path $repoRoot 'scripts/Invoke-MaesterAzureDevOpsRun.ps1')) },
+      [pscustomobject]@{ Path = 'scripts/Maester.AssessmentEvidence.psm1'; Bytes = [IO.File]::ReadAllBytes((Join-Path $repoRoot 'scripts/Maester.AssessmentEvidence.psm1')) },
+      [pscustomobject]@{ Path = 'scripts/Install-LockedModules.ps1'; Bytes = [IO.File]::ReadAllBytes((Join-Path $repoRoot 'scripts/Install-LockedModules.ps1')) },
+      [pscustomobject]@{ Path = 'runtime-packages.lock.json'; Bytes = [IO.File]::ReadAllBytes((Join-Path $repoRoot 'runtime-packages.lock.json')) }
+    )
+
+    $pushResult = Push-RepositoryFiles -RepositoryUrl $bareDir -Branch 'main' -BearerToken 'local-test' -Files $filesToPush
+    $pushResult.Pushed | Should -BeTrue
+    $pushResult.CommitSha | Should -Match '^[0-9a-f]{40}$'
+
+    & git -c core.autocrlf=true clone --branch main $bareDir $checkoutDir | Out-Null
+    $LASTEXITCODE | Should -Be 0
+
+    $checkedSource = Get-MaesterEvidenceSource -ScriptsRoot (Join-Path $checkoutDir 'scripts') -LockPath (Join-Path $checkoutDir 'runtime-packages.lock.json')
+    $checkedSource.RunnerSha256 | Should -Be $expectedSource.RunnerSha256
+    $checkedSource.GateSha256 | Should -Be $expectedSource.GateSha256
+    $checkedSource.InstallerSha256 | Should -Be $expectedSource.InstallerSha256
+    $checkedSource.PackageLockSha256 | Should -Be $expectedSource.PackageLockSha256
+  }
+}
+
+Describe 'Reused WIF endpoint boundary, stable-ID ownership, and cleanup preservation' {
+  BeforeEach {
+    $script:adoReadCalls = [Collections.Generic.List[object]]::new()
+    $script:reusedPermState = @{ allPipelines = @{ authorized = $false }; pipelines = @() }
+
+    function global:Invoke-AdoRestMethod {
+      param([string]$Method, [string]$Uri, [string]$TenantId, [string]$Payload)
+      $script:adoReadCalls.Add([pscustomobject]@{ Method = $Method; Uri = $Uri })
+      return [pscustomobject]@{ Content = ($script:reusedPermState | ConvertTo-Json -Depth 6) }
+    }
+  }
+
+  AfterEach {
+    Remove-Item Function:\Invoke-AdoRestMethod -ErrorAction SilentlyContinue
+  }
+
+  It 'verifies reused WIF identity, tenant, subscription, scope, and entitlements before any mutation' {
+    $validSc = [pscustomobject]@{
+      id   = 'sc-1'
+      name = 'shared-sc'
+      type = 'azurerm'
+      data = [pscustomobject]@{ subscriptionId = 'sub-1' }
+      authorization = [pscustomobject]@{
+        scheme     = 'WorkloadIdentityFederation'
+        parameters = [pscustomobject]@{
+          tenantid                          = 'tenant-1'
+          serviceprincipalid                = 'app-1'
+          scope                             = '/subscriptions/sub-1/resourceGroups/rg-1'
+          workloadIdentityFederationIssuer  = 'https://vstoken.dev.azure.com/org'
+          workloadIdentityFederationSubject = 'sc://org/proj/shared-sc'
+        }
+      }
+    }
+
+    $verified = Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $validSc -Organization 'org' -Project 'proj' `
+      -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' -AllowedPipelineId 42
+    $verified.ServicePrincipalId | Should -Be 'app-1'
+    @($script:adoReadCalls | Where-Object Method -NE 'GET').Count | Should -Be 0
+
+    $wrongSub = [pscustomobject]@{ id = 'sc-1'; name = 'shared-sc'; type = 'azurerm'; data = [pscustomobject]@{ subscriptionId = 'other-sub' }; authorization = $validSc.authorization }
+    { Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $wrongSub -Organization 'org' -Project 'proj' -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' } |
+      Should -Throw '*wif.reusedEndpointSubscriptionMismatch*'
+
+    $script:reusedPermState = @{ allPipelines = @{ authorized = $false }; pipelines = @(@{ id = 99; authorized = $true }) }
+    { Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $validSc -Organization 'org' -Project 'proj' -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' -AllowedPipelineId 42 } |
+      Should -Throw '*wif.reusedEndpointSharedEntitlement*'
+    @($script:adoReadCalls | Where-Object Method -NE 'GET').Count | Should -Be 0
+  }
+
+  It 'binds ownership to stable IDs, rejects same-name replacements and reused fallbacks, and preserves unowned resources on cleanup' {
+    Resolve-AdoResourceOwnership -PreviouslyCreatedByEnvironment $true -PreviousResourceId 'repo-1' -CurrentResourceId 'repo-1' | Should -BeTrue
+    Resolve-AdoResourceOwnership -PreviouslyCreatedByEnvironment $true -PreviousResourceId 'repo-1' -CurrentResourceId 'repo-2' | Should -BeFalse
+    Resolve-AdoResourceOwnership -PreviouslyCreatedByEnvironment $true -PreviousResourceId 'repo-1' -CurrentResourceId 'repo-1' -ReusedFallback $true | Should -BeFalse
+    Resolve-AdoResourceOwnership -PreviouslyCreatedByEnvironment $false -PreviousResourceId '' -CurrentResourceId 'repo-new' -CreatedNow $true | Should -BeTrue
+
+    $reusedEnv = @{
+      AZDO_REPOSITORY_CREATED         = 'false'
+      AZDO_REPOSITORY_ID              = 'repo-shared'
+      AZDO_REPOSITORY                 = 'shared-repo'
+      AZDO_PIPELINE_CREATED           = 'false'
+      AZDO_PIPELINE_ID                = '12'
+      AZDO_PIPELINE_NAME              = 'shared-pipe'
+      AZDO_SERVICE_CONNECTION_CREATED = 'false'
+      AZDO_SERVICE_CONNECTION_ID      = 'sc-shared'
+      AZDO_SERVICE_CONNECTION_NAME    = 'shared-sc'
+    }
+    $filter = Resolve-AdoCleanupOwnershipFilter -EnvironmentValues $reusedEnv
+    $filter.DeleteRepository | Should -BeFalse
+    $filter.DeletePipeline | Should -BeFalse
+    $filter.DeleteServiceConnection | Should -BeFalse
+    $filter.KeysToMask | Should -Contain 'AZDO_PIPELINE_ID'
+    $filter.KeysToMask | Should -Contain 'AZDO_SERVICE_CONNECTION_ID'
+    $filter.KeysToMask | Should -Contain 'AZDO_REPOSITORY_ID'
+
+    $ownedEnv = @{
+      AZDO_REPOSITORY_CREATED         = 'true'
+      AZDO_REPOSITORY_ID              = 'repo-owned'
+      AZDO_PIPELINE_CREATED           = 'true'
+      AZDO_PIPELINE_ID                = '42'
+      AZDO_SERVICE_CONNECTION_CREATED = 'true'
+      AZDO_SERVICE_CONNECTION_ID      = 'sc-owned'
+    }
+    $ownedFilter = Resolve-AdoCleanupOwnershipFilter -EnvironmentValues $ownedEnv
+    $ownedFilter.DeleteRepository | Should -BeTrue
+    $ownedFilter.DeletePipeline | Should -BeTrue
+    $ownedFilter.DeleteServiceConnection | Should -BeTrue
+    $ownedFilter.KeysToMask.Count | Should -Be 0
+  }
+
+  It 'preflights Exchange.ManageAsApp and Teams directory role grants before POST in no-Graph-write mode' {
+    Assert-WorkloadPrivilegeGrantGate -PrivilegeName 'Exchange.ManageAsApp' -PrincipalObjectId 'sp-1' -AlreadyAssigned $true -SkipGraphGrantChanges $true -ApproveGraphGrantChanges $false | Should -Be 'AlreadyAssigned'
+    { Assert-WorkloadPrivilegeGrantGate -PrivilegeName 'Exchange.ManageAsApp' -PrincipalObjectId 'sp-1' -AlreadyAssigned $false -SkipGraphGrantChanges $true -ApproveGraphGrantChanges $false } |
+      Should -Throw '*consent.grantChangesRequiredWhileSkipped*'
+    { Assert-WorkloadPrivilegeGrantGate -PrivilegeName 'Teams directory role' -PrincipalObjectId 'sp-1' -AlreadyAssigned $false -SkipGraphGrantChanges $true -ApproveGraphGrantChanges $false } |
+      Should -Throw '*consent.grantChangesRequiredWhileSkipped*'
+    { Assert-WorkloadPrivilegeGrantGate -PrivilegeName 'Teams directory role' -PrincipalObjectId 'sp-1' -AlreadyAssigned $false -SkipGraphGrantChanges $false -ApproveGraphGrantChanges $false } |
+      Should -Throw '*consent.explicitApprovalRequired*'
+    Assert-WorkloadPrivilegeGrantGate -PrivilegeName 'Exchange.ManageAsApp' -PrincipalObjectId 'sp-1' -AlreadyAssigned $false -SkipGraphGrantChanges $false -ApproveGraphGrantChanges $true | Should -Be 'ApplyApprovedGrantChanges'
   }
 }
 

@@ -124,6 +124,54 @@ function Assert-PipelineDefinitionBinding {
   return $true
 }
 
+function New-PipelineRunRequestBody {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory)][string]$Branch,
+    [string]$CommitSha = ''
+  )
+
+  $refName = if ($Branch.StartsWith('refs/')) { $Branch } else { "refs/heads/$Branch" }
+  $selfRepo = [ordered]@{
+    refName = $refName
+  }
+  if (-not [string]::IsNullOrWhiteSpace($CommitSha)) {
+    if ($CommitSha -notmatch '^[0-9a-fA-F]{40}$') {
+      throw "validation.invalidCommitSha: Expected a 40-character hex commit SHA to queue pipeline run, got '$CommitSha'."
+    }
+    $selfRepo['version'] = $CommitSha.ToLowerInvariant()
+  }
+
+  return ([ordered]@{
+      resources = [ordered]@{
+        repositories = [ordered]@{
+          self = $selfRepo
+        }
+      }
+    } | ConvertTo-Json -Depth 6 -Compress)
+}
+
+function Test-BuildTestRunNeedsDetailedResults {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory)]$TestRun
+  )
+
+  $runStats = @(Get-RecordProperty $TestRun 'runStatistics' | Where-Object { $null -ne $_ })
+  if ($runStats.Count -gt 0) {
+    return $false
+  }
+  $runTotalProp = Get-RecordProperty $TestRun 'totalTests'
+  $passedTop = Get-RecordProperty $TestRun 'passedTests'
+  $failedTop = Get-RecordProperty $TestRun 'unanalyzedTests'
+  $skippedTop = Get-RecordProperty $TestRun 'notApplicableTests'
+  if ($null -eq $runTotalProp -or $null -eq $passedTop -or $null -eq $failedTop) {
+    return $true
+  }
+  $sum = [int]$passedTop + [int]$failedTop + $(if ($null -ne $skippedTop) { [int]$skippedTop } else { 0 })
+  return ($sum -ne [int]$runTotalProp)
+}
+
 function Assert-BuildTestRunIngestion {
   [CmdletBinding()]
   param(
@@ -133,7 +181,8 @@ function Assert-BuildTestRunIngestion {
     [Parameter(Mandatory)][int]$ExpectedFailedTests,
     [int]$ExpectedPassedTests = -1,
     [int]$ExpectedSkippedTests = 0,
-    [string]$ExpectedBuildUri = ''
+    [string]$ExpectedBuildUri = '',
+    [Collections.IDictionary]$TestResultsByRunId = $null
   )
 
   $resolvedBuildUri = if (-not [string]::IsNullOrWhiteSpace($ExpectedBuildUri)) {
@@ -227,7 +276,6 @@ function Assert-BuildTestRunIngestion {
           'Failed' { $runFailed += $countInt }
           'NotExecuted' { $runSkipped += $countInt }
           'NotApplicable' { $runSkipped += $countInt }
-          'None' { $runSkipped += $countInt }
           default {
             throw "validation.junitUnexpectedOutcome: Azure DevOps test run reported unexpected outcome '$outcome' with count $countInt."
           }
@@ -247,16 +295,48 @@ function Assert-BuildTestRunIngestion {
         throw "validation.junitOutcomeMismatch: Test run notApplicableTests ($([int]$skippedTop)) disagreed with runStatistics ($runSkipped)."
       }
     }
-    else {
+    elseif (-not (Test-BuildTestRunNeedsDetailedResults -TestRun $run)) {
       $passedTop = Get-RecordProperty $run 'passedTests'
       $failedTop = Get-RecordProperty $run 'unanalyzedTests'
       $skippedTop = Get-RecordProperty $run 'notApplicableTests'
-      if ($null -eq $passedTop -or $null -eq $failedTop) {
-        throw 'validation.junitOutcomeMismatch: Azure DevOps test run omitted passedTests/unanalyzedTests and runStatistics.'
-      }
       $runPassed = [int]$passedTop
       $runFailed = [int]$failedTop
       $runSkipped = if ($null -ne $skippedTop) { [int]$skippedTop } else { 0 }
+    }
+    else {
+      $runIdKey = [string](Get-RecordProperty $run 'id')
+      if ($null -eq $TestResultsByRunId -or [string]::IsNullOrWhiteSpace($runIdKey) -or -not $TestResultsByRunId.Contains($runIdKey)) {
+        throw "validation.junitOutcomeAmbiguous: Azure DevOps test run '$runIdKey' omitted or returned ambiguous summary counters and no detailed build-bound test results were provided."
+      }
+      $detailedResults = @($TestResultsByRunId[$runIdKey])
+      if ($detailedResults.Count -ne $runTotal) {
+        throw "validation.junitOutcomeMismatch: Detailed test results count ($($detailedResults.Count)) for run '$runIdKey' disagreed with totalTests ($runTotal)."
+      }
+      foreach ($detail in $detailedResults) {
+        if ($null -eq $detail) {
+          throw "validation.junitOutcomeMismatch: Detailed test results for run '$runIdKey' contained a null entry."
+        }
+        $detailRun = Get-RecordProperty $detail 'testRun'
+        $detailRunId = [string](Get-RecordProperty $detailRun 'id')
+        if (-not [string]::IsNullOrWhiteSpace($detailRunId) -and $detailRunId -cne $runIdKey) {
+          throw "validation.junitBuildMismatch: Detailed test result belonged to test run '$detailRunId', expected '$runIdKey'."
+        }
+        $detailBuild = Get-RecordProperty $detail 'build'
+        $detailBuildId = [string](Get-RecordProperty $detailBuild 'id')
+        if (-not [string]::IsNullOrWhiteSpace($detailBuildId) -and $detailBuildId -cne $ExpectedBuildId) {
+          throw "validation.junitBuildMismatch: Detailed test result belonged to build '$detailBuildId', expected '$ExpectedBuildId'."
+        }
+        $outcome = [string](Get-RecordProperty $detail 'outcome')
+        switch -Exact ($outcome) {
+          'Passed' { $runPassed++ }
+          'Failed' { $runFailed++ }
+          'NotExecuted' { $runSkipped++ }
+          'NotApplicable' { $runSkipped++ }
+          default {
+            throw "validation.junitUnexpectedOutcome: Detailed test result in run '$runIdKey' reported unsupported outcome '$outcome'."
+          }
+        }
+      }
     }
 
     if (($runPassed + $runFailed + $runSkipped) -ne $runTotal) {
@@ -410,4 +490,4 @@ function Test-ExpectedMaesterFinding {
   return $true
 }
 
-Export-ModuleMember -Function Get-BytesSha256Hex, Expand-GzipBytes, Assert-PipelineBuildBinding, Assert-PipelineDefinitionBinding, Assert-BuildTestRunIngestion, Assert-StagedArtifactContents, Test-ExpectedMaesterFinding
+Export-ModuleMember -Function Get-BytesSha256Hex, Expand-GzipBytes, New-PipelineRunRequestBody, Test-BuildTestRunNeedsDetailedResults, Assert-PipelineBuildBinding, Assert-PipelineDefinitionBinding, Assert-BuildTestRunIngestion, Assert-StagedArtifactContents, Test-ExpectedMaesterFinding
