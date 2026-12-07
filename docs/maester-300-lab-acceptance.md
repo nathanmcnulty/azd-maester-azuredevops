@@ -206,6 +206,7 @@ foreach ($pubTask in @('Publish Maester Html Report', 'Publish Pester Test Resul
   }
 }
 
+$baselineTreeOid = (git -C $baselineRepoDir rev-parse "$baseline220Commit^{tree}").Trim()
 $baselineFiles = Get-ChildItem -LiteralPath $baselineRepoDir -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } | ForEach-Object {
   [ordered]@{
     Path   = [IO.Path]::GetRelativePath($baselineRepoDir, $_.FullName).Replace('\', '/')
@@ -214,6 +215,7 @@ $baselineFiles = Get-ChildItem -LiteralPath $baselineRepoDir -Recurse -File | Wh
 }
 [ordered]@{
   CommitSha        = $baseline220Commit
+  BaselineTreeOid  = $baselineTreeOid
   BaselineBuildId  = [string]$matchingBaselineBuild[0].id
   MaesterVersion   = $baselineMaesterPkg.version
   MaesterSha256    = $baselineMaesterPkg.sha256
@@ -416,34 +418,17 @@ $rollbackDir = Join-Path $LabDir 'rollback-work'
 git -c "http.extraheader=AUTHORIZATION: bearer $adoToken" clone $repoObj.remoteUrl $rollbackDir
 git -C $rollbackDir checkout main
 
-# Restore exact retained 2.2.0 file tree (removing 3.0.0-only scripts/Maester.AssessmentEvidence.psm1 and .gitattributes)
-Get-ChildItem -LiteralPath $rollbackDir -Force | Where-Object Name -NE '.git' | Remove-Item -Recurse -Force
-Get-ChildItem -LiteralPath (Join-Path $LabDir 'baseline-220-repo') -Force | Where-Object Name -NE '.git' | Copy-Item -Destination $rollbackDir -Recurse -Force
-
-git -C $rollbackDir -c core.autocrlf=false add --all
-git -C $rollbackDir -c user.name='maester-rollback' -c user.email='maester-rollback@local' commit -m "revert: restore retained Maester 2.2.0 baseline ($($baselineSource.CommitSha))"
+# Restore exact retained 2.2.0 file tree directly from baseline commit (removing 3.0.0-only files and preserving exact bytes under core.autocrlf=true)
+git -C $rollbackDir -c core.autocrlf=false rm -rf --quiet .
+git -C $rollbackDir -c core.autocrlf=false checkout $baselineSource.CommitSha -- .
+git -C $rollbackDir -c core.autocrlf=false -c user.name='maester-rollback' -c user.email='maester-rollback@local' commit -m "revert: restore retained Maester 2.2.0 baseline ($($baselineSource.CommitSha))"
 $rollbackCommit = (git -C $rollbackDir rev-parse HEAD).Trim()
 
-# Compare the ACTUAL committed Git tree at $rollbackCommit (via git archive) against baseline-220-source.json BEFORE pushing
-$committedVerifyDir = Join-Path $LabDir "rollback-committed-$rollbackCommit"
-New-Item -ItemType Directory -Path $committedVerifyDir -Force | Out-Null
-$committedArchiveTar = Join-Path $LabDir "rollback-committed-$rollbackCommit.tar"
-git -C $rollbackDir archive --format=tar --output=$committedArchiveTar $rollbackCommit
-tar -xf $committedArchiveTar -C $committedVerifyDir
-$committedFiles = @(Get-ChildItem -LiteralPath $committedVerifyDir -Recurse -File | ForEach-Object {
-  [ordered]@{
-    Path   = [IO.Path]::GetRelativePath($committedVerifyDir, $_.FullName).Replace('\', '/')
-    Sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-  }
-} | Sort-Object Path)
-$expectedBaselineFiles = @($baselineSource.GeneratedFiles | Sort-Object Path)
-if ($committedFiles.Count -ne $expectedBaselineFiles.Count) {
-  throw "FAIL: Committed 2.2.0 Git tree at $rollbackCommit file count ($($committedFiles.Count)) disagreed with baseline ($($expectedBaselineFiles.Count))."
-}
-for ($i = 0; $i -lt $expectedBaselineFiles.Count; $i++) {
-  if ($committedFiles[$i].Path -cne $expectedBaselineFiles[$i].Path -or $committedFiles[$i].Sha256 -cne $expectedBaselineFiles[$i].Sha256) {
-    throw "FAIL: Committed 2.2.0 Git tree mismatch at '$($committedFiles[$i].Path)' (expected '$($expectedBaselineFiles[$i].Path)' sha=$($expectedBaselineFiles[$i].Sha256), got sha=$($committedFiles[$i].Sha256))."
-  }
+# Compare baseline commit ^{tree} directly to rollback commit ^{tree} BEFORE pushing
+$baselineTreeOid = (git -C $rollbackDir rev-parse "$($baselineSource.CommitSha)^{tree}").Trim()
+$rollbackTreeOid = (git -C $rollbackDir rev-parse "$rollbackCommit^{tree}").Trim()
+if ($baselineTreeOid -cne $baselineSource.BaselineTreeOid -or $rollbackTreeOid -cne $baselineTreeOid) {
+  throw "FAIL: Rollback committed tree '$rollbackTreeOid' disagreed with baseline 2.2.0 tree '$baselineTreeOid' (recorded '$($baselineSource.BaselineTreeOid)')."
 }
 
 git -C $rollbackDir -c "http.extraheader=AUTHORIZATION: bearer $adoToken" push origin main
@@ -498,26 +483,32 @@ if ($rbState.result -eq 'failed') {
   }
 }
 
-# Download BOTH retained 3.0.0 archive blobs (distinct BuildIds from Sections 3 & 4) and verify both exact SHA-256 hashes
-$retainedReceipts = @(Get-ChildItem -LiteralPath (Join-Path $LabDir 'verified-300-receipts') -Filter 'receipt-300-*.json' -File)
-if ($retainedReceipts.Count -lt 2) {
-  throw "FAIL: Expected at least 2 retained 3.0.0 receipts (Run 1 and Run 2) in verified-300-receipts/, found $($retainedReceipts.Count)."
+# Bind EXACT $runId and $run2Id receipts (ignoring arbitrary directory entries), verify internal BuildId,
+# require distinct archive blobs, and verify both archive SHA-256 hashes remain intact after rollback
+if ([string]::IsNullOrWhiteSpace($runId) -or [string]::IsNullOrWhiteSpace($run2Id) -or $runId -ceq $run2Id) {
+  throw "FAIL: Expected two distinct verified 3.0.0 build IDs (Run1='$runId', Run2='$run2Id')."
 }
-$distinctBuildIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-$distinctArchiveBlobs = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-foreach ($rf in $retainedReceipts) {
-  $receipt300 = Get-Content -LiteralPath $rf.FullName -Raw | ConvertFrom-Json
-  $null = $distinctBuildIds.Add([string]$receipt300.BuildId)
-  $null = $distinctArchiveBlobs.Add([string]$receipt300.Publication.ArchiveBlob)
-  $retained300Path = Join-Path $LabDir "retained-300-$($receipt300.Publication.ArchiveBlob)"
-  az storage blob download --account-name $storageName --container-name archive --name $receipt300.Publication.ArchiveBlob --file $retained300Path --auth-mode login | Out-Null
-  $retained300Sha = (Get-FileHash -LiteralPath $retained300Path -Algorithm SHA256).Hash.ToLowerInvariant()
-  if ($retained300Sha -cne $receipt300.Assessment.ArchiveGzipSha256) {
-    throw "FAIL: Retained 3.0.0 archive blob '$($receipt300.Publication.ArchiveBlob)' SHA-256 '$retained300Sha' disagreed with receipt '$($receipt300.Assessment.ArchiveGzipSha256)'."
+$receipts300Dir = Join-Path $LabDir 'verified-300-receipts'
+$verifiedArchiveBlobs = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($expected300BuildId in @($runId, $run2Id)) {
+  $receiptPath = Join-Path $receipts300Dir "receipt-300-$expected300BuildId.json"
+  if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) {
+    throw "FAIL: Missing retained 3.0.0 receipt for expected build '$expected300BuildId' at '$receiptPath'."
   }
-}
-if ($distinctBuildIds.Count -lt 2 -or $distinctArchiveBlobs.Count -lt 2) {
-  throw "FAIL: Retained 3.0.0 receipts did not cover at least 2 distinct build IDs ($($distinctBuildIds.Count)) and archive blobs ($($distinctArchiveBlobs.Count))."
+  $receipt300 = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+  if ([string]$receipt300.BuildId -cne [string]$expected300BuildId) {
+    throw "FAIL: Retained receipt '$receiptPath' internal BuildId '$($receipt300.BuildId)' disagreed with expected '$expected300BuildId'."
+  }
+  $archiveBlobName = [string]$receipt300.Publication.ArchiveBlob
+  if ([string]::IsNullOrWhiteSpace($archiveBlobName) -or -not $verifiedArchiveBlobs.Add($archiveBlobName)) {
+    throw "FAIL: Retained 3.0.0 receipt for build '$expected300BuildId' had empty or duplicate archive blob '$archiveBlobName'."
+  }
+  $retained300Path = Join-Path $LabDir "retained-300-$expected300BuildId-$archiveBlobName"
+  az storage blob download --account-name $storageName --container-name archive --name $archiveBlobName --file $retained300Path --auth-mode login | Out-Null
+  $retained300Sha = (Get-FileHash -LiteralPath $retained300Path -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($retained300Sha -cne [string]$receipt300.Assessment.ArchiveGzipSha256) {
+    throw "FAIL: Retained 3.0.0 archive blob '$archiveBlobName' for build '$expected300BuildId' SHA-256 '$retained300Sha' disagreed with receipt '$($receipt300.Assessment.ArchiveGzipSha256)'."
+  }
 }
 ```
 

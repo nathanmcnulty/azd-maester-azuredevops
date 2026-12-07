@@ -24,6 +24,7 @@ BeforeAll {
       'Resolve-AdoResourceOwnership',
       'Assert-ReusedAdoServiceConnectionBoundary',
       'Assert-WorkloadPrivilegeGrantGate',
+      'Test-AzureRoleAssignment',
       'Push-RepositoryFiles',
       'Remove-DirectoryQuiet')) {
     $definition = $setupAst.FindAll({
@@ -148,7 +149,7 @@ Describe 'Real Git push and core.autocrlf=true checkout byte preservation' {
   It 'preserves all four evidence-hashed files across production Push-RepositoryFiles and a fresh core.autocrlf=true checkout' {
     $bareDir = Join-Path $TestDrive ("bare-" + [guid]::NewGuid().ToString('N') + '.git')
     $checkoutDir = Join-Path $TestDrive ("checkout-" + [guid]::NewGuid().ToString('N'))
-    & git init --bare $bareDir | Out-Null
+    & git init --bare -b main $bareDir | Out-Null
     $LASTEXITCODE | Should -Be 0
 
     $expectedSource = Get-MaesterEvidenceSource -ScriptsRoot (Join-Path $repoRoot 'scripts') -LockPath (Join-Path $repoRoot 'runtime-packages.lock.json')
@@ -181,6 +182,23 @@ Describe 'Real Git push and core.autocrlf=true checkout byte preservation' {
     $checkedSource.GateSha256 | Should -Be $expectedSource.GateSha256
     $checkedSource.InstallerSha256 | Should -Be $expectedSource.InstallerSha256
     $checkedSource.PackageLockSha256 | Should -Be $expectedSource.PackageLockSha256
+
+    # Rollback regression under core.autocrlf=true: restore earlier baseline commit and verify ^{tree} equality before push
+    $baselineCommit = $pushResult.CommitSha
+    $baselineTreeOid = (& git -C $checkoutDir rev-parse "$baselineCommit^{tree}").Trim()
+    $upgradePush = Push-RepositoryFiles -RepositoryUrl $bareDir -Branch 'main' -BearerToken 'local-test' -Files @(
+      [pscustomobject]@{ Path = 'azure-pipelines.yml'; Bytes = [System.Text.UTF8Encoding]::new($false).GetBytes("trigger: none`n# 3.0.0`n") }
+    )
+    $upgradePush.Pushed | Should -BeTrue
+
+    $rollbackDir = Join-Path $TestDrive ("rollback-" + [guid]::NewGuid().ToString('N'))
+    & git -c core.autocrlf=true clone --branch main $bareDir $rollbackDir | Out-Null
+    & git -C $rollbackDir -c core.autocrlf=false rm -rf --quiet . | Out-Null
+    & git -C $rollbackDir -c core.autocrlf=false checkout $baselineCommit -- . | Out-Null
+    & git -C $rollbackDir -c core.autocrlf=false -c user.name='rb' -c user.email='rb@local' commit -m 'revert: restore baseline' | Out-Null
+    $rollbackCommit = (& git -C $rollbackDir rev-parse HEAD).Trim()
+    $rollbackTreeOid = (& git -C $rollbackDir rev-parse "$rollbackCommit^{tree}").Trim()
+    $rollbackTreeOid | Should -Be $baselineTreeOid
   }
 }
 
@@ -221,10 +239,19 @@ Describe 'Reused WIF endpoint boundary, stable-ID ownership, and cleanup preserv
       }
     }
 
+    $script:reusedPermState = @{ allPipelines = @{ authorized = $false }; pipelines = @(@{ id = 42; authorized = $true }) }
     $verified = Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $validSc -Organization 'org' -Project 'proj' `
       -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' -AllowedPipelineId 42
     $verified.ServicePrincipalId | Should -Be 'app-1'
     @($script:adoReadCalls | Where-Object Method -NE 'GET').Count | Should -Be 0
+
+    # Unresolved pipeline ID (0) and missing explicit target pipeline authorization must fail closed
+    { Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $validSc -Organization 'org' -Project 'proj' -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' -AllowedPipelineId 0 } |
+      Should -Throw '*wif.reusedEndpointPipelineUnresolved*'
+    $script:reusedPermState = @{ allPipelines = @{ authorized = $false }; pipelines = @() }
+    { Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $validSc -Organization 'org' -Project 'proj' -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' -AllowedPipelineId 42 } |
+      Should -Throw '*wif.reusedEndpointPipelineNotAuthorized*'
+    $script:reusedPermState = @{ allPipelines = @{ authorized = $false }; pipelines = @(@{ id = 42; authorized = $true }) }
 
     # Missing type, missing scheme, and subscription-only/omitted scope must all fail closed
     $missingType = [pscustomobject]@{ id = 'sc-1'; name = 'shared-sc'; data = $validSc.data; authorization = $validSc.authorization }
@@ -320,7 +347,6 @@ Describe 'Reused WIF endpoint boundary, stable-ID ownership, and cleanup preserv
     $filter.KeysToMask | Should -Contain 'AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID'
 
     # Trace actual Run-AzdPreDown.ps1 entrypoint when azd env is unreadable: must stop before vendored cleanup
-    $script:vendoredCleanupInvoked = $false
     function global:azd {
       $global:LASTEXITCODE = 1
       return @()
@@ -330,6 +356,53 @@ Describe 'Reused WIF endpoint boundary, stable-ID ownership, and cleanup preserv
     }
     finally {
       Remove-Item Function:\azd -ErrorAction SilentlyContinue
+    }
+
+    # Trace actual Run-AzdPreDown.ps1 entrypoint when reused Easy Auth app or unowned Exchange RBAC would face vendored discovery
+    function global:azd {
+      $global:LASTEXITCODE = 0
+      return @(
+        'INCLUDE_WEB_APP="true"',
+        'EASY_AUTH_ENTRA_APP_CREATED="false"',
+        'EASY_AUTH_ENTRA_APP_OBJECT_ID="easyauth-reused"'
+      )
+    }
+    try {
+      { & (Join-Path $repoRoot 'scripts/Run-AzdPreDown.ps1') } | Should -Throw '*ownership.reusedEasyAuthAppDiscoveryBlocked*'
+    }
+    finally {
+      Remove-Item Function:\azd -ErrorAction SilentlyContinue
+    }
+
+    function global:azd {
+      $global:LASTEXITCODE = 0
+      return @(
+        'EXO_APPROLE_ASSIGNMENT_IDS=["exo-1"]',
+        'EXO_RBAC_CREATED="false"',
+        'EXO_SP_MAPPING_CREATED="false"'
+      )
+    }
+    try {
+      { & (Join-Path $repoRoot 'scripts/Run-AzdPreDown.ps1') } | Should -Throw '*ownership.unownedExchangeRbacDiscoveryBlocked*'
+    }
+    finally {
+      Remove-Item Function:\azd -ErrorAction SilentlyContinue
+    }
+
+    # RBAC read 403 must never trigger PUT
+    $script:azCalls = [Collections.Generic.List[object]]::new()
+    function global:Invoke-AzRestMethod {
+      param([string]$Method, [string]$Path, [string]$Payload)
+      $script:azCalls.Add([pscustomobject]@{ Method = $Method; Path = $Path })
+      return [pscustomobject]@{ StatusCode = 403; Content = '{"error":"AuthorizationFailed"}' }
+    }
+    try {
+      { Test-AzureRoleAssignment -Scope '/subscriptions/sub-1/resourceGroups/rg-1' -PrincipalObjectId 'sp-1' -RoleDefinitionGuid 'acdd72a7-3385-48ef-bd42-f606fba81ae7' -SubscriptionId 'sub-1' } |
+        Should -Throw '*rbac.roleAssignmentReadFailed*'
+      @($script:azCalls | Where-Object Method -EQ 'PUT').Count | Should -Be 0
+    }
+    finally {
+      Remove-Item Function:\Invoke-AzRestMethod -ErrorAction SilentlyContinue
     }
 
     $ownedEnv = @{
@@ -342,13 +415,20 @@ Describe 'Reused WIF endpoint boundary, stable-ID ownership, and cleanup preserv
       AZDO_WORKLOAD_APP_CREATED                = 'true'
       AZDO_WORKLOAD_APP_OBJECT_ID              = 'app-obj-owned'
       EXO_APPROLE_ASSIGNMENT_IDS               = '["exo-assign-1"]'
+      EXO_RBAC_CREATED                         = 'true'
+      EXO_SP_MAPPING_CREATED                   = 'true'
+      INCLUDE_WEB_APP                          = 'true'
+      EASY_AUTH_ENTRA_APP_CREATED              = 'true'
+      EASY_AUTH_ENTRA_APP_OBJECT_ID            = 'easyauth-owned'
     }
     $ownedFilter = Resolve-AdoCleanupOwnershipFilter -EnvironmentValues $ownedEnv
     $ownedFilter.DeleteRepository | Should -BeTrue
     $ownedFilter.DeletePipeline | Should -BeTrue
     $ownedFilter.DeleteServiceConnection | Should -BeTrue
     $ownedFilter.DeleteWorkloadApplication | Should -BeTrue
+    $ownedFilter.DeleteEasyAuthApplication | Should -BeTrue
     $ownedFilter.AllowExchangeGrantCleanup | Should -BeTrue
+    $ownedFilter.BlockingReasons.Count | Should -Be 0
     $ownedFilter.KeysToMask.Count | Should -Be 0
   }
 
