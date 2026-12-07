@@ -260,6 +260,8 @@ function Assert-BuildTestRunIngestion {
     $runSkipped = 0
 
     if ($runStats.Count -gt 0) {
+      $runNotApplicable = 0
+      $runNotExecuted = 0
       foreach ($stat in $runStats) {
         $outcome = [string](Get-RecordProperty $stat 'outcome')
         $countVal = Get-RecordProperty $stat 'count'
@@ -274,14 +276,15 @@ function Assert-BuildTestRunIngestion {
         switch -Exact ($outcome) {
           'Passed' { $runPassed += $countInt }
           'Failed' { $runFailed += $countInt }
-          'NotExecuted' { $runSkipped += $countInt }
-          'NotApplicable' { $runSkipped += $countInt }
+          'NotApplicable' { $runNotApplicable += $countInt }
+          'NotExecuted' { $runNotExecuted += $countInt }
           default {
             throw "validation.junitUnexpectedOutcome: Azure DevOps test run reported unexpected outcome '$outcome' with count $countInt."
           }
         }
       }
-      # Cross-check top-level fields if present
+      # Cross-check top-level fields if present: notApplicableTests maps ONLY to NotApplicable,
+      # while supported NotExecuted is aggregated separately into expected skips.
       $passedTop = Get-RecordProperty $run 'passedTests'
       $failedTop = Get-RecordProperty $run 'unanalyzedTests'
       $skippedTop = Get-RecordProperty $run 'notApplicableTests'
@@ -291,9 +294,10 @@ function Assert-BuildTestRunIngestion {
       if ($null -ne $failedTop -and [int]$failedTop -ne $runFailed) {
         throw "validation.junitOutcomeMismatch: Test run unanalyzedTests ($([int]$failedTop)) disagreed with runStatistics ($runFailed)."
       }
-      if ($null -ne $skippedTop -and [int]$skippedTop -ne $runSkipped) {
-        throw "validation.junitOutcomeMismatch: Test run notApplicableTests ($([int]$skippedTop)) disagreed with runStatistics ($runSkipped)."
+      if ($null -ne $skippedTop -and [int]$skippedTop -ne $runNotApplicable) {
+        throw "validation.junitOutcomeMismatch: Test run notApplicableTests ($([int]$skippedTop)) disagreed with runStatistics NotApplicable ($runNotApplicable)."
       }
+      $runSkipped = $runNotApplicable + $runNotExecuted
     }
     elseif (-not (Test-BuildTestRunNeedsDetailedResults -TestRun $run)) {
       $passedTop = Get-RecordProperty $run 'passedTests'

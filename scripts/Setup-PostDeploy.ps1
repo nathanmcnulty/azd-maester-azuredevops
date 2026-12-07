@@ -286,18 +286,32 @@ function Set-AdoPipelineResourceAuthorization {
   $projectEncoded = [System.Uri]::EscapeDataString($Project)
   $permissionsUri = "https://dev.azure.com/$Organization/$projectEncoded/_apis/pipelines/pipelinePermissions/$ResourceType/$($ResourceId)?api-version=7.1-preview.1"
   $existingResponse = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
-  $existingAllPipelines = $false
+  if ($null -eq $existingResponse -or
+      -not $existingResponse.PSObject.Properties['StatusCode'] -or
+      [int]$existingResponse.StatusCode -lt 200 -or
+      [int]$existingResponse.StatusCode -ge 300) {
+    $code = if ($existingResponse -and $existingResponse.PSObject.Properties['StatusCode']) { $existingResponse.StatusCode } else { 'none' }
+    throw "ownership.permissionsReadFailed: Reading Azure DevOps $ResourceType '$ResourceLabel' pipeline permissions failed with HTTP status $code."
+  }
+  if ([string]::IsNullOrWhiteSpace($existingResponse.Content)) {
+    throw "ownership.permissionsEmptyBody: Azure DevOps $ResourceType '$ResourceLabel' pipeline permissions returned an empty response body."
+  }
+  try {
+    $existingPayload = $existingResponse.Content | ConvertFrom-Json -ErrorAction Stop
+  }
+  catch {
+    throw "ownership.permissionsMalformed: Azure DevOps $ResourceType '$ResourceLabel' pipeline permissions returned malformed JSON: $($_.Exception.Message)"
+  }
+  if ($null -eq $existingPayload -or -not $existingPayload.PSObject.Properties['allPipelines'] -or $null -eq $existingPayload.allPipelines -or
+      -not $existingPayload.allPipelines.PSObject.Properties['authorized']) {
+    throw "ownership.permissionsMalformed: Azure DevOps $ResourceType '$ResourceLabel' pipeline permissions payload is missing allPipelines.authorized."
+  }
+  $existingAllPipelines = ConvertTo-BoolOrDefault -Value ([string]$existingPayload.allPipelines.authorized) -Default $true
   $existingAuthorizedPipelines = @()
-  if (-not [string]::IsNullOrWhiteSpace($existingResponse.Content)) {
-    $existingPayload = $existingResponse.Content | ConvertFrom-Json
-    if ($existingPayload -and $existingPayload.PSObject.Properties['allPipelines'] -and $existingPayload.allPipelines) {
-      $existingAllPipelines = ConvertTo-BoolOrDefault -Value ([string]$existingPayload.allPipelines.authorized) -Default $false
-    }
-    if ($existingPayload -and $existingPayload.PSObject.Properties['pipelines'] -and $existingPayload.pipelines) {
-      $existingAuthorizedPipelines = @($existingPayload.pipelines | Where-Object {
-          ConvertTo-BoolOrDefault -Value ([string]$_.authorized) -Default $false
-        })
-    }
+  if ($existingPayload.PSObject.Properties['pipelines'] -and $existingPayload.pipelines) {
+    $existingAuthorizedPipelines = @($existingPayload.pipelines | Where-Object {
+        ConvertTo-BoolOrDefault -Value ([string]$_.authorized) -Default $false
+      })
   }
 
   if ($existingAllPipelines -and -not $OwnedResource) {
@@ -315,6 +329,9 @@ function Set-AdoPipelineResourceAuthorization {
     ($RestrictToSinglePipeline -and $otherAuthorized.Count -gt 0)
 
   if ($needsPatch) {
+    if (-not $OwnedResource) {
+      throw "ownership.unownedResourceMutationBlocked: Azure DevOps $ResourceType '$ResourceLabel' is not owned by this environment and is not already authorized/restricted for pipeline '$PipelineId'. Refusing to PATCH an unowned resource."
+    }
     Write-Host "Granting pipeline '$PipelineId' access to $ResourceType '$ResourceLabel' (allPipelines=false)..."
     $pipelineEntries = [Collections.Generic.List[hashtable]]::new()
     $pipelineEntries.Add(@{ id = $PipelineId; authorized = $true })
@@ -331,28 +348,42 @@ function Set-AdoPipelineResourceAuthorization {
       pipelines = @($pipelineEntries.ToArray())
     } | ConvertTo-Json -Depth 10 -Compress
 
-    Invoke-AdoRestMethod -Method PATCH -Uri $permissionsUri -TenantId $TenantId -Payload $patchBody | Out-Null
+    $patchResponse = Invoke-AdoRestMethod -Method PATCH -Uri $permissionsUri -TenantId $TenantId -Payload $patchBody
+    if ($null -eq $patchResponse -or
+        -not $patchResponse.PSObject.Properties['StatusCode'] -or
+        [int]$patchResponse.StatusCode -lt 200 -or
+        [int]$patchResponse.StatusCode -ge 300) {
+      $patchCode = if ($patchResponse -and $patchResponse.PSObject.Properties['StatusCode']) { $patchResponse.StatusCode } else { 'none' }
+      throw "ownership.permissionsPatchFailed: Updating Azure DevOps $ResourceType '$ResourceLabel' pipeline permissions failed with HTTP status $patchCode."
+    }
   }
 
   $verifiedResponse = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
+  if ($null -eq $verifiedResponse -or
+      -not $verifiedResponse.PSObject.Properties['StatusCode'] -or
+      [int]$verifiedResponse.StatusCode -lt 200 -or
+      [int]$verifiedResponse.StatusCode -ge 300 -or
+      [string]::IsNullOrWhiteSpace($verifiedResponse.Content)) {
+    throw "ownership.permissionsReadbackFailed: Reading back Azure DevOps $ResourceType '$ResourceLabel' pipeline permissions failed."
+  }
   $verifiedAllPipelines = $true
   $verifiedPipelineAuthorized = $false
   $verifiedOtherAuthorized = @()
-  if (-not [string]::IsNullOrWhiteSpace($verifiedResponse.Content)) {
-    $verifiedPayload = $verifiedResponse.Content | ConvertFrom-Json
-    $verifiedAllPipelines = if ($verifiedPayload -and $verifiedPayload.PSObject.Properties['allPipelines'] -and $verifiedPayload.allPipelines) {
-      ConvertTo-BoolOrDefault -Value ([string]$verifiedPayload.allPipelines.authorized) -Default $false
-    }
-    else {
-      $false
-    }
-    if ($verifiedPayload -and $verifiedPayload.PSObject.Properties['pipelines'] -and $verifiedPayload.pipelines) {
-      $activePipelines = @($verifiedPayload.pipelines | Where-Object {
-          ConvertTo-BoolOrDefault -Value ([string]$_.authorized) -Default $false
-        })
-      $verifiedPipelineAuthorized = @($activePipelines | Where-Object { [int]$_.id -eq $PipelineId }).Count -eq 1
-      $verifiedOtherAuthorized = @($activePipelines | Where-Object { [int]$_.id -ne $PipelineId })
-    }
+  try {
+    $verifiedPayload = $verifiedResponse.Content | ConvertFrom-Json -ErrorAction Stop
+  }
+  catch {
+    throw "ownership.permissionsReadbackMalformed: Readback JSON for $ResourceType '$ResourceLabel' was malformed."
+  }
+  if ($verifiedPayload -and $verifiedPayload.PSObject.Properties['allPipelines'] -and $verifiedPayload.allPipelines) {
+    $verifiedAllPipelines = ConvertTo-BoolOrDefault -Value ([string]$verifiedPayload.allPipelines.authorized) -Default $true
+  }
+  if ($verifiedPayload -and $verifiedPayload.PSObject.Properties['pipelines'] -and $verifiedPayload.pipelines) {
+    $activePipelines = @($verifiedPayload.pipelines | Where-Object {
+        ConvertTo-BoolOrDefault -Value ([string]$_.authorized) -Default $false
+      })
+    $verifiedPipelineAuthorized = @($activePipelines | Where-Object { [int]$_.id -eq $PipelineId }).Count -eq 1
+    $verifiedOtherAuthorized = @($activePipelines | Where-Object { [int]$_.id -ne $PipelineId })
   }
 
   if ($verifiedAllPipelines) {
@@ -557,13 +588,13 @@ function Assert-ReusedAdoServiceConnectionBoundary {
   }
 
   $scType = [string](Get-OptionalPropertyValue -InputObject $ServiceConnection -PropertyNames @('type'))
-  if (-not [string]::IsNullOrWhiteSpace($scType) -and $scType -ine 'azurerm') {
+  if ([string]::IsNullOrWhiteSpace($scType) -or $scType -ine 'azurerm') {
     throw "wif.reusedEndpointTypeMismatch: Reused service connection '$scName' has type '$scType', expected 'azurerm'."
   }
 
   $auth = Get-OptionalPropertyValue -InputObject $ServiceConnection -PropertyNames @('authorization')
   $scheme = [string](Get-OptionalPropertyValue -InputObject $auth -PropertyNames @('scheme'))
-  if (-not [string]::IsNullOrWhiteSpace($scheme) -and $scheme -ine 'WorkloadIdentityFederation') {
+  if ([string]::IsNullOrWhiteSpace($scheme) -or $scheme -ine 'WorkloadIdentityFederation') {
     throw "wif.reusedEndpointSchemeMismatch: Reused service connection '$scName' uses scheme '$scheme', expected 'WorkloadIdentityFederation'."
   }
 
@@ -592,33 +623,48 @@ function Assert-ReusedAdoServiceConnectionBoundary {
   if ([string]::IsNullOrWhiteSpace($epSubscriptionId) -or $epSubscriptionId -ine $ExpectedSubscriptionId) {
     throw "wif.reusedEndpointSubscriptionMismatch: Reused service connection '$scName' targets subscription '$epSubscriptionId', expected '$ExpectedSubscriptionId'."
   }
-  if (-not [string]::IsNullOrWhiteSpace($epScope) -and $epScope -ine $ExpectedScope) {
-    throw "wif.reusedEndpointScopeMismatch: Reused service connection '$scName' targets scope '$epScope', expected '$ExpectedScope'."
+  if ([string]::IsNullOrWhiteSpace($epScope) -or $epScope -ine $ExpectedScope) {
+    throw "wif.reusedEndpointScopeMismatch: Reused service connection '$scName' targets scope '$epScope', expected explicit resource-group scope '$ExpectedScope'."
   }
 
   $projectEncoded = [System.Uri]::EscapeDataString($Project)
   $permissionsUri = "https://dev.azure.com/$Organization/$projectEncoded/_apis/pipelines/pipelinePermissions/endpoint/$($scId)?api-version=7.1-preview.1"
   $permResponse = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
-  if (-not [string]::IsNullOrWhiteSpace($permResponse.Content)) {
-    $permPayload = $permResponse.Content | ConvertFrom-Json
-    $allPipelines = if ($permPayload -and $permPayload.PSObject.Properties['allPipelines'] -and $permPayload.allPipelines) {
-      ConvertTo-BoolOrDefault -Value ([string]$permPayload.allPipelines.authorized) -Default $false
-    }
-    else {
-      $false
-    }
-    if ($allPipelines) {
-      throw "wif.reusedEndpointAllPipelines: Reused service connection '$scName' authorizes all project pipelines (allPipelines=true). Refusing to mutate an unowned endpoint."
-    }
-    if ($permPayload -and $permPayload.PSObject.Properties['pipelines'] -and $permPayload.pipelines) {
-      $otherPipelines = @($permPayload.pipelines | Where-Object {
-          (ConvertTo-BoolOrDefault -Value ([string]$_.authorized) -Default $false) -and
-          ([int]$_.id -ne $AllowedPipelineId)
-        })
-      if ($otherPipelines.Count -gt 0) {
-        $otherIds = ($otherPipelines | ForEach-Object { [string]$_.id }) -join ', '
-        throw "wif.reusedEndpointSharedEntitlement: Reused service connection '$scName' already authorizes other pipeline(s) [$otherIds]. Refusing to reuse or mutate a shared endpoint."
-      }
+  if ($null -eq $permResponse -or
+      -not $permResponse.PSObject.Properties['StatusCode'] -or
+      [int]$permResponse.StatusCode -lt 200 -or
+      [int]$permResponse.StatusCode -ge 300) {
+    $statusCodeVal = if ($permResponse -and $permResponse.PSObject.Properties['StatusCode']) { $permResponse.StatusCode } else { 'none' }
+    throw "wif.reusedEndpointPermissionsHttpError: Reading pipeline permissions for reused service connection '$scName' failed with HTTP status $statusCodeVal."
+  }
+  if ([string]::IsNullOrWhiteSpace($permResponse.Content)) {
+    throw "wif.reusedEndpointPermissionsEmpty: Pipeline permissions response for reused service connection '$scName' was empty."
+  }
+  try {
+    $permPayload = $permResponse.Content | ConvertFrom-Json -ErrorAction Stop
+  }
+  catch {
+    throw "wif.reusedEndpointPermissionsMalformed: Pipeline permissions response for reused service connection '$scName' was not valid JSON: $($_.Exception.Message)"
+  }
+  if ($null -eq $permPayload -or
+      -not $permPayload.PSObject.Properties['allPipelines'] -or
+      $null -eq $permPayload.allPipelines -or
+      -not $permPayload.allPipelines.PSObject.Properties['authorized'] -or
+      $permPayload.allPipelines.authorized -isnot [bool]) {
+    throw "wif.reusedEndpointPermissionsMalformed: Pipeline permissions payload for reused service connection '$scName' is missing boolean allPipelines.authorized."
+  }
+
+  if ($permPayload.allPipelines.authorized) {
+    throw "wif.reusedEndpointAllPipelines: Reused service connection '$scName' authorizes all project pipelines (allPipelines=true). Refusing to mutate an unowned endpoint."
+  }
+  if ($permPayload.PSObject.Properties['pipelines'] -and $permPayload.pipelines) {
+    $otherPipelines = @($permPayload.pipelines | Where-Object {
+        (ConvertTo-BoolOrDefault -Value ([string]$_.authorized) -Default $false) -and
+        ([int]$_.id -ne $AllowedPipelineId)
+      })
+    if ($otherPipelines.Count -gt 0) {
+      $otherIds = ($otherPipelines | ForEach-Object { [string]$_.id }) -join ', '
+      throw "wif.reusedEndpointSharedEntitlement: Reused service connection '$scName' already authorizes other pipeline(s) [$otherIds]. Refusing to reuse or mutate a shared endpoint."
     }
   }
 
@@ -1156,6 +1202,59 @@ if ($projectVisibility -ine 'private') {
   throw "Azure DevOps project '$AdoProject' has visibility '$projectVisibility'. Maester assessment reports and artifacts must only be published to a private Azure DevOps project."
 }
 
+$projectId = [string](Get-OptionalPropertyValue -InputObject $projectInfo -PropertyNames @('id'))
+if ([string]::IsNullOrWhiteSpace($projectId)) {
+  throw "Could not determine project id for Azure DevOps project '$AdoProject'."
+}
+
+# Preflight any existing/reused WIF service connection BEFORE any ADO/Entra writes (including repository creation).
+$previousServiceConnectionId = Get-EnvValue -Lines $envLines -Name 'AZDO_SERVICE_CONNECTION_ID'
+$previousServiceConnectionCreated = ConvertTo-BoolOrDefault `
+  -Value (Get-EnvValue -Lines $envLines -Name 'AZDO_SERVICE_CONNECTION_CREATED') `
+  -Default $false
+$serviceConnectionCreatedNow = $false
+$serviceConnection = $null
+try {
+  $serviceConnection = Get-ADOPSServiceConnection -Project $AdoProject -Name $AdoServiceConnectionName -Organization $AdoOrganization -IncludeFailed -ErrorAction Stop
+}
+catch {
+  $serviceConnection = $null
+}
+
+$serviceConnectionScope = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName"
+if ($serviceConnection) {
+  $preflightScId = [string](Get-OptionalPropertyValue -InputObject $serviceConnection -PropertyNames @('id'))
+  if ([string]::IsNullOrWhiteSpace($preflightScId)) {
+    throw "Could not determine service connection id for '$AdoServiceConnectionName'."
+  }
+  $preflightScOwned = Resolve-AdoResourceOwnership `
+    -PreviouslyCreatedByEnvironment $previousServiceConnectionCreated `
+    -PreviousResourceId $previousServiceConnectionId `
+    -CurrentResourceId $preflightScId `
+    -CreatedNow $false
+  if (-not $preflightScOwned) {
+    $existingNamedPipelineId = 0
+    try {
+      $existingNamedPipeline = Get-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Organization $AdoOrganization -ErrorAction Stop
+      if ($existingNamedPipeline -and $existingNamedPipeline.id) {
+        [void][int]::TryParse([string]$existingNamedPipeline.id, [ref]$existingNamedPipelineId)
+      }
+    }
+    catch {
+      $existingNamedPipelineId = 0
+    }
+    $null = Assert-ReusedAdoServiceConnectionBoundary `
+      -ServiceConnection $serviceConnection `
+      -Organization $AdoOrganization `
+      -Project $AdoProject `
+      -ExpectedTenantId $TenantId `
+      -ExpectedSubscriptionId $SubscriptionId `
+      -ExpectedScope $serviceConnectionScope `
+      -AllowedPipelineId $existingNamedPipelineId `
+      -TenantId $TenantId
+  }
+}
+
 $requestedRepositoryName = $AdoRepositoryName
 $previousRepositoryId = Get-EnvValue -Lines $envLines -Name 'AZDO_REPOSITORY_ID'
 $previousRepositoryCreated = ConvertTo-BoolOrDefault `
@@ -1191,6 +1290,9 @@ if (-not $repository) {
     if (-not [string]::IsNullOrWhiteSpace($candidateName)) {
       $AdoRepositoryName = $candidateName
     }
+    if ($PushPipelineFiles) {
+      throw "ownership.unownedFallbackRepositoryBlocked: Refusing to adopt and push pipeline files to unowned fallback empty repository '$AdoRepositoryName'. Target an environment-owned repository or explicitly configure the repository name."
+    }
     Write-Host "Using existing empty Azure DevOps repository '$AdoRepositoryName' instead of creating '$requestedRepositoryName'."
   }
   else {
@@ -1218,25 +1320,6 @@ $repositoryCreatedByEnvironment = Resolve-AdoResourceOwnership `
   -CreatedNow $repositoryCreatedNow `
   -ReusedFallback $repositoryReusedFallback
 
-$projectId = [string](Get-OptionalPropertyValue -InputObject $projectInfo -PropertyNames @('id'))
-if ([string]::IsNullOrWhiteSpace($projectId)) {
-  throw "Could not determine project id for Azure DevOps project '$AdoProject'."
-}
-
-$previousServiceConnectionId = Get-EnvValue -Lines $envLines -Name 'AZDO_SERVICE_CONNECTION_ID'
-$previousServiceConnectionCreated = ConvertTo-BoolOrDefault `
-  -Value (Get-EnvValue -Lines $envLines -Name 'AZDO_SERVICE_CONNECTION_CREATED') `
-  -Default $false
-$serviceConnectionCreatedNow = $false
-$serviceConnection = $null
-try {
-  $serviceConnection = Get-ADOPSServiceConnection -Project $AdoProject -Name $AdoServiceConnectionName -Organization $AdoOrganization -IncludeFailed -ErrorAction Stop
-}
-catch {
-  $serviceConnection = $null
-}
-
-$serviceConnectionScope = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName"
 if (-not $serviceConnection) {
   Write-Host "Creating Azure DevOps service connection '$AdoServiceConnectionName' using workload identity federation..."
   $serviceConnection = New-ADOPSServiceConnection `
@@ -1262,28 +1345,6 @@ $serviceConnectionCreatedByEnvironment = Resolve-AdoResourceOwnership `
   -PreviousResourceId $previousServiceConnectionId `
   -CurrentResourceId $serviceConnectionId `
   -CreatedNow $serviceConnectionCreatedNow
-
-if (-not $serviceConnectionCreatedByEnvironment) {
-  $existingNamedPipelineId = 0
-  try {
-    $existingNamedPipeline = Get-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Organization $AdoOrganization -ErrorAction Stop
-    if ($existingNamedPipeline -and $existingNamedPipeline.id) {
-      [void][int]::TryParse([string]$existingNamedPipeline.id, [ref]$existingNamedPipelineId)
-    }
-  }
-  catch {
-    $existingNamedPipelineId = 0
-  }
-  $null = Assert-ReusedAdoServiceConnectionBoundary `
-    -ServiceConnection $serviceConnection `
-    -Organization $AdoOrganization `
-    -Project $AdoProject `
-    -ExpectedTenantId $TenantId `
-    -ExpectedSubscriptionId $SubscriptionId `
-    -ExpectedScope $serviceConnectionScope `
-    -AllowedPipelineId $existingNamedPipelineId `
-    -TenantId $TenantId
-}
 
 $serviceConnectionAuthorization = Get-OptionalPropertyValue -InputObject $serviceConnection -PropertyNames @('authorization')
 $serviceConnectionParameters = Get-OptionalPropertyValue -InputObject $serviceConnectionAuthorization -PropertyNames @('parameters')
@@ -1346,6 +1407,11 @@ if (-not $aadApplication) {
   }
 }
 
+$previousWorkloadAppObjectId = Get-EnvValue -Lines $envLines -Name 'AZDO_WORKLOAD_APP_OBJECT_ID'
+$previousWorkloadAppCreated = ConvertTo-BoolOrDefault `
+  -Value (Get-EnvValue -Lines $envLines -Name 'AZDO_WORKLOAD_APP_CREATED') `
+  -Default $false
+$workloadAppCreatedNow = $false
 if (-not $aadApplication) {
   Write-Host "Creating Entra application registration '$workloadIdentityDisplayName'..."
   $createAppBody = @{
@@ -1359,7 +1425,13 @@ if (-not $aadApplication) {
     AppId       = $createdApp.appId
     DisplayName = $createdApp.displayName
   }
+  $workloadAppCreatedNow = $true
 }
+$workloadAppCreatedByEnvironment = Resolve-AdoResourceOwnership `
+  -PreviouslyCreatedByEnvironment $previousWorkloadAppCreated `
+  -PreviousResourceId $previousWorkloadAppObjectId `
+  -CurrentResourceId ([string]$aadApplication.Id) `
+  -CreatedNow $workloadAppCreatedNow
 
 $servicePrincipal = $null
 try {
@@ -1401,6 +1473,11 @@ catch {
   $federatedCredentials = @()
 }
 
+$previousWorkloadFicId = Get-EnvValue -Lines $envLines -Name 'AZDO_WORKLOAD_FIC_ID'
+$previousWorkloadFicCreated = ConvertTo-BoolOrDefault `
+  -Value (Get-EnvValue -Lines $envLines -Name 'AZDO_WORKLOAD_FIC_CREATED') `
+  -Default $false
+$workloadFicCreatedNow = $false
 $matchingFederatedCredential = @($federatedCredentials | Where-Object { $_.issuer -eq $workloadIssuer -and $_.subject -eq $workloadSubject }) | Select-Object -First 1
 if (-not $matchingFederatedCredential) {
   if (-not $serviceConnectionCreatedByEnvironment) {
@@ -1416,7 +1493,19 @@ if (-not $matchingFederatedCredential) {
     description = "Azure DevOps federation for '$AdoOrganization/$AdoProject'"
   } | ConvertTo-Json -Depth 10
 
-  $null = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/applications/$($aadApplication.Id)/federatedIdentityCredentials" -Body $federatedCredentialBody -ContentType 'application/json'
+  $matchingFederatedCredential = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/applications/$($aadApplication.Id)/federatedIdentityCredentials" -Body $federatedCredentialBody -ContentType 'application/json'
+  $workloadFicCreatedNow = $true
+}
+$workloadFicId = if ($matchingFederatedCredential -and $matchingFederatedCredential.PSObject.Properties['id']) { [string]$matchingFederatedCredential.id } else { '' }
+$workloadFicCreatedByEnvironment = if (-not [string]::IsNullOrWhiteSpace($workloadFicId)) {
+  Resolve-AdoResourceOwnership `
+    -PreviouslyCreatedByEnvironment $previousWorkloadFicCreated `
+    -PreviousResourceId $previousWorkloadFicId `
+    -CurrentResourceId $workloadFicId `
+    -CreatedNow $workloadFicCreatedNow
+}
+else {
+  $false
 }
 if ($serviceConnectionCreatedByEnvironment) {
   Write-Host 'Finalizing Azure DevOps service connection with Entra app details...'
@@ -1448,6 +1537,9 @@ Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CON
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_CREATED' -Value $serviceConnectionCreatedByEnvironment.ToString().ToLower()
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_APP_ID' -Value $aadApplication.AppId
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_APP_OBJECT_ID' -Value $aadApplication.Id
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_APP_CREATED' -Value $workloadAppCreatedByEnvironment.ToString().ToLower()
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_FIC_ID' -Value $workloadFicId
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_FIC_CREATED' -Value $workloadFicCreatedByEnvironment.ToString().ToLower()
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID' -Value $servicePrincipal.Id
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_IDENTITY_DISPLAY_NAME' -Value $workloadIdentityDisplayName
 
@@ -1557,9 +1649,21 @@ $exchangeSetupStatus = if ($IncludeExchange) { 'pending' } else { 'disabled' }
 $teamsSetupStatus = if ($IncludeTeams) { 'pending' } else { 'disabled' }
 $azureSetupStatus = if ($IncludeAzure) { 'pending' } else { 'disabled' }
 
-$exoAppRoleAssignmentIds = @()
-$teamsRoleAssignmentIds = @()
-$azureRoleAssignmentIds = @()
+$readPriorEnvIds = {
+  param([string]$EnvKey)
+  $rawJson = Get-EnvValue -Lines $envLines -Name $EnvKey
+  if ([string]::IsNullOrWhiteSpace($rawJson)) { return @() }
+  try {
+    $parsed = $rawJson | ConvertFrom-Json -ErrorAction Stop
+    return @($parsed | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+  }
+  catch {
+    return @()
+  }
+}
+$exoAppRoleAssignmentIds = @(& $readPriorEnvIds 'EXO_APPROLE_ASSIGNMENT_IDS')
+$teamsRoleAssignmentIds = @(& $readPriorEnvIds 'TEAMS_READER_ROLE_ASSIGNMENT_IDS')
+$azureRoleAssignmentIds = @(& $readPriorEnvIds 'AZURE_ROLE_ASSIGNMENT_IDS')
 $exoServicePrincipalDisplayName = $null
 
 if ($IncludeExchange -or $IncludeTeams) {
@@ -1840,9 +1944,9 @@ if ($IncludeAzure -and $azureSetupStatus -eq 'pending') {
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'SETUP_EXCHANGE_STATUS' -Value $exchangeSetupStatus
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'SETUP_TEAMS_STATUS' -Value $teamsSetupStatus
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'SETUP_AZURE_STATUS' -Value $azureSetupStatus
-Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'EXO_APPROLE_ASSIGNMENT_IDS' -Values @($exoAppRoleAssignmentIds)
-Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'TEAMS_READER_ROLE_ASSIGNMENT_IDS' -Values @($teamsRoleAssignmentIds)
-Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'AZURE_ROLE_ASSIGNMENT_IDS' -Values @($azureRoleAssignmentIds)
+Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'EXO_APPROLE_ASSIGNMENT_IDS' -Values @($exoAppRoleAssignmentIds | Select-Object -Unique)
+Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'TEAMS_READER_ROLE_ASSIGNMENT_IDS' -Values @($teamsRoleAssignmentIds | Select-Object -Unique)
+Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'AZURE_ROLE_ASSIGNMENT_IDS' -Values @($azureRoleAssignmentIds | Select-Object -Unique)
 if ($exoServicePrincipalDisplayName) {
   Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'EXO_SERVICE_PRINCIPAL_DISPLAY_NAME' -Value $exoServicePrincipalDisplayName
 }

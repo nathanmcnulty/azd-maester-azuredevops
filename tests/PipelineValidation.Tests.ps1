@@ -191,6 +191,41 @@ Describe 'Pipeline definition, build commit, receipt, artifact, and JUnit ingest
     }
     { Assert-BuildTestRunIngestion -TestRuns $omittedZeroRun -ExpectedBuildId '99' -ExpectedTotalTests 2 -ExpectedPassedTests 1 -ExpectedFailedTests 0 -ExpectedSkippedTests 1 -TestResultsByRunId $detailedWithNone } |
       Should -Throw '*validation.junitUnexpectedOutcome*'
+
+    # Regression: Passed + NotExecuted with explicit notApplicableTests = 0 must pass
+    $notExecutedRun = @([pscustomobject]@{
+        id                 = 504
+        state              = 'Completed'
+        build              = [pscustomobject]@{ id = '99' }
+        totalTests         = 3
+        passedTests        = 2
+        unanalyzedTests    = 0
+        notApplicableTests = 0
+        runStatistics      = @(
+          [pscustomobject]@{ outcome = 'Passed'; count = 2 },
+          [pscustomobject]@{ outcome = 'NotExecuted'; count = 1 }
+        )
+      })
+    $neIng = Assert-BuildTestRunIngestion -TestRuns $notExecutedRun -ExpectedBuildId '99' -ExpectedTotalTests 3 -ExpectedPassedTests 2 -ExpectedFailedTests 0 -ExpectedSkippedTests 1
+    $neIng.IngestedPassedTests | Should -Be 2
+    $neIng.IngestedSkippedTests | Should -Be 1
+
+    # Explicit notApplicableTests = 1 when runStatistics has 0 NotApplicable must still fail
+    $badNaRun = @([pscustomobject]@{
+        id                 = 505
+        state              = 'Completed'
+        build              = [pscustomobject]@{ id = '99' }
+        totalTests         = 3
+        passedTests        = 2
+        unanalyzedTests    = 0
+        notApplicableTests = 1
+        runStatistics      = @(
+          [pscustomobject]@{ outcome = 'Passed'; count = 2 },
+          [pscustomobject]@{ outcome = 'NotExecuted'; count = 1 }
+        )
+      })
+    { Assert-BuildTestRunIngestion -TestRuns $badNaRun -ExpectedBuildId '99' -ExpectedTotalTests 3 -ExpectedPassedTests 2 -ExpectedFailedTests 0 -ExpectedSkippedTests 1 } |
+      Should -Throw '*validation.junitOutcomeMismatch*'
   }
 
   It 'validates downloaded 3.0 receipt and exact staged artifact files (rejecting unaccepted files)' {

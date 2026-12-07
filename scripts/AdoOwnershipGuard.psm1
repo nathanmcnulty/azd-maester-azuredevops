@@ -1,6 +1,18 @@
 #Requires -Version 7.4
 Set-StrictMode -Version Latest
 
+function Test-HasTrackedJsonIds {
+  param([string]$Json)
+  if ([string]::IsNullOrWhiteSpace($Json)) { return $false }
+  try {
+    $parsed = $Json | ConvertFrom-Json -ErrorAction Stop
+    return (@($parsed | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count -gt 0)
+  }
+  catch {
+    return $false
+  }
+}
+
 function Resolve-AdoCleanupOwnershipFilter {
   [CmdletBinding()]
   param(
@@ -21,6 +33,9 @@ function Resolve-AdoCleanupOwnershipFilter {
   $pipelineId = & $getVal 'AZDO_PIPELINE_ID'
   $scCreated = (& $getVal 'AZDO_SERVICE_CONNECTION_CREATED') -ieq 'true'
   $scId = & $getVal 'AZDO_SERVICE_CONNECTION_ID'
+  $appCreated = (& $getVal 'AZDO_WORKLOAD_APP_CREATED') -ieq 'true'
+  $appObjectId = & $getVal 'AZDO_WORKLOAD_APP_OBJECT_ID'
+  $hasTrackedExoGrants = Test-HasTrackedJsonIds -Json (& $getVal 'EXO_APPROLE_ASSIGNMENT_IDS')
 
   $keysToMask = [Collections.Generic.List[string]]::new()
   $preserved = [Collections.Generic.List[string]]::new()
@@ -52,12 +67,35 @@ function Resolve-AdoCleanupOwnershipFilter {
     $preserved.Add('serviceConnection')
   }
 
+  # Never delete a reused/unowned Entra workload application.
+  if (-not $appCreated -or [string]::IsNullOrWhiteSpace($appObjectId)) {
+    foreach ($k in @('AZDO_WORKLOAD_APP_OBJECT_ID', 'AZDO_WORKLOAD_APP_ID')) {
+      if (-not [string]::IsNullOrWhiteSpace((& $getVal $k))) {
+        $keysToMask.Add($k)
+      }
+    }
+    $preserved.Add('workloadApplication')
+  }
+
+  # When EXO_APPROLE_ASSIGNMENT_IDS is empty, mask SP/display-name keys so vendored cleanup
+  # cannot perform discovery-based deletion of pre-existing Exchange grants.
+  if (-not $hasTrackedExoGrants) {
+    foreach ($k in @('AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID', 'EXO_SERVICE_PRINCIPAL_DISPLAY_NAME', 'AZDO_WORKLOAD_IDENTITY_DISPLAY_NAME')) {
+      if (-not [string]::IsNullOrWhiteSpace((& $getVal $k))) {
+        $keysToMask.Add($k)
+      }
+    }
+    $preserved.Add('exchangeGrants')
+  }
+
   return [pscustomobject]@{
-    DeleteRepository        = ($repoCreated -and -not [string]::IsNullOrWhiteSpace($repoId))
-    DeletePipeline          = ($pipelineCreated -and -not [string]::IsNullOrWhiteSpace($pipelineId))
-    DeleteServiceConnection = ($scCreated -and -not [string]::IsNullOrWhiteSpace($scId))
-    KeysToMask              = @($keysToMask | Select-Object -Unique)
-    PreservedResources      = @($preserved | Select-Object -Unique)
+    DeleteRepository          = ($repoCreated -and -not [string]::IsNullOrWhiteSpace($repoId))
+    DeletePipeline            = ($pipelineCreated -and -not [string]::IsNullOrWhiteSpace($pipelineId))
+    DeleteServiceConnection   = ($scCreated -and -not [string]::IsNullOrWhiteSpace($scId))
+    DeleteWorkloadApplication = ($appCreated -and -not [string]::IsNullOrWhiteSpace($appObjectId))
+    AllowExchangeGrantCleanup = $hasTrackedExoGrants
+    KeysToMask                = @($keysToMask | Select-Object -Unique)
+    PreservedResources        = @($preserved | Select-Object -Unique)
   }
 }
 
@@ -73,7 +111,7 @@ function Protect-UnownedAdoResourcesBeforePreDown {
   }
   $rawLines = @(& azd @azdArgs 2>$null)
   if ($LASTEXITCODE -ne 0 -or $rawLines.Count -eq 0) {
-    return $null
+    throw "ownership.unreadableEnvironment: Cannot read azd environment ownership metadata (exit=$LASTEXITCODE, lines=$($rawLines.Count)). Stopping predown cleanup to prevent unowned resource deletion."
   }
 
   $envMap = @{}
@@ -87,6 +125,9 @@ function Protect-UnownedAdoResourcesBeforePreDown {
       $v = $v.Substring(1, $v.Length - 2)
     }
     $envMap[$k] = $v
+  }
+  if ($envMap.Count -eq 0) {
+    throw 'ownership.unreadableEnvironment: Parsed zero azd environment keys. Stopping predown cleanup to prevent unowned resource deletion.'
   }
 
   $plan = Resolve-AdoCleanupOwnershipFilter -EnvironmentValues $envMap
@@ -102,7 +143,7 @@ function Protect-UnownedAdoResourcesBeforePreDown {
   }
 
   if ($plan.PreservedResources.Count -gt 0) {
-    Write-Host ("Ownership guard preserving reused/unowned Azure DevOps resource(s): {0}" -f ($plan.PreservedResources -join ', '))
+    Write-Host ("Ownership guard preserving reused/unowned resource(s): {0}" -f ($plan.PreservedResources -join ', '))
   }
 
   return $plan

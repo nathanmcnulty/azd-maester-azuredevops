@@ -187,12 +187,15 @@ Describe 'Real Git push and core.autocrlf=true checkout byte preservation' {
 Describe 'Reused WIF endpoint boundary, stable-ID ownership, and cleanup preservation' {
   BeforeEach {
     $script:adoReadCalls = [Collections.Generic.List[object]]::new()
+    $script:reusedPermStatus = 200
+    $script:reusedPermBody = $null
     $script:reusedPermState = @{ allPipelines = @{ authorized = $false }; pipelines = @() }
 
     function global:Invoke-AdoRestMethod {
       param([string]$Method, [string]$Uri, [string]$TenantId, [string]$Payload)
       $script:adoReadCalls.Add([pscustomobject]@{ Method = $Method; Uri = $Uri })
-      return [pscustomobject]@{ Content = ($script:reusedPermState | ConvertTo-Json -Depth 6) }
+      $body = if ($null -ne $script:reusedPermBody) { $script:reusedPermBody } else { ($script:reusedPermState | ConvertTo-Json -Depth 6) }
+      return [pscustomobject]@{ StatusCode = $script:reusedPermStatus; Content = $body }
     }
   }
 
@@ -200,7 +203,7 @@ Describe 'Reused WIF endpoint boundary, stable-ID ownership, and cleanup preserv
     Remove-Item Function:\Invoke-AdoRestMethod -ErrorAction SilentlyContinue
   }
 
-  It 'verifies reused WIF identity, tenant, subscription, scope, and entitlements before any mutation' {
+  It 'verifies reused WIF positive HTTP success, complete type/scheme/explicit RG scope, and entitlements before any mutation' {
     $validSc = [pscustomobject]@{
       id   = 'sc-1'
       name = 'shared-sc'
@@ -223,53 +226,129 @@ Describe 'Reused WIF endpoint boundary, stable-ID ownership, and cleanup preserv
     $verified.ServicePrincipalId | Should -Be 'app-1'
     @($script:adoReadCalls | Where-Object Method -NE 'GET').Count | Should -Be 0
 
-    $wrongSub = [pscustomobject]@{ id = 'sc-1'; name = 'shared-sc'; type = 'azurerm'; data = [pscustomobject]@{ subscriptionId = 'other-sub' }; authorization = $validSc.authorization }
-    { Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $wrongSub -Organization 'org' -Project 'proj' -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' } |
-      Should -Throw '*wif.reusedEndpointSubscriptionMismatch*'
+    # Missing type, missing scheme, and subscription-only/omitted scope must all fail closed
+    $missingType = [pscustomobject]@{ id = 'sc-1'; name = 'shared-sc'; data = $validSc.data; authorization = $validSc.authorization }
+    { Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $missingType -Organization 'org' -Project 'proj' -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' } |
+      Should -Throw '*wif.reusedEndpointTypeMismatch*'
 
+    $missingScheme = [pscustomobject]@{ id = 'sc-1'; name = 'shared-sc'; type = 'azurerm'; data = $validSc.data; authorization = [pscustomobject]@{ parameters = $validSc.authorization.parameters } }
+    { Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $missingScheme -Organization 'org' -Project 'proj' -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' } |
+      Should -Throw '*wif.reusedEndpointSchemeMismatch*'
+
+    $subOnlyParams = [pscustomobject]@{
+      tenantid                          = 'tenant-1'
+      serviceprincipalid                = 'app-1'
+      scope                             = '/subscriptions/sub-1'
+      workloadIdentityFederationIssuer  = 'https://vstoken.dev.azure.com/org'
+      workloadIdentityFederationSubject = 'sc://org/proj/shared-sc'
+    }
+    $subOnlySc = [pscustomobject]@{ id = 'sc-1'; name = 'shared-sc'; type = 'azurerm'; data = $validSc.data; authorization = [pscustomobject]@{ scheme = 'WorkloadIdentityFederation'; parameters = $subOnlyParams } }
+    { Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $subOnlySc -Organization 'org' -Project 'proj' -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' } |
+      Should -Throw '*wif.reusedEndpointScopeMismatch*'
+
+    # HTTP 403, empty body, and malformed payload must all fail closed
+    $script:reusedPermStatus = 403
+    { Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $validSc -Organization 'org' -Project 'proj' -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' -AllowedPipelineId 42 } |
+      Should -Throw '*wif.reusedEndpointPermissionsHttpError*'
+
+    $script:reusedPermStatus = 200
+    $script:reusedPermBody = ''
+    { Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $validSc -Organization 'org' -Project 'proj' -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' -AllowedPipelineId 42 } |
+      Should -Throw '*wif.reusedEndpointPermissionsEmpty*'
+
+    $script:reusedPermBody = '{not-json'
+    { Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $validSc -Organization 'org' -Project 'proj' -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' -AllowedPipelineId 42 } |
+      Should -Throw '*wif.reusedEndpointPermissionsMalformed*'
+
+    $script:reusedPermBody = $null
     $script:reusedPermState = @{ allPipelines = @{ authorized = $false }; pipelines = @(@{ id = 99; authorized = $true }) }
     { Assert-ReusedAdoServiceConnectionBoundary -ServiceConnection $validSc -Organization 'org' -Project 'proj' -ExpectedTenantId 'tenant-1' -ExpectedSubscriptionId 'sub-1' -ExpectedScope '/subscriptions/sub-1/resourceGroups/rg-1' -AllowedPipelineId 42 } |
       Should -Throw '*wif.reusedEndpointSharedEntitlement*'
     @($script:adoReadCalls | Where-Object Method -NE 'GET').Count | Should -Be 0
+
+    # Verify Setup-PostDeploy runs reused WIF check BEFORE New-ADOPSRepository
+    $setupText = Get-Content -LiteralPath $setupPath -Raw
+    $wifCheckIdx = $setupText.IndexOf('Assert-ReusedAdoServiceConnectionBoundary')
+    $wifCallIdx = $setupText.LastIndexOf('Assert-ReusedAdoServiceConnectionBoundary')
+    $newRepoIdx = $setupText.IndexOf('New-ADOPSRepository')
+    $wifCallIdx | Should -BeGreaterThan $wifCheckIdx
+    $newRepoIdx | Should -BeGreaterThan $wifCallIdx
   }
 
-  It 'binds ownership to stable IDs, rejects same-name replacements and reused fallbacks, and preserves unowned resources on cleanup' {
+  It 'blocks PATCH on unowned endpoints/repos, binds stable-ID ownership, protects reused apps and Exchange grants, and stops cleanup on unreadable env' {
+    # Unowned repo/endpoint missing pipeline authorization must fail without PATCH
+    $script:reusedPermStatus = 200
+    $script:reusedPermBody = $null
+    $script:reusedPermState = @{ allPipelines = @{ authorized = $false }; pipelines = @() }
+    { Set-AdoRepositoryAuthorizedForPipelines -Organization 'org' -Project 'proj' -ProjectId 'p1' -RepositoryId 'r1' -RepositoryName 'unowned-repo' -PipelineId 42 -OwnedResource $false } |
+      Should -Throw '*ownership.unownedResourceMutationBlocked*'
+    @($script:adoReadCalls | Where-Object Method -EQ 'PATCH').Count | Should -Be 0
+
     Resolve-AdoResourceOwnership -PreviouslyCreatedByEnvironment $true -PreviousResourceId 'repo-1' -CurrentResourceId 'repo-1' | Should -BeTrue
     Resolve-AdoResourceOwnership -PreviouslyCreatedByEnvironment $true -PreviousResourceId 'repo-1' -CurrentResourceId 'repo-2' | Should -BeFalse
     Resolve-AdoResourceOwnership -PreviouslyCreatedByEnvironment $true -PreviousResourceId 'repo-1' -CurrentResourceId 'repo-1' -ReusedFallback $true | Should -BeFalse
     Resolve-AdoResourceOwnership -PreviouslyCreatedByEnvironment $false -PreviousResourceId '' -CurrentResourceId 'repo-new' -CreatedNow $true | Should -BeTrue
 
     $reusedEnv = @{
-      AZDO_REPOSITORY_CREATED         = 'false'
-      AZDO_REPOSITORY_ID              = 'repo-shared'
-      AZDO_REPOSITORY                 = 'shared-repo'
-      AZDO_PIPELINE_CREATED           = 'false'
-      AZDO_PIPELINE_ID                = '12'
-      AZDO_PIPELINE_NAME              = 'shared-pipe'
-      AZDO_SERVICE_CONNECTION_CREATED = 'false'
-      AZDO_SERVICE_CONNECTION_ID      = 'sc-shared'
-      AZDO_SERVICE_CONNECTION_NAME    = 'shared-sc'
+      AZDO_REPOSITORY_CREATED                  = 'false'
+      AZDO_REPOSITORY_ID                       = 'repo-shared'
+      AZDO_REPOSITORY                          = 'shared-repo'
+      AZDO_PIPELINE_CREATED                    = 'false'
+      AZDO_PIPELINE_ID                         = '12'
+      AZDO_PIPELINE_NAME                       = 'shared-pipe'
+      AZDO_SERVICE_CONNECTION_CREATED          = 'false'
+      AZDO_SERVICE_CONNECTION_ID               = 'sc-shared'
+      AZDO_SERVICE_CONNECTION_NAME             = 'shared-sc'
+      AZDO_WORKLOAD_APP_CREATED                = 'false'
+      AZDO_WORKLOAD_APP_OBJECT_ID              = 'app-obj-reused'
+      AZDO_WORKLOAD_APP_ID                     = 'app-id-reused'
+      AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID = 'sp-reused'
+      AZDO_WORKLOAD_IDENTITY_DISPLAY_NAME      = 'sc-app-reused'
+      EXO_APPROLE_ASSIGNMENT_IDS               = '[]'
     }
     $filter = Resolve-AdoCleanupOwnershipFilter -EnvironmentValues $reusedEnv
     $filter.DeleteRepository | Should -BeFalse
     $filter.DeletePipeline | Should -BeFalse
     $filter.DeleteServiceConnection | Should -BeFalse
+    $filter.DeleteWorkloadApplication | Should -BeFalse
+    $filter.AllowExchangeGrantCleanup | Should -BeFalse
     $filter.KeysToMask | Should -Contain 'AZDO_PIPELINE_ID'
     $filter.KeysToMask | Should -Contain 'AZDO_SERVICE_CONNECTION_ID'
     $filter.KeysToMask | Should -Contain 'AZDO_REPOSITORY_ID'
+    $filter.KeysToMask | Should -Contain 'AZDO_WORKLOAD_APP_OBJECT_ID'
+    $filter.KeysToMask | Should -Contain 'AZDO_WORKLOAD_APP_ID'
+    $filter.KeysToMask | Should -Contain 'AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID'
+
+    # Trace actual Run-AzdPreDown.ps1 entrypoint when azd env is unreadable: must stop before vendored cleanup
+    $script:vendoredCleanupInvoked = $false
+    function global:azd {
+      $global:LASTEXITCODE = 1
+      return @()
+    }
+    try {
+      { & (Join-Path $repoRoot 'scripts/Run-AzdPreDown.ps1') } | Should -Throw '*ownership.unreadableEnvironment*'
+    }
+    finally {
+      Remove-Item Function:\azd -ErrorAction SilentlyContinue
+    }
 
     $ownedEnv = @{
-      AZDO_REPOSITORY_CREATED         = 'true'
-      AZDO_REPOSITORY_ID              = 'repo-owned'
-      AZDO_PIPELINE_CREATED           = 'true'
-      AZDO_PIPELINE_ID                = '42'
-      AZDO_SERVICE_CONNECTION_CREATED = 'true'
-      AZDO_SERVICE_CONNECTION_ID      = 'sc-owned'
+      AZDO_REPOSITORY_CREATED                  = 'true'
+      AZDO_REPOSITORY_ID                       = 'repo-owned'
+      AZDO_PIPELINE_CREATED                    = 'true'
+      AZDO_PIPELINE_ID                         = '42'
+      AZDO_SERVICE_CONNECTION_CREATED          = 'true'
+      AZDO_SERVICE_CONNECTION_ID               = 'sc-owned'
+      AZDO_WORKLOAD_APP_CREATED                = 'true'
+      AZDO_WORKLOAD_APP_OBJECT_ID              = 'app-obj-owned'
+      EXO_APPROLE_ASSIGNMENT_IDS               = '["exo-assign-1"]'
     }
     $ownedFilter = Resolve-AdoCleanupOwnershipFilter -EnvironmentValues $ownedEnv
     $ownedFilter.DeleteRepository | Should -BeTrue
     $ownedFilter.DeletePipeline | Should -BeTrue
     $ownedFilter.DeleteServiceConnection | Should -BeTrue
+    $ownedFilter.DeleteWorkloadApplication | Should -BeTrue
+    $ownedFilter.AllowExchangeGrantCleanup | Should -BeTrue
     $ownedFilter.KeysToMask.Count | Should -Be 0
   }
 
@@ -299,9 +378,9 @@ Describe 'Pipeline-scoped WIF endpoint and repository authorization' {
           allPipelines = @{ authorized = [bool]$patch.allPipelines.authorized }
           pipelines    = @($patch.pipelines)
         }
-        return [pscustomobject]@{ Content = ($script:currentPermState | ConvertTo-Json -Depth 6) }
+        return [pscustomobject]@{ StatusCode = 200; Content = ($script:currentPermState | ConvertTo-Json -Depth 6) }
       }
-      return [pscustomobject]@{ Content = ($script:currentPermState | ConvertTo-Json -Depth 6) }
+      return [pscustomobject]@{ StatusCode = 200; Content = ($script:currentPermState | ConvertTo-Json -Depth 6) }
     }
   }
 
