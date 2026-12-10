@@ -38,7 +38,7 @@ function Set-MaesterAzdEnvJsonArray {
   [CmdletBinding()]
   param([Parameter(Mandatory)][string]$EnvironmentName, [Parameter(Mandatory)][string]$Name, [AllowEmptyCollection()][string[]]$Values = @())
 
-  $serialized = (@($Values) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique) -join ';'
+  $serialized = (@($Values) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -CaseSensitive -Unique) -join ';'
   Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name $Name -Value $serialized
 }
 

@@ -25,7 +25,9 @@ variables:
   SubscriptionId: '__SUBSCRIPTION_ID__'
   ClientId: '__CLIENT_ID__'
   MailRecipient: '__MAIL_RECIPIENT__'
+  MailSender: '__MAIL_SENDER__'
   FailOnTestFailures: '__FAIL_ON_TEST_FAILURES__'
+  MAESTER_EVIDENCE_ACCEPTED: 'false'
 
 jobs:
 - job: MaesterRun
@@ -35,8 +37,21 @@ jobs:
   - checkout: self
     fetchDepth: 1
 
+  - task: PowerShell@2
+    displayName: Verify PowerShell baseline
+    inputs:
+      pwsh: true
+      targetType: inline
+      script: |
+        Write-Host "Pipeline PowerShell: $($PSVersionTable.PSVersion)"
+        if ($PSVersionTable.PSVersion -lt [version]'7.4') {
+          throw 'PowerShell 7.4 or newer is required for Maester 3.0.0. Select an agent with a supported pwsh installation.'
+        }
+
   - task: AzureCLI@2
     displayName: Run Maester
+    env:
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
     inputs:
       azureSubscription: '$(ServiceConnection)'
       scriptType: pscore
@@ -55,17 +70,18 @@ jobs:
         -SubscriptionId "$(SubscriptionId)"
         -ClientId "$(ClientId)"
         -MailRecipient "$(MailRecipient)"
+        -MailSender "$(MailSender)"
         -FailOnTestFailures $(FailOnTestFailures)
 
-  - publish: $(System.DefaultWorkingDirectory)/test-results
+  - publish: $(System.DefaultWorkingDirectory)/published-results
     displayName: Publish Maester Html Report
     artifact: TestResults
-    condition: always()
+    condition: and(succeededOrFailed(), eq(variables['MAESTER_EVIDENCE_ACCEPTED'], 'true'))
 
   - task: PublishTestResults@2
     displayName: Publish Pester Test Results
-    condition: always()
+    condition: and(succeededOrFailed(), eq(variables['MAESTER_EVIDENCE_ACCEPTED'], 'true'))
     inputs:
-      testResultsFormat: NUnit
-      testResultsFiles: '**/test-results.xml'
+      testResultsFormat: JUnit
+      testResultsFiles: 'published-results/test-results.xml'
       failTaskOnFailedTests: false

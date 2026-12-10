@@ -19,7 +19,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -37,7 +37,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -55,7 +55,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -73,7 +73,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -91,7 +91,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -109,7 +109,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -127,7 +127,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -145,7 +145,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -163,7 +163,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -181,7 +181,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -199,7 +199,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -217,7 +217,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -235,7 +235,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -253,7 +253,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -271,7 +271,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -289,7 +289,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -307,7 +307,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -325,7 +325,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -343,7 +343,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -361,7 +361,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -379,7 +379,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -397,7 +397,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -415,7 +415,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         }
       ]
     },
@@ -427,29 +427,303 @@
       "phase": "runtime",
       "feature": "email",
       "defaultEnabled": false,
-      "scope": "tenant",
-      "rationale": "The hook requests Mail.Send when MAIL_RECIPIENT is configured; this is distinct from mailbox-scoped Exchange RBAC.",
+      "scope": "tenant-app-role-requiring-mailbox-scope",
+      "rationale": "Requested only when MAIL_RECIPIENT, explicit approved MAIL_SENDER, and APPROVE_MAIL_SEND_GRANT=true are supplied; requires mailbox-scoped Exchange RBAC for Applications or ApplicationAccessPolicy restricting sends to MAIL_SENDER.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/AdoConsentGate.psm1",
+          "sha256": "4e67ffabcec74ae932bdaae738aaa2669b488026d3f5a46fdfe5027cde7de167"
+        },
+        {
+          "path": "scripts/Setup-PostDeploy.ps1",
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
+        },
+        {
+          "path": "scripts/Invoke-MaesterAzureDevOpsRun.ps1",
+          "sha256": "3e9d998fd411c799dd4c2e718d2c23fffe78a0b76e1389c428c62e96d08d0caa"
+        },
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
+        }
+      ]
+    },
+    {
+      "resource": "https://management.azure.com",
+      "kind": "azure-rbac",
+      "permission": "Reader (acdd72a7-3385-48ef-bd42-f606fba81ae7)",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "core",
+      "defaultEnabled": true,
+      "scope": "resource-group",
+      "rationale": "Always-created base Azure RBAC role on the solution resource group so the workload identity can resolve solution resources.",
       "evidenceState": "code",
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "43e3fb968d38cfb5fd8380dbd9f4486ce357f776bd7c736403c515391b4ff01f"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
+        }
+      ]
+    },
+    {
+      "resource": "https://management.azure.com",
+      "kind": "azure-rbac",
+      "permission": "Storage Blob Data Contributor (ba92f5b4-2d11-453d-a403-e96b0029c9fe)",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "core",
+      "defaultEnabled": true,
+      "scope": "storage-account",
+      "rationale": "Always-created data-plane role on the solution storage account so the pipeline can verify private containers and upload archive and latest reports via Entra WIF.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/Setup-PostDeploy.ps1",
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         },
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "e43b6e4ce60c9adef30355cc126519e5f754c01630c94fca9d85c04aebde3548"
+          "path": "scripts/Invoke-MaesterAzureDevOpsRun.ps1",
+          "sha256": "3e9d998fd411c799dd4c2e718d2c23fffe78a0b76e1389c428c62e96d08d0caa"
+        }
+      ]
+    },
+    {
+      "resource": "https://management.azure.com",
+      "kind": "azure-rbac",
+      "permission": "Storage Blob Data Reader (2a2b9908-6ea1-4ae2-8e65-a410df84e7d1)",
+      "principal": "deployment-operator",
+      "phase": "deployment",
+      "feature": "core",
+      "defaultEnabled": true,
+      "scope": "storage-account",
+      "rationale": "Always-created data-plane read role on the solution storage account for operator report inspection and pipeline validation blob readback.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/Setup-PostDeploy.ps1",
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
+        },
+        {
+          "path": "scripts/Invoke-PipelineValidation.ps1",
+          "sha256": "39907994f73834dbc65eea5e32593a665259c212fd83a1c6e2ab7c28c3c9fbe6"
+        }
+      ]
+    },
+    {
+      "resource": "https://management.azure.com",
+      "kind": "azure-rbac",
+      "permission": "Microsoft.Authorization/roleAssignments/{read,write,delete}",
+      "principal": "deployment-operator",
+      "phase": "deployment-and-cleanup",
+      "feature": "core",
+      "defaultEnabled": true,
+      "scope": "resource-group-and-selected-azure-scopes",
+      "rationale": "Operator ARM authority (Role Based Access Control Administrator, User Access Administrator, or Owner) to inspect, create, and remove environment-owned Azure RBAC assignments.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/Setup-PostDeploy.ps1",
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
+        },
+        {
+          "path": "scripts/Run-AzdPreDown.ps1",
+          "sha256": "188aacb09b4eeea89c26c1ea63c3fb9ef614c35817e7091cc71e1d6c9f7322aa"
+        }
+      ]
+    },
+    {
+      "resource": "499b84ac-1321-427f-aa17-267ca6975798",
+      "kind": "azure-devops",
+      "permission": "Private project read, Git repository read/create/push (CreateRepository bit 256), service-endpoint admin, pipeline-scoped resource authorization, pipeline create/run/validate, build/artifact/test-run read, and owned ADO cleanup",
+      "principal": "deployment-operator",
+      "phase": "deployment-and-cleanup",
+      "feature": "core",
+      "defaultEnabled": true,
+      "scope": "azure-devops-private-project",
+      "rationale": "Operator Azure DevOps authority required to verify private project visibility, push generated pipeline files, create/verify the WIF service connection and pipeline binding, authorize only the generated pipeline ID, download/verify build artifacts and JUnit test runs, and remove owned ADO objects.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/Run-AzdPreProvision.ps1",
+          "sha256": "f4b3f817efc8cbf18173e16d106e1984da3016f99a15f8226aeb2a97d0e5db5e"
+        },
+        {
+          "path": "scripts/Setup-PostDeploy.ps1",
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
+        },
+        {
+          "path": "scripts/Invoke-PipelineValidation.ps1",
+          "sha256": "39907994f73834dbc65eea5e32593a665259c212fd83a1c6e2ab7c28c3c9fbe6"
+        },
+        {
+          "path": "scripts/Run-AzdPreDown.ps1",
+          "sha256": "188aacb09b4eeea89c26c1ea63c3fb9ef614c35817e7091cc71e1d6c9f7322aa"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "delegated",
+      "permission": "Application.ReadWrite.All",
+      "principal": "deployment-operator",
+      "phase": "deployment-and-cleanup",
+      "feature": "core",
+      "defaultEnabled": true,
+      "scope": "tenant",
+      "rationale": "Operator Graph authority to create/lookup the workload Entra application, service principal, and ADO WIF federated identity credential, plus optional Easy Auth app registration and cleanup.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/Setup-PostDeploy.ps1",
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
+        },
+        {
+          "path": "scripts/Run-AzdPreDown.ps1",
+          "sha256": "188aacb09b4eeea89c26c1ea63c3fb9ef614c35817e7091cc71e1d6c9f7322aa"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "delegated",
+      "permission": "RoleManagement.ReadWrite.Directory",
+      "principal": "deployment-operator",
+      "phase": "deployment-and-cleanup",
+      "feature": "exchange-or-teams",
+      "defaultEnabled": false,
+      "scope": "tenant",
+      "rationale": "Operator Graph authority requested by the shared advanced-setup connection when IncludeExchange or IncludeTeams is enabled, to assign and clean up Entra directory roles.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/Setup-PostDeploy.ps1",
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
+        },
+        {
+          "path": "scripts/Run-AzdPreDown.ps1",
+          "sha256": "188aacb09b4eeea89c26c1ea63c3fb9ef614c35817e7091cc71e1d6c9f7322aa"
+        }
+      ]
+    },
+    {
+      "resource": "00000002-0000-0ff1-ce00-000000000000",
+      "kind": "application",
+      "permission": "Exchange.ManageAsApp (dc50a0fb-09a3-484d-be87-e023b12c6440)",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "exchange",
+      "defaultEnabled": false,
+      "scope": "tenant",
+      "rationale": "Optional Exchange Online / IPPS application permission assigned when IncludeExchange=true.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/Setup-PostDeploy.ps1",
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
+        }
+      ]
+    },
+    {
+      "resource": "https://outlook.office365.com",
+      "kind": "exchange-rbac",
+      "permission": "View-Only Configuration",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "exchange",
+      "defaultEnabled": false,
+      "scope": "exchange-organization",
+      "rationale": "Optional Exchange Online RBAC role assigned via ExchangeOnlineManagement when IncludeExchange=true (operator requires Exchange Administrator to grant and remove).",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/Setup-PostDeploy.ps1",
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "entra-directory-role",
+      "permission": "Teams Reader (fallback: Teams Administrator)",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "teams",
+      "defaultEnabled": false,
+      "scope": "tenant",
+      "rationale": "Optional Entra directory role assigned when IncludeTeams=true for non-interactive Microsoft Teams assessment.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/Setup-PostDeploy.ps1",
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
+        }
+      ]
+    },
+    {
+      "resource": "https://management.azure.com",
+      "kind": "azure-rbac",
+      "permission": "Reader (acdd72a7-3385-48ef-bd42-f606fba81ae7)",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "azure",
+      "defaultEnabled": false,
+      "scope": "subscription-default-or-operator-selected-scopes",
+      "rationale": "Optional Azure workload assessment Reader assignment at AZURE_RBAC_SCOPES; defaults to subscription scope (/subscriptions/<subscriptionId>) when IncludeAzure=true and AZURE_RBAC_SCOPES is unset.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/Setup-PostDeploy.ps1",
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
+        }
+      ]
+    },
+    {
+      "resource": "https://management.azure.com",
+      "kind": "azure-rbac",
+      "permission": "Website Contributor (de139f84-1756-47ae-9be6-808fbbe84772)",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "webapp",
+      "defaultEnabled": false,
+      "scope": "web-app",
+      "rationale": "Optional Web App publishing role assigned on the solution Web App when IncludeWebApp=true.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/Setup-PostDeploy.ps1",
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "delegated",
+      "permission": "Group.Read.All, DelegatedPermissionGrant.ReadWrite.All, and tenant-wide openid/profile/email/User.Read Easy Auth grant",
+      "principal": "deployment-operator-and-easy-auth-app",
+      "phase": "deployment-and-cleanup",
+      "feature": "webapp",
+      "defaultEnabled": false,
+      "scope": "tenant",
+      "rationale": "Optional Web App Easy Auth setup resolves the authorized security group and creates the Easy Auth app registration and delegated permission grant (openid, profile, email, User.Read); removed during cleanup.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/Setup-PostDeploy.ps1",
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
+        },
+        {
+          "path": "scripts/Run-AzdPreDown.ps1",
+          "sha256": "188aacb09b4eeea89c26c1ea63c3fb9ef614c35817e7091cc71e1d6c9f7322aa"
         }
       ]
     }
   ],
-  "gaps": [
-    "Always-created Azure RBAC is not inventoried: workload Reader on the solution resource group, workload Storage Blob Data Contributor on the solution storage account, deployment-operator Storage Blob Data Reader on that storage account, and the ARM authority needed to inspect or create those assignments.",
-    "Azure DevOps authority is not inventoried: project/repository creation or lookup, service-connection administration, repository and pipeline authorization, pipeline creation, and cleanup of those objects.",
-    "Deployment-operator Microsoft Graph authority outside the shared grant helper is not fully inventoried, including application, service-principal, federated-credential, group, directory-role, and consent operations performed by host setup.",
-    "Optional Exchange setup is not inventoried: Exchange.ManageAsApp, Exchange RBAC View-Only Configuration, RoleManagement.ReadWrite.Directory used by the shared advanced-setup connection, and its cleanup authority.",
-    "Optional Teams setup is not inventoried: Teams Reader or fallback Teams Administrator, RoleManagement.ReadWrite.Directory used by the shared advanced-setup connection, and its cleanup authority.",
-    "Optional Azure setup is not inventoried: workload Reader at operator-selected subscription or management-group scopes and the operator authority used to create and remove those assignments.",
-    "Optional report web app setup is not inventoried: workload Website Contributor, Group.Read.All and Directory.Read.All for group resolution, Application.ReadWrite.All, Directory.Read.All and DelegatedPermissionGrant.ReadWrite.All for Easy Auth, the tenant-wide openid/profile/email/User.Read delegated grant, and cleanup authority.",
-    "Cleanup authority and ownership boundaries for Azure RBAC, Microsoft Graph, Azure DevOps, Exchange, Teams, and web-app objects require separate review before any removal workflow is authorized."
+  "gaps": [],
+  "ownershipBoundaries": [
+    "Pre-existing Azure RBAC, Microsoft Graph, Exchange, Teams, and Azure DevOps objects or grants not created by the lab environment must be captured in the pre-run baseline and verified intact after cleanup.",
+    "Open prerequisite PR #36 owns the administrator-created tenant setup client and staged federated consent coordinator; until #36 lands, Setup-PostDeploy.ps1 gates Graph grant mutations behind explicit consent approval or narrow -SkipGraphGrantChanges mode.",
+    "Open prerequisite PR #39 owns postdown verified Azure absence and lock-removal preflight; until #39 lands, operators must run the explicit post-cleanup verification commands in docs/maester-300-lab-acceptance.md."
   ]
 }
