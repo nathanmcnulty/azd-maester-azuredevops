@@ -208,7 +208,7 @@ function Get-MaesterGraphAppRoleAssignments {
       throw "consent.unsafeNextLink: Graph continuation URI '$uri' is outside the expected secure collection."
     }
     $response = Invoke-GraphRestRequest -Method GET -Uri $uri -TenantId $TenantId
-    if ($null -eq $response -or -not $response.PSObject.Properties['value']) {
+    if ($null -eq $response -or -not $response.PSObject.Properties['value'] -or $response.value -isnot [Collections.IList]) {
       throw 'consent.malformedGraphPage: Graph appRoleAssignments response is missing its value collection.'
     }
     foreach ($entry in @($response.value)) {

@@ -14,7 +14,9 @@ param(
   [string[]]$AppRoleValues,
 
   [Parameter(Mandatory = $false)]
-  [bool]$IncludeMailSend = $true
+  [bool]$IncludeMailSend = $true,
+
+  [scriptblock]$OnAssignmentCreated
 )
 
 $minimalAppRoleValues = @(
@@ -82,7 +84,7 @@ function Get-MaesterGraphAssignmentList {
       throw 'Graph assignment pagination exceeded its limit or repeated a page.'
     }
     $page = Invoke-GraphRestRequest -Method GET -Uri $nextUri -TenantId $TenantId
-    if ($null -eq $page -or -not $page.PSObject.Properties['value'] -or $null -eq $page.value) {
+    if ($null -eq $page -or -not $page.PSObject.Properties['value'] -or $page.value -isnot [Collections.IList]) {
       throw 'Graph assignment response is missing its value collection.'
     }
     foreach ($assignment in @($page.value)) {
@@ -142,7 +144,13 @@ foreach ($role in $requestedRoles) {
     appRoleId   = $role.id
   } | ConvertTo-Json
 
-  Invoke-GraphRestRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalObjectId/appRoleAssignments" -Body $body -ContentType 'application/json' -TenantId $TenantId | Out-Null
+  $created = Invoke-GraphRestRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalObjectId/appRoleAssignments" -Body $body -ContentType 'application/json' -TenantId $TenantId
+  if ($OnAssignmentCreated) {
+    if (-not $created -or -not $created.PSObject.Properties['id'] -or [string]$created.id -notmatch '^[A-Za-z0-9_-]+$') {
+      throw "receipt.unknownCreation: Graph did not return a valid assignment ID for '$($role.value)'."
+    }
+    & $OnAssignmentCreated ([string]$created.id) | Out-Null
+  }
   $createdAssignment = $true
 }
 

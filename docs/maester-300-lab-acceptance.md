@@ -503,8 +503,11 @@ foreach ($expected300BuildId in @($runId, $run2Id)) {
   if ([string]::IsNullOrWhiteSpace($archiveBlobName) -or -not $verifiedArchiveBlobs.Add($archiveBlobName)) {
     throw "FAIL: Retained 3.0.0 receipt for build '$expected300BuildId' had empty or duplicate archive blob '$archiveBlobName'."
   }
-  $retained300Path = Join-Path $LabDir "retained-300-$expected300BuildId-$archiveBlobName"
+  $retained300Path = Join-Path $LabDir "retained-300-$expected300BuildId-$([guid]::NewGuid()).gz"
   az storage blob download --account-name $storageName --container-name archive --name $archiveBlobName --file $retained300Path --auth-mode login | Out-Null
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $retained300Path -PathType Leaf)) {
+    throw "FAIL: Fresh download of retained 3.0.0 archive '$archiveBlobName' for build '$expected300BuildId' failed (exit $LASTEXITCODE)."
+  }
   $retained300Sha = (Get-FileHash -LiteralPath $retained300Path -Algorithm SHA256).Hash.ToLowerInvariant()
   if ($retained300Sha -cne [string]$receipt300.Assessment.ArchiveGzipSha256) {
     throw "FAIL: Retained 3.0.0 archive blob '$archiveBlobName' for build '$expected300BuildId' SHA-256 '$retained300Sha' disagreed with receipt '$($receipt300.Assessment.ArchiveGzipSha256)'."

@@ -21,6 +21,16 @@ This template uses the stable Maester module `3.0.0` (SHA-256 pinned in `runtime
 permission setup, and the optional report web app are vendored from
 `nathanmcnulty/azd-reference` and recorded in `azd-components.lock.json`.
 
+The Azure DevOps creation-receipt changes are local adaptations of hooks
+0.1.7 at upstream revision `8e1f48cd623405caff2975948f1d28f3ec8104f7`.
+The lock records the installed hashes. The original upstream SHA-256 values
+for the adapted files are:
+
+| Hook | Upstream SHA-256 |
+| --- | --- |
+| `Grant-MaesterGraphPermissions.ps1` | `c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279` |
+| `Maester-PreDownCleanup.psm1` | `bb69e44d2cdbc21ed468dc58490825002d4b8bf00b2e2296a28a5673f5f2d4b4` |
+
 The original multi-variant catalog remains available at
 [`nathanmcnulty/azd-maester`](https://github.com/nathanmcnulty/azd-maester) while
 the migration is being completed.
@@ -84,10 +94,17 @@ The Azure DevOps identity used for setup must have Code access in the organizati
 - Azure DevOps repository
 - Entra workload identity app registration
 - Easy Auth Entra app (if created)
-- Tracked Teams/Exchange/Azure role assignments created during setup
+- Recorded Graph, Exchange, Teams, Azure RBAC, and Easy Auth consent grants
+- Exchange service principal mappings created by setup that have no remaining role assignments
 
-Pre-existing or reused Azure DevOps repositories are intentionally preserved;
-only a repository created by the current environment is removed.
+Predown uses object and assignment IDs from creation receipts in the selected
+azd environment. It preserves reused objects and grants while cleaning up
+unrelated resources it can prove it created. Azure DevOps receipts stay bound
+to the original organization and project, including after wizard settings
+change. Older Graph inventories and
+Exchange creation flags alone do not establish ownership. If setup reports
+an unknown creation result or cannot save its receipt, reconcile that
+operation against the environment's pre-run inventory before manual cleanup.
 
 ## Notes
 

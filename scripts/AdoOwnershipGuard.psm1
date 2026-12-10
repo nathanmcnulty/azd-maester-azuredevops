@@ -1,16 +1,28 @@
 #Requires -Version 7.4
 Set-StrictMode -Version Latest
 
-function Test-HasTrackedJsonIds {
-  param([string]$Json)
-  if ([string]::IsNullOrWhiteSpace($Json)) { return $false }
-  try {
-    $parsed = $Json | ConvertFrom-Json -ErrorAction Stop
-    return (@($parsed | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count -gt 0)
+function Get-AdoOwnershipTarget {
+  [CmdletBinding()]
+  param([Parameter(Mandatory)][Collections.IDictionary]$EnvironmentValues)
+
+  $target = [string]$EnvironmentValues['AZDO_OWNERSHIP_TARGET']
+  $organization, $project = $target -split '/', 2
+  if ($organization -match '^[A-Za-z0-9][A-Za-z0-9-]*$' -and [guid]::TryParse($project, [ref][guid]::Empty)) {
+    return "$organization/$project"
   }
-  catch {
-    return $false
-  }
+  if ($target) { return $null }
+
+  # Older runs saved URLs derived from the actual project. Wizard settings are mutable.
+  $targets = @(foreach ($key in 'AZDO_PIPELINE_URL', 'AZDO_REPOSITORY_URL') {
+      $uri = $null
+      if ([uri]::TryCreate([string]$EnvironmentValues[$key], [UriKind]::Absolute, [ref]$uri) -and
+          $uri.Scheme -eq 'https' -and $uri.Host -eq 'dev.azure.com' -and
+          $uri.AbsolutePath -match '^/([A-Za-z0-9][A-Za-z0-9-]*)/([^/]+)/(?:_build|_git)(?:/|$)') {
+        "$($Matches[1])/$([uri]::UnescapeDataString($Matches[2]))"
+      }
+    })
+  $targets = @($targets | Sort-Object -Unique)
+  if ($targets.Count -eq 1) { return $targets[0] }
 }
 
 function Resolve-AdoCleanupOwnershipFilter {
@@ -35,24 +47,11 @@ function Resolve-AdoCleanupOwnershipFilter {
   $scId = & $getVal 'AZDO_SERVICE_CONNECTION_ID'
   $appCreated = (& $getVal 'AZDO_WORKLOAD_APP_CREATED') -ieq 'true'
   $appObjectId = & $getVal 'AZDO_WORKLOAD_APP_OBJECT_ID'
-  $ficCreated = (& $getVal 'AZDO_WORKLOAD_FIC_CREATED') -ieq 'true'
-  $ficId = & $getVal 'AZDO_WORKLOAD_FIC_ID'
-  $hasTrackedExoGrants = Test-HasTrackedJsonIds -Json (& $getVal 'EXO_APPROLE_ASSIGNMENT_IDS')
-  $exoRbacCreated = (& $getVal 'EXO_RBAC_CREATED') -ieq 'true'
-  $exoSpMappingCreated = (& $getVal 'EXO_SP_MAPPING_CREATED') -ieq 'true'
   $easyAuthCreated = (& $getVal 'EASY_AUTH_ENTRA_APP_CREATED') -ieq 'true'
   $easyAuthObjectId = & $getVal 'EASY_AUTH_ENTRA_APP_OBJECT_ID'
-  $easyAuthClientId = & $getVal 'EASY_AUTH_ENTRA_APP_CLIENT_ID'
-  $easyAuthDisplayName = & $getVal 'EASY_AUTH_ENTRA_APP_DISPLAY_NAME'
-  $includeWebApp = (& $getVal 'INCLUDE_WEB_APP') -ieq 'true'
-  $hasWebAppEasyAuthContext = $includeWebApp -or
-    (-not [string]::IsNullOrWhiteSpace($easyAuthObjectId)) -or
-    (-not [string]::IsNullOrWhiteSpace($easyAuthClientId)) -or
-    (-not [string]::IsNullOrWhiteSpace($easyAuthDisplayName))
 
   $keysToMask = [Collections.Generic.List[string]]::new()
   $preserved = [Collections.Generic.List[string]]::new()
-  $blockingReasons = [Collections.Generic.List[string]]::new()
 
   if (-not $repoCreated -or [string]::IsNullOrWhiteSpace($repoId)) {
     foreach ($k in @('AZDO_REPOSITORY_CREATED', 'AZDO_REPOSITORY_ID', 'AZDO_REPOSITORY')) {
@@ -91,33 +90,9 @@ function Resolve-AdoCleanupOwnershipFilter {
     $preserved.Add('workloadApplication')
   }
 
-  # Consume FIC provenance: if an owned FIC was created on an unowned workload app, refuse ambiguous vendored cleanup.
-  if ($ficCreated -and -not [string]::IsNullOrWhiteSpace($ficId) -and -not $appCreated) {
-    $blockingReasons.Add('ownership.ambiguousOwnedFicOnReusedApp')
-  }
-
-  # Vendored Remove-WebAppEasyAuthEntraApplications discovers apps in the RG by display name even when IDs are masked.
-  # Block vendored cleanup if Easy Auth / Web App is present and the Easy Auth app is not explicitly owned by this environment.
-  if ($hasWebAppEasyAuthContext -and (-not $easyAuthCreated -or [string]::IsNullOrWhiteSpace($easyAuthObjectId))) {
+  if (-not $easyAuthCreated -or [string]::IsNullOrWhiteSpace($easyAuthObjectId)) {
+    $keysToMask.Add('EASY_AUTH_ENTRA_APP_OBJECT_ID')
     $preserved.Add('easyAuthApplication')
-    $blockingReasons.Add('ownership.reusedEasyAuthAppDiscoveryBlocked')
-  }
-
-  # When EXO_APPROLE_ASSIGNMENT_IDS is empty, mask SP/display-name keys so vendored cleanup
-  # cannot perform discovery-based deletion of pre-existing Exchange grants.
-  # When EXO_APPROLE_ASSIGNMENT_IDS is non-empty, vendored cleanup ALSO invokes Remove-ExchangeRbacAssignments
-  # (deleting separate Exchange RBAC + SP mapping), so block vendored cleanup unless BOTH were created by this environment.
-  if (-not $hasTrackedExoGrants) {
-    foreach ($k in @('AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID', 'EXO_SERVICE_PRINCIPAL_DISPLAY_NAME', 'AZDO_WORKLOAD_IDENTITY_DISPLAY_NAME')) {
-      if (-not [string]::IsNullOrWhiteSpace((& $getVal $k))) {
-        $keysToMask.Add($k)
-      }
-    }
-    $preserved.Add('exchangeGrants')
-  }
-  elseif (-not $exoRbacCreated -or -not $exoSpMappingCreated) {
-    $preserved.Add('exchangeRbacAndSpMapping')
-    $blockingReasons.Add('ownership.unownedExchangeRbacDiscoveryBlocked')
   }
 
   return [pscustomobject]@{
@@ -125,9 +100,7 @@ function Resolve-AdoCleanupOwnershipFilter {
     DeletePipeline            = ($pipelineCreated -and -not [string]::IsNullOrWhiteSpace($pipelineId))
     DeleteServiceConnection   = ($scCreated -and -not [string]::IsNullOrWhiteSpace($scId))
     DeleteWorkloadApplication = ($appCreated -and -not [string]::IsNullOrWhiteSpace($appObjectId))
-    DeleteEasyAuthApplication = ($hasWebAppEasyAuthContext -and $easyAuthCreated -and -not [string]::IsNullOrWhiteSpace($easyAuthObjectId))
-    AllowExchangeGrantCleanup = ($hasTrackedExoGrants -and $exoRbacCreated -and $exoSpMappingCreated)
-    BlockingReasons           = @($blockingReasons | Select-Object -Unique)
+    DeleteEasyAuthApplication = ($easyAuthCreated -and -not [string]::IsNullOrWhiteSpace($easyAuthObjectId))
     KeysToMask                = @($keysToMask | Select-Object -Unique)
     PreservedResources        = @($preserved | Select-Object -Unique)
   }
@@ -139,45 +112,33 @@ function Protect-UnownedAdoResourcesBeforePreDown {
     [string]$EnvironmentName = $env:AZURE_ENV_NAME
   )
 
-  $azdArgs = @('env', 'get-values')
+  $azdArgs = @('env', 'get-values', '--output', 'json')
   if (-not [string]::IsNullOrWhiteSpace($EnvironmentName)) {
     $azdArgs += @('-e', $EnvironmentName)
   }
-  $rawLines = @(& azd @azdArgs 2>$null)
-  if ($LASTEXITCODE -ne 0 -or $rawLines.Count -eq 0) {
-    throw "ownership.unreadableEnvironment: Cannot read azd environment ownership metadata (exit=$LASTEXITCODE, lines=$($rawLines.Count)). Stopping predown cleanup to prevent unowned resource deletion."
+  try {
+    $raw = & azd @azdArgs 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "azd exited with code $LASTEXITCODE." }
+    $envMap = $raw | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    if ($envMap -isnot [hashtable] -or $envMap.Count -eq 0) { throw 'No environment values were returned.' }
+    if ($EnvironmentName -and $envMap['AZURE_ENV_NAME'] -ine $EnvironmentName) { throw 'Environment name did not match.' }
   }
-
-  $envMap = @{}
-  foreach ($line in $rawLines) {
-    if ([string]::IsNullOrWhiteSpace($line)) { continue }
-    $idx = $line.IndexOf('=')
-    if ($idx -le 0) { continue }
-    $k = $line.Substring(0, $idx).Trim()
-    $v = $line.Substring(1 + $idx).Trim()
-    if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) {
-      $v = $v.Substring(1, $v.Length - 2)
-    }
-    $envMap[$k] = $v
-  }
-  if ($envMap.Count -eq 0) {
-    throw 'ownership.unreadableEnvironment: Parsed zero azd environment keys. Stopping predown cleanup to prevent unowned resource deletion.'
+  catch {
+    throw "ownership.unreadableEnvironment: Cannot verify azd environment ownership metadata. $($_.Exception.Message)"
   }
 
   $plan = Resolve-AdoCleanupOwnershipFilter -EnvironmentValues $envMap
-  if ($plan.BlockingReasons.Count -gt 0) {
-    $reasons = $plan.BlockingReasons -join ', '
-    throw "ownership.unsafeVendoredDiscoveryBlocked: Stopping predown cleanup before vendored discovery-based deletion ($reasons)."
-  }
+  foreach ($key in $plan.KeysToMask) { $envMap.Remove($key) }
 
-  foreach ($key in $plan.KeysToMask) {
-    $setArgs = @('env', 'set', $key, '')
-    if (-not [string]::IsNullOrWhiteSpace($EnvironmentName)) {
-      $setArgs += @('-e', $EnvironmentName)
+  if ($plan.DeleteRepository -or $plan.DeletePipeline -or $plan.DeleteServiceConnection) {
+    $target = Get-AdoOwnershipTarget -EnvironmentValues $envMap
+    if ($target) {
+      $envMap['AZDO_ORGANIZATION'], $envMap['AZDO_PROJECT'] = $target -split '/', 2
     }
-    & azd @setArgs | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      throw "ownership.cleanupMaskFailed: Failed to protect unowned Azure DevOps resource key '$key' before predown cleanup."
+    else {
+      Write-Warning 'Preserving Azure DevOps objects because their original organization and project could not be verified.'
+      $envMap.Remove('AZDO_ORGANIZATION')
+      $envMap.Remove('AZDO_PROJECT')
     }
   }
 
@@ -185,7 +146,7 @@ function Protect-UnownedAdoResourcesBeforePreDown {
     Write-Host ("Ownership guard preserving reused/unowned resource(s): {0}" -f ($plan.PreservedResources -join ', '))
   }
 
-  return $plan
+  return $envMap
 }
 
-Export-ModuleMember -Function Resolve-AdoCleanupOwnershipFilter, Protect-UnownedAdoResourcesBeforePreDown
+Export-ModuleMember -Function Get-AdoOwnershipTarget, Resolve-AdoCleanupOwnershipFilter, Protect-UnownedAdoResourcesBeforePreDown

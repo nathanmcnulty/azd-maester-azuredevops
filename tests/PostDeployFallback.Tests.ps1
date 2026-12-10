@@ -17,6 +17,7 @@ BeforeAll {
 
   foreach ($functionName in @(
       'Get-OptionalPropertyValue',
+      'Get-CompleteInventory',
       'Set-AdoPipelineResourceAuthorization',
       'Test-AdoServiceConnectionAuthorizedForPipelines',
       'Set-AdoRepositoryAuthorizedForPipelines',
@@ -338,13 +339,12 @@ Describe 'Reused WIF endpoint boundary, stable-ID ownership, and cleanup preserv
     $filter.DeletePipeline | Should -BeFalse
     $filter.DeleteServiceConnection | Should -BeFalse
     $filter.DeleteWorkloadApplication | Should -BeFalse
-    $filter.AllowExchangeGrantCleanup | Should -BeFalse
     $filter.KeysToMask | Should -Contain 'AZDO_PIPELINE_ID'
     $filter.KeysToMask | Should -Contain 'AZDO_SERVICE_CONNECTION_ID'
     $filter.KeysToMask | Should -Contain 'AZDO_REPOSITORY_ID'
     $filter.KeysToMask | Should -Contain 'AZDO_WORKLOAD_APP_OBJECT_ID'
     $filter.KeysToMask | Should -Contain 'AZDO_WORKLOAD_APP_ID'
-    $filter.KeysToMask | Should -Contain 'AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID'
+    $filter.KeysToMask | Should -Not -Contain 'AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID'
 
     # Trace actual Run-AzdPreDown.ps1 entrypoint when azd env is unreadable: must stop before vendored cleanup
     function global:azd {
@@ -358,36 +358,7 @@ Describe 'Reused WIF endpoint boundary, stable-ID ownership, and cleanup preserv
       Remove-Item Function:\azd -ErrorAction SilentlyContinue
     }
 
-    # Trace actual Run-AzdPreDown.ps1 entrypoint when reused Easy Auth app or unowned Exchange RBAC would face vendored discovery
-    function global:azd {
-      $global:LASTEXITCODE = 0
-      return @(
-        'INCLUDE_WEB_APP="true"',
-        'EASY_AUTH_ENTRA_APP_CREATED="false"',
-        'EASY_AUTH_ENTRA_APP_OBJECT_ID="easyauth-reused"'
-      )
-    }
-    try {
-      { & (Join-Path $repoRoot 'scripts/Run-AzdPreDown.ps1') } | Should -Throw '*ownership.reusedEasyAuthAppDiscoveryBlocked*'
-    }
-    finally {
-      Remove-Item Function:\azd -ErrorAction SilentlyContinue
-    }
-
-    function global:azd {
-      $global:LASTEXITCODE = 0
-      return @(
-        'EXO_APPROLE_ASSIGNMENT_IDS=["exo-1"]',
-        'EXO_RBAC_CREATED="false"',
-        'EXO_SP_MAPPING_CREATED="false"'
-      )
-    }
-    try {
-      { & (Join-Path $repoRoot 'scripts/Run-AzdPreDown.ps1') } | Should -Throw '*ownership.unownedExchangeRbacDiscoveryBlocked*'
-    }
-    finally {
-      Remove-Item Function:\azd -ErrorAction SilentlyContinue
-    }
+    # Mixed ownership is exercised through Run-AzdPreDown.ps1 in AdoHookOwnership.Tests.ps1.
 
     # RBAC read 403 must never trigger PUT
     $script:azCalls = [Collections.Generic.List[object]]::new()
@@ -427,8 +398,6 @@ Describe 'Reused WIF endpoint boundary, stable-ID ownership, and cleanup preserv
     $ownedFilter.DeleteServiceConnection | Should -BeTrue
     $ownedFilter.DeleteWorkloadApplication | Should -BeTrue
     $ownedFilter.DeleteEasyAuthApplication | Should -BeTrue
-    $ownedFilter.AllowExchangeGrantCleanup | Should -BeTrue
-    $ownedFilter.BlockingReasons.Count | Should -Be 0
     $ownedFilter.KeysToMask.Count | Should -Be 0
   }
 
