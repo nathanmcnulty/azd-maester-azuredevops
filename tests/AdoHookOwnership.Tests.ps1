@@ -36,7 +36,7 @@ function Invoke-AzRestMethod {
         $Path.StartsWith("$($state.DeniedOptionalScope)/providers/Microsoft.Authorization/")) {
       return @{ StatusCode = 403; Content = '{"error":{"code":"AuthorizationFailed"}}' }
     }
-    return @{ StatusCode = 200; Content = '{"value":[]}' }
+    return @{ StatusCode = 200; Content = (@{ value = $state.AzureAssignments } | ConvertTo-Json -Depth 5 -Compress) }
   }
   if ($Method -eq 'PUT' -and $Path -like '*/roleAssignments/*') {
     $id = $Path.Split('?')[0]
@@ -59,6 +59,17 @@ function Get-ADOPSRepository {
   }
 }
 function Invoke-ADOPSRestMethod { param($Method, $Uri) [pscustomobject]@{ value = @() } }
+function Get-ADOPSPipeline {
+  [CmdletBinding()] param($Project, $Name, $Organization)
+  if ($global:AdoHook.Pipelines.ContainsKey($Name)) {
+    [pscustomobject]@{ id = $global:AdoHook.Pipelines[$Name]; name = $Name }
+  }
+}
+function New-ADOPSPipeline {
+  param($Project, $Name, $Repository, $YamlPath, $Organization)
+  $global:AdoHook.Calls.Add("CREATE pipeline $Name")
+  [pscustomobject]@{ id = 28; name = $Name }
+}
 function New-ADOPSRepository {
   param($Name, $Project, $Organization)
   $global:AdoHook.Calls.Add('CREATE repository')
@@ -187,6 +198,14 @@ function Remove-ServicePrincipal {
           break
         }
         'https://dev.azure.com/*/_apis/projects/*' { [pscustomobject]@{ id = $state.ProjectId }; break }
+        'https://dev.azure.com/*/_apis/pipelines/pipelinePermissions/*' {
+          [pscustomobject]@{ allPipelines = @{ authorized = $false }; pipelines = @(@{ id = 17; authorized = $true }) }
+          break
+        }
+        'https://dev.azure.com/*/_apis/pipelines/17?*' {
+          [pscustomobject]@{ configuration = @{ type = 'yaml'; path = '/azure-pipelines.yml'; repository = @{ type = 'azureReposGit'; id = 'reused-repo' } } }
+          break
+        }
         'https://dev.azure.com/*/_apis/build/definitions/*' {
           $status = $state.PipelineDeleteStatus
           break
@@ -258,6 +277,7 @@ function Remove-ServicePrincipal {
   }
 
   AfterAll {
+    Get-Module | Where-Object { $_.Path -like "$TestDrive/*" } | Remove-Module -ErrorAction SilentlyContinue
     Remove-Module ADOPS, Az.Accounts, ExchangeOnlineManagement -ErrorAction SilentlyContinue
     Remove-Item Function:\azd, Function:\az, Function:\Invoke-RestMethod -ErrorAction SilentlyContinue
     Remove-Variable AdoHook -Scope Global -ErrorAction SilentlyContinue
@@ -295,7 +315,9 @@ function Remove-ServicePrincipal {
       ProjectId = '00000000-0000-4000-8000-000000000003'
       RepositoryId = '00000000-0000-4000-8000-000000000004'
       MissingRepository = $false
+      Pipelines = @{}
       PipelineDeleteStatus = 204
+      AzureAssignments = @()
       OperatorId = '44444444-4444-4444-8444-444444444444'
       WorkloadApp = [pscustomobject]@{
         id = '55555555-5555-4555-8555-555555555555'
@@ -400,6 +422,60 @@ function Remove-ServicePrincipal {
     & $preDown
     $state.Calls | Should -Contain 'DELETE https://dev.azure.com/org/project/_apis/build/definitions/17?api-version=7.1'
     $state.Calls | Should -Contain "DELETE https://dev.azure.com/org/project/_apis/git/repositories/$($state.RepositoryId)?api-version=7.1-preview.1"
+  }
+
+  It 'reuses the original pipeline on a no-op setup and rejects a different pipeline before writes' {
+    $state = $global:AdoHook
+    $state.Env.AZDO_OWNERSHIP_TARGET = "org/$($state.ProjectId)"
+    $state.Env.AZDO_PIPELINE_CREATED = 'true'
+    $state.Env.AZDO_PIPELINE_ID = '17'
+    $state.Env.AZDO_PIPELINE_NAME = 'maester'
+    $state.Pipelines['maester'] = 17
+    $state.EndpointBody = @{ value = @(@{
+          id = $state.EndpointId; name = 'maester'; type = 'azurerm'
+          data = @{ subscriptionId = $state.Env.AZURE_SUBSCRIPTION_ID; scope = $state.Scope }
+          authorization = @{ scheme = 'WorkloadIdentityFederation'; parameters = @{
+              tenantid = $state.Env.AZURE_TENANT_ID; serviceprincipalid = $state.WorkloadApp.appId
+              workloadIdentityFederationIssuer = 'https://issuer.invalid'
+              workloadIdentityFederationSubject = 'sc://org/project/maester'
+            } }
+        }) } | ConvertTo-Json -Depth 8 -Compress
+    $state.DenyReader = $false
+    $state.AzureAssignments = @(
+      @{ properties = @{ principalId = $state.OperatorId; roleDefinitionId = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1' } }
+      @{ properties = @{ principalId = $state.WorkloadPrincipal.id; roleDefinitionId = 'acdd72a7-3385-48ef-bd42-f606fba81ae7' } }
+      @{ properties = @{ principalId = $state.WorkloadPrincipal.id; roleDefinitionId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe' } }
+    )
+    foreach ($role in $state.GraphPrincipal.appRoles) {
+      $state.GraphAssignments.Add([pscustomobject]@{
+          principalId = $state.WorkloadPrincipal.id; resourceId = $state.GraphPrincipal.id
+          appRoleId = $role.id; id = "reused-$($role.id)"
+        })
+    }
+    # Keep the setup summary produced by the real entrypoint inside TestDrive.
+    foreach ($path in 'scripts', 'pipelines', 'runtime-packages.lock.json') {
+      Copy-Item -Path (Join-Path $repoRoot $path) -Destination $TestDrive -Recurse
+    }
+    $testSetup = Join-Path $TestDrive 'scripts/Setup-PostDeploy.ps1'
+    & $testSetup @setupParams -PermissionProfile Minimal
+    Test-Path (Join-Path $TestDrive 'outputs/testenv-setup-summary.md') | Should -BeTrue
+    @($state.Calls | Where-Object { $_ -match '^(CREATE|UPDATE|PUT|POST|PATCH|DELETE)' }).Count | Should -Be 0
+    $state.Env.AZDO_PIPELINE_ID | Should -BeExactly '17'
+    $state.Env.AZDO_PIPELINE_CREATED | Should -BeExactly 'true'
+
+    $state.Calls.Clear()
+    $setupParams.AdoPipelineName = 'different'
+    { & $testSetup @setupParams -PermissionProfile Minimal } | Should -Throw '*ownership.adoPipelineTargetChanged*'
+    $state.Pipelines['different'] = 28
+    { & $testSetup @setupParams -PermissionProfile Minimal } | Should -Throw '*ownership.adoPipelineTargetChanged*'
+    @($state.Calls | Where-Object { $_ -match '^(CREATE|UPDATE|SAVE|PUT|POST|PATCH|DELETE)' }).Count | Should -Be 0
+    $state.Env.AZDO_PIPELINE_ID | Should -BeExactly '17'
+    $state.Env.AZDO_PIPELINE_CREATED | Should -BeExactly 'true'
+    $state.Env.AZDO_PIPELINE_NAME | Should -BeExactly 'maester'
+    $state.Calls.Clear()
+    & $preDown
+    @($state.Calls | Where-Object { $_ -like 'DELETE */_apis/build/definitions/*' }) |
+      Should -Be "DELETE https://dev.azure.com/org/$($state.ProjectId)/_apis/build/definitions/17?api-version=7.1"
   }
 
   It 'records a newly created repository ID before validating the clone URL' {

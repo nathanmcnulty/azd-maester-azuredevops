@@ -1295,6 +1295,17 @@ if ($priorOwnership.DeleteRepository -or $priorOwnership.DeletePipeline -or $pri
   }
 }
 
+$previousPipelineId = Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_ID'
+$previousPipelineCreated = $priorOwnership.DeletePipeline
+$ownedPipeline = $null
+if ($previousPipelineCreated) {
+  $ownedPipeline = Get-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Organization $AdoOrganization -ErrorAction Stop
+  $requestedPipelineId = [string](Get-OptionalPropertyValue -InputObject $ownedPipeline -PropertyNames 'id')
+  if ($requestedPipelineId -ne $previousPipelineId) {
+    throw "ownership.adoPipelineTargetChanged: Pipeline '$AdoPipelineName' does not resolve to the recorded pipeline '$previousPipelineId'. Keep this environment on its original pipeline."
+  }
+}
+
 # Preflight any existing/reused WIF service connection BEFORE any ADO/Entra writes (including repository creation).
 # Failed endpoint lookup MUST NEVER imply absence.
 $previousServiceConnectionId = Get-EnvValue -Lines $envLines -Name 'AZDO_SERVICE_CONNECTION_ID'
@@ -2398,17 +2409,15 @@ Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_CO
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_FAIL_ON_TEST_FAILURES' -Value $FailOnTestFailures.ToString().ToLower()
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_MANUAL_PIPELINE_FILES_PATH' -Value ''
 
-$previousPipelineId = Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_ID'
-$previousPipelineCreated = ConvertTo-BoolOrDefault `
-  -Value (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_CREATED') `
-  -Default $false
 $pipelineCreatedNow = $false
-$pipeline = $null
-try {
-  $pipeline = Get-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Organization $AdoOrganization -ErrorAction Stop
-}
-catch {
-  $pipeline = $null
+$pipeline = $ownedPipeline
+if (-not $previousPipelineCreated) {
+  try {
+    $pipeline = Get-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Organization $AdoOrganization -ErrorAction Stop
+  }
+  catch {
+    $pipeline = $null
+  }
 }
 
 if (-not $pipeline) {
@@ -2544,7 +2553,6 @@ $summaryLines += "Fail pipeline step on Maester failed tests: $($FailOnTestFailu
 $summaryLines += "Pipeline files push result: $($pushResult.Pushed.ToString().ToLower())"
 $summaryLines += "Pipeline commit SHA: $(if ($expectedCommitSha) { $expectedCommitSha.ToLowerInvariant() } else { 'n/a' })"
 $summaryLines += "Graph consent gate action: $($consentDecision.Action)"
-$summaryLines += "Graph app role assignment ids: $(@($graphRoleAssignmentIds) -join ';')"
 $summaryLines += "Mail delivery enabled: $($mailConfig.Enabled.ToString().ToLower())"
 $summaryLines += "Mail sender: $(if ($mailConfig.MailSender) { $mailConfig.MailSender } else { 'n/a' })"
 $summaryLines += "Manual pipeline files path: $(if ($manualFilesPath) { $manualFilesPath } else { 'n/a' })"
@@ -2567,10 +2575,10 @@ $summaryLines += "- Storage Account: $($storageResource.name)"
 $summaryLines += "- Web App: $(if ($webAppResource) { $webAppResource.name } else { 'not deployed' })"
 $summaryLines += ''
 $summaryLines += '## Role Assignments Created'
-$summaryLines += "- Base Azure role assignment ids: $(@($baseRoleAssignmentIds) -join ';')"
-$summaryLines += "- Exchange app role assignment ids: $(@($exoAppRoleAssignmentIds) -join ';')"
-$summaryLines += "- Teams role assignment ids: $(@($teamsRoleAssignmentIds) -join ';')"
-$summaryLines += "- Azure role assignment ids: $(@($azureRoleAssignmentIds) -join ';')"
+$summaryLines += "- Base Azure role assignment ids: $($deploymentValues['AZDO_BASE_ROLE_ASSIGNMENT_IDS'])"
+$summaryLines += "- Workload app role assignment receipts: $($deploymentValues['AZDO_CREATED_APP_ROLE_ASSIGNMENTS'])"
+$summaryLines += "- Teams role assignment ids: $($deploymentValues['TEAMS_READER_ROLE_ASSIGNMENT_IDS'])"
+$summaryLines += "- Azure role assignment ids: $($deploymentValues['AZURE_ROLE_ASSIGNMENT_IDS'])"
 $summaryLines += ''
 $summaryLines += '## Validation Results'
 $summaryLines += "- Initial pipeline run status: $($validationResult.FinalResult)"

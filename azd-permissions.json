@@ -437,7 +437,7 @@
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         },
         {
           "path": "scripts/Invoke-MaesterAzureDevOpsRun.ps1",
@@ -463,7 +463,7 @@
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         }
       ]
     },
@@ -481,7 +481,7 @@
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         },
         {
           "path": "scripts/Invoke-MaesterAzureDevOpsRun.ps1",
@@ -503,7 +503,7 @@
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         },
         {
           "path": "scripts/Invoke-PipelineValidation.ps1",
@@ -525,7 +525,7 @@
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         },
         {
           "path": "scripts/Run-AzdPreDown.ps1",
@@ -551,7 +551,7 @@
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         },
         {
           "path": "scripts/Invoke-PipelineValidation.ps1",
@@ -577,7 +577,7 @@
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         },
         {
           "path": "scripts/Run-AzdPreDown.ps1",
@@ -599,7 +599,7 @@
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         },
         {
           "path": "scripts/Run-AzdPreDown.ps1",
@@ -621,7 +621,7 @@
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         }
       ]
     },
@@ -639,7 +639,7 @@
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         }
       ]
     },
@@ -657,7 +657,7 @@
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         }
       ]
     },
@@ -675,7 +675,7 @@
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         }
       ]
     },
@@ -693,7 +693,7 @@
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         }
       ]
     },
@@ -711,7 +711,7 @@
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "52b34f6dadb515547255512c0f8bf4f7ed3cf2a8fd7d987cd6327780b8256b96"
+          "sha256": "4e98a73b5ca3b9f5c0f5179a99f1c5cc381f1b5e694a7a279363fd6e4f9c5c62"
         },
         {
           "path": "scripts/Run-AzdPreDown.ps1",
