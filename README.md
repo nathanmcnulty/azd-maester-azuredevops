@@ -15,6 +15,8 @@ After `azd init -t nathanmcnulty/azd-maester-azuredevops`, run from the template
 
 `azd up`
 
+For offline repository checks, see [the development validation guide](docs/development.md).
+
 ## Versioning and shared components
 
 This template uses the stable Maester module `2.2.0`. Shared azd hooks,
