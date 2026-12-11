@@ -84,6 +84,8 @@ Describe 'Approved Azure DevOps package selection' -Skip:(-not $IsLinux) {
       }
       $Uri | Should -Match '^https://fixturestorage\.blob\.core\.windows\.net/archive/maester-custom-[0-9a-f]{64}-[0-9a-f]{32}\.html\.gz$'
       $Headers['If-None-Match'] | Should -Be '*'
+      $sentAt = [datetimeoffset]::ParseExact($Headers['x-ms-date'], 'R', [Globalization.CultureInfo]::InvariantCulture)
+      [math]::Abs(([datetimeoffset]::UtcNow - $sentAt).TotalSeconds) | Should -BeLessThan 30
       $Headers['x-ms-meta-manifestsha256'] | Should -Be ('a' * 64)
       $Headers['x-ms-meta-archivesha256'] | Should -Be ('b' * 64)
       $Headers['x-ms-meta-sourcerevision'] | Should -Be ('c' * 40)
