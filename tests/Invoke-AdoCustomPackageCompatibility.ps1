@@ -71,7 +71,7 @@ Describe 'Inert reviewed package' {
     SkipGraphConnect = $true
     PesterConfiguration = [PesterConfiguration]@{ TestRegistry = @{ Enabled = $false } }
   }
-  $privateBefore = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'maester-function-custom-*' | Sort-Object Name | ForEach-Object Name)
+  $privateBefore = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'maester-ado-custom-*' | Sort-Object Name | ForEach-Object Name)
   $assessment = Invoke-MaesterAzureDevOpsCustomAssessment $package $synthetic $options
   if ($assessment.Evidence.DiscoveredCount -ne 1 -or $assessment.Evidence.ExecutedCount -ne 1 -or
       $assessment.Evidence.Cases['CUSTOM.FIXTURE.1'] -cne 'Passed' -or
@@ -84,7 +84,7 @@ Describe 'Inert reviewed package' {
   $finding = New-MaesterCustomPackage $source (Join-Path $work 'finding') FIXTURE https://example.org/synthetic ('c' * 40) $tenant $subscription
   $options.OutputFolder = Join-Path $work 'finding-reports'
   $policyAssessment = Invoke-MaesterAzureDevOpsCustomAssessment (Read-MaesterCustomPackage $finding.Path $finding.ManifestSha256) $synthetic $options
-  if ($policyAssessment.Evidence.Cases['CUSTOM.FIXTURE.1'] -cne 'Failed' -or
+  if ($policyAssessment.Evidence.Cases['CUSTOM.FIXTURE.1'] -cne 'Failed' -or $policyAssessment.FailedCount -ne 1 -or
       -not (Test-Path -LiteralPath $policyAssessment.ReportPath -PathType Leaf)) {
     throw 'A normal policy assertion failure did not survive as a reported finding.'
   }
@@ -111,7 +111,7 @@ Describe 'Inert reviewed package' {
   if ($nonterminatingFailure -cne 'custom.assessmentExecutionFailed') {
     throw "Nonterminating test error escaped rejection: $nonterminatingFailure"
   }
-  $privateAfter = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'maester-function-custom-*' | Sort-Object Name | ForEach-Object Name)
+  $privateAfter = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'maester-ado-custom-*' | Sort-Object Name | ForEach-Object Name)
   if (($privateBefore -join ',') -cne ($privateAfter -join ',') -or $global:AdoCustomTransportAttempts -ne 0) {
     throw 'Offline transport or private staging cleanup failed.'
   }

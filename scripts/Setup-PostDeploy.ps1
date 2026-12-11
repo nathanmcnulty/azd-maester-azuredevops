@@ -1548,6 +1548,7 @@ $pipelineRepoPath = $pipelineRepoPath.TrimStart('/')
 
 $templateContent = Get-Content -Path $pipelineTemplatePath -Raw
 $runnerScriptContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Invoke-MaesterAzureDevOpsRun.ps1') -Raw
+$customAssessmentContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Maester.CustomTests.psm1') -Raw
 $moduleInstallerContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Install-LockedModules.ps1') -Raw
 $moduleLockContent = Get-Content -Path (Join-Path -Path $projectRoot -ChildPath 'runtime-packages.lock.json') -Raw
 
@@ -1560,6 +1561,7 @@ $replacementMap = @{
   '__INCLUDE_AZURE__' = ([bool]$IncludeAzure).ToString().ToLower()
   '__INCLUDE_WEB_APP__' = ([bool]$includeWebApp).ToString().ToLower()
   '__STORAGE_ACCOUNT_NAME__' = $storageResource.name
+  '__STORAGE_ACCOUNT_RESOURCE_ID__' = $storageResource.id
   '__WEB_APP_NAME__' = $(if ($webAppResource) { $webAppResource.name } else { '' })
   '__WEB_APP_RESOURCE_GROUP__' = $(if ($webAppResource) { $ResourceGroupName } else { '' })
   '__TENANT_ID__' = $TenantId
@@ -1582,6 +1584,10 @@ $pipelineFiles = @(
   [pscustomobject]@{
     Path = 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'
     Content = $runnerScriptContent
+  },
+  [pscustomobject]@{
+    Path = 'scripts/Maester.CustomTests.psm1'
+    Content = $customAssessmentContent
   },
   [pscustomobject]@{
     Path = 'scripts/Install-LockedModules.ps1'

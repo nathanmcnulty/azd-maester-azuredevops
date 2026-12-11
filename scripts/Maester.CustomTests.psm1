@@ -429,7 +429,7 @@ function Assert-AzureDevOpsCustomAssessment {
   $report = Get-Item -LiteralPath $result.OutputFiles.OutputHtmlFile -ErrorAction Stop
   if ($report.PSIsContainer -or $report.Length -le 0 -or
       $report.Directory.FullName -cne [IO.Path]::GetFullPath($OutputFolder)) { throw 'custom.reportInvalid' }
-  $report.FullName
+  [pscustomobject]@{ Path = $report.FullName; FailedCount = @($tests | Where-Object Result -CEQ 'Failed').Count }
 }
 
 function Invoke-MaesterAzureDevOpsCustomAssessment {
@@ -444,7 +444,7 @@ function Invoke-MaesterAzureDevOpsCustomAssessment {
   if ($InvokeParameters['MailRecipient'] -or $InvokeParameters['TeamId'] -or $InvokeParameters['TeamChannelWebhookUri']) {
     throw 'custom.upstreamNotificationsNotAllowed'
   }
-  $workspace = [IO.Directory]::CreateTempSubdirectory('maester-function-custom-').FullName
+  $workspace = [IO.Directory]::CreateTempSubdirectory('maester-ado-custom-').FullName
   try {
     $testsPath = Join-Path $workspace 'tests'
     $builtInInventory = Get-CustomCompositeInventory $BuiltInTestsPath
@@ -467,7 +467,8 @@ function Invoke-MaesterAzureDevOpsCustomAssessment {
     }
     $report = Assert-AzureDevOpsCustomAssessment $output $junit $parameters.OutputFolder
     [pscustomobject]@{
-      ReportPath = $report
+      ReportPath = $report.Path
+      FailedCount = $report.FailedCount
       Evidence = Get-MaesterCustomEvidence $Package $output $testsPath
     }
   } finally { [IO.Directory]::Delete($workspace, $true) }

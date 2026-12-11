@@ -34,7 +34,9 @@ param(
   [string]$MailRecipient = '',
 
   [Parameter(Mandatory = $false)]
-  [string]$FailOnTestFailures = 'false'
+  [string]$FailOnTestFailures = 'false',
+
+  [switch]$EnableCustomTests
 )
 
 Set-StrictMode -Version Latest
@@ -213,11 +215,86 @@ function Get-NUnitFailureCount {
   throw "Maester NUnit result file has no recognized failure count: $Path"
 }
 
+function Get-ApprovedAdoCustomPackage {
+  param([string]$RepoRoot, [string]$TenantId, [string]$SubscriptionId, [string]$StorageAccountName, [switch]$Enabled)
+  if (-not $Enabled) { return }
+  if ($env:BUILD_REASON -cne 'Manual' -or -not $IsLinux -or $PSVersionTable.PSVersion -lt [version]'7.6') {
+    throw 'Approved custom tests require a manual run on Linux with PowerShell 7.6 or newer.'
+  }
+  if ($env:MAESTER_APPROVED_CHECKOUT -cnotmatch '^[a-f0-9]{40}\z' -or
+      $env:MAESTER_APPROVED_MANIFEST -cnotmatch '^[a-f0-9]{64}\z') {
+    throw 'Approved custom tests require a reviewed checkout revision and manifest SHA-256.'
+  }
+  $checkedOut = & git -C $RepoRoot rev-parse HEAD
+  if ($LASTEXITCODE -ne 0 -or $checkedOut -cne $env:BUILD_SOURCEVERSION -or $checkedOut -cne $env:MAESTER_APPROVED_CHECKOUT) {
+    throw 'The checkout does not match the approved pipeline revision.'
+  }
+  $trackedChanges = & git -C $RepoRoot status --porcelain -- _maester-custom
+  if ($LASTEXITCODE -ne 0 -or $trackedChanges) { throw 'Approved package files must be clean checkout content.' }
+  $trackedPackage = @(& git -C $RepoRoot ls-files -- _maester-custom)
+  if ($LASTEXITCODE -ne 0 -or $trackedPackage.Count -ne 2 -or
+      '_maester-custom/manifest.json' -cnotin $trackedPackage -or '_maester-custom/package.zip' -cnotin $trackedPackage) {
+    throw 'The checkout must contain the exact two approved package files.'
+  }
+  if ($StorageAccountName -cnotmatch '^[a-z0-9]{3,24}\z') { throw 'Approved custom tests require the configured private archive.' }
+  Import-Module (Join-Path $RepoRoot 'scripts/Maester.CustomTests.psm1') -Force
+  $package = Read-MaesterCustomPackage (Join-Path $RepoRoot '_maester-custom') $env:MAESTER_APPROVED_MANIFEST
+  Assert-MaesterCustomTarget $package $TenantId $TenantId $SubscriptionId
+  return $package
+}
+
+function Assert-ApprovedAdoArmSubscription {
+  param([string]$ArmToken, [string]$TenantId, [string]$SubscriptionId)
+  $subscription = Invoke-RestMethod -Method Get -Uri "https://management.azure.com/subscriptions/${SubscriptionId}?api-version=2022-12-01" `
+    -Headers @{ Authorization = "Bearer $ArmToken" }
+  if (-not $subscription -or -not $subscription.subscriptionId -or -not $subscription.tenantId -or
+      $subscription.subscriptionId -ne $SubscriptionId -or $subscription.tenantId -ne $TenantId -or $subscription.state -cne 'Enabled') {
+    throw 'The approved assessment requires the exact enabled subscription and tenant.'
+  }
+}
+
+function Publish-ApprovedAdoCustomReport {
+  param($Assessment, [string]$PrivateOutput, [string]$TenantId, [string]$SubscriptionId, [string]$StorageAccountName)
+  $blobName = "maester-custom-$($assessment.Evidence.ManifestSha256)-$([guid]::NewGuid().ToString('N')).html.gz"
+  $gzip = Join-Path $privateOutput $blobName
+  Compress-FileToGzip -InputFilePath $assessment.ReportPath -OutputFilePath $gzip
+
+  $armToken = Get-AzAccessTokenPlainText -ResourceUrl 'https://management.azure.com/' -Tenant $TenantId
+  $storageToken = Get-AzAccessTokenPlainText -ResourceUrl 'https://storage.azure.com/' -Tenant $TenantId
+  Assert-ApprovedAdoArmSubscription -ArmToken $armToken -TenantId $TenantId -SubscriptionId $SubscriptionId
+  $configuredArchive = $env:MAESTER_APPROVED_ARCHIVE_ID
+  $safeSubscription = [regex]::Escape($SubscriptionId)
+  $safeName = [regex]::Escape($StorageAccountName)
+  if ($configuredArchive -inotmatch "^/subscriptions/$safeSubscription/resourceGroups/[a-z0-9_.()-]+/providers/Microsoft.Storage/storageAccounts/$safeName\z") {
+    throw 'The approved report archive requires an exact deployed storage account resource ID.'
+  }
+  $storage = Invoke-RestMethod -Method Get -Uri "https://management.azure.com${configuredArchive}?api-version=2023-05-01" `
+    -Headers @{ Authorization = "Bearer $armToken" }
+  if ($storage.id -ne $configuredArchive -or $storage.properties.allowBlobPublicAccess -isnot [bool] -or
+      $storage.properties.allowBlobPublicAccess) {
+    throw 'The approved report archive is not the expected private storage account.'
+  }
+  $blobHeaders = @{
+    'Authorization' = "Bearer $storageToken"
+    'x-ms-version' = '2021-12-02'
+    'x-ms-blob-type' = 'BlockBlob'
+    'x-ms-blob-content-encoding' = 'gzip'
+    'If-None-Match' = '*'
+    'x-ms-meta-manifestsha256' = $assessment.Evidence.ManifestSha256
+    'x-ms-meta-archivesha256' = $assessment.Evidence.ArchiveSha256
+    'x-ms-meta-sourcerevision' = $assessment.Evidence.SourceRevision
+  }
+  Invoke-RestMethod -Method Put -Uri "https://$StorageAccountName.blob.core.windows.net/archive/$blobName" `
+    -Headers $blobHeaders -InFile $gzip -ContentType 'application/gzip' | Out-Null
+}
+
 $includeExchangeBool = ConvertTo-Bool -Value $IncludeExchange
 $includeTeamsBool = ConvertTo-Bool -Value $IncludeTeams
 $includeWebAppBool = ConvertTo-Bool -Value $IncludeWebApp
 $failOnTestFailuresBool = ConvertTo-Bool -Value $FailOnTestFailures
 
+$customPackage = Get-ApprovedAdoCustomPackage -RepoRoot (Split-Path $PSScriptRoot -Parent) -TenantId $TenantId `
+  -SubscriptionId $SubscriptionId -StorageAccountName $StorageAccountName -Enabled:$EnableCustomTests
 Write-Host 'Installing hash-verified PowerShell modules...'
 $lockPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'runtime-packages.lock.json'
 $lock = Get-Content -LiteralPath $lockPath -Raw -ErrorAction Stop | ConvertFrom-Json
@@ -230,7 +307,13 @@ $env:PSModulePath = "$moduleRoot$([IO.Path]::PathSeparator)$env:PSModulePath"
 
 foreach ($name in @('PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Az.Storage', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')) {
   if (-not $versions.ContainsKey($name)) { throw "Runtime package lock is missing '$name'." }
-  Import-Module $name -RequiredVersion $versions[$name] -Force -ErrorAction Stop
+  if ($EnableCustomTests) {
+    $lockedManifest = Join-Path $moduleRoot "$name/$($versions[$name])/$name.psd1"
+    Import-Module $lockedManifest -Force -ErrorAction Stop
+  }
+  else {
+    Import-Module $name -RequiredVersion $versions[$name] -Force -ErrorAction Stop
+  }
 }
 if ($includeExchangeBool) {
   Import-Module ExchangeOnlineManagement -RequiredVersion $versions['ExchangeOnlineManagement'] -Force -ErrorAction Stop
@@ -238,7 +321,7 @@ if ($includeExchangeBool) {
 if ($includeTeamsBool) {
   Import-Module MicrosoftTeams -RequiredVersion $versions['MicrosoftTeams'] -Force -ErrorAction Stop
 }
-if ($includeWebAppBool) {
+if ($includeWebAppBool -and -not $EnableCustomTests) {
   Import-Module Az.Websites -RequiredVersion $versions['Az.Websites'] -Force -ErrorAction Stop
 }
 
@@ -259,7 +342,7 @@ Connect-AzAccount -ServicePrincipal -ApplicationId $env:servicePrincipalId -Tena
   -FederatedToken $env:idToken -Subscription $serviceSubscriptionId -ErrorAction Stop | Out-Null
 
 $azCtx = Get-AzContext -ErrorAction SilentlyContinue
-if ($azCtx -and $azCtx.Subscription) {
+if (-not $EnableCustomTests -and $azCtx -and $azCtx.Subscription) {
   Update-AzConfig -DefaultSubscriptionForLogin $azCtx.Subscription.Id -WarningAction SilentlyContinue | Out-Null
 }
 
@@ -267,6 +350,13 @@ Write-Host 'Acquiring Microsoft Graph token and connecting...'
 $graphAccessToken = Get-AzAccessTokenPlainText -ResourceUrl 'https://graph.microsoft.com' -Tenant $TenantId
 $graphSecureToken = ConvertTo-SecureString -String $graphAccessToken -AsPlainText -Force
 Connect-MgGraph -AccessToken $graphSecureToken -NoWelcome
+if ($EnableCustomTests) {
+  $graphContext = Get-MgContext
+  Assert-MaesterCustomTarget $customPackage $graphContext.TenantId $azCtx.Tenant.Id $azCtx.Subscription.Id
+  if ($graphContext.ClientId -ne $ClientId -or $azCtx.Account.Id -ne $ClientId) {
+    throw 'The authenticated Graph and Azure workload identities do not match the selected application.'
+  }
+}
 
 if ($includeExchangeBool) {
   Write-Host 'Connecting to Exchange Online with workload identity token...'
@@ -446,15 +536,15 @@ if ($includeTeamsBool) {
   }
 }
 
-$workingDirectory = Get-Location
-$outputFolder = Join-Path -Path $workingDirectory -ChildPath 'test-results'
-if (-not (Test-Path -Path $outputFolder)) {
-  New-Item -Path $outputFolder -ItemType Directory -Force | Out-Null
+$maesterModule = if ($EnableCustomTests) { (Get-Command Invoke-Maester -ErrorAction Stop).Module }
+else {
+  Get-Module -Name Maester -ListAvailable |
+    Where-Object { $_.Version -eq [version]'2.2.0' } |
+    Select-Object -First 1
 }
-
-$maesterModule = Get-Module -Name Maester -ListAvailable |
-  Where-Object { $_.Version -eq [version]'2.2.0' } |
-  Select-Object -First 1
+if ($EnableCustomTests -and $maesterModule.ModuleBase -cne (Join-Path $moduleRoot 'Maester/2.2.0')) {
+  throw 'The approved assessment did not select the locked Maester module.'
+}
 if (-not $maesterModule) {
   throw 'Maester module version 2.2.0 was not found after installation.'
 }
@@ -483,6 +573,35 @@ if (-not $testsRoot) {
 
 Write-Host "Using embedded Maester 2.2.0 tests from '$testsRoot'."
 
+if ($EnableCustomTests) {
+  $armToken = Get-AzAccessTokenPlainText -ResourceUrl 'https://management.azure.com/' -Tenant $TenantId
+  Assert-ApprovedAdoArmSubscription -ArmToken $armToken -TenantId $TenantId -SubscriptionId $SubscriptionId
+  $privateOutput = [IO.Directory]::CreateTempSubdirectory('maester-ado-custom-report-').FullName
+  try {
+    $config = New-PesterConfiguration
+    $config.TestRegistry.Enabled = $false
+    $assessment = Invoke-MaesterAzureDevOpsCustomAssessment -Package $customPackage -BuiltInTestsPath $testsRoot -InvokeParameters @{
+      Path = $testsRoot
+      OutputFolder = $privateOutput
+      PesterConfiguration = $config
+      NonInteractive = $true
+      SkipGraphConnect = $true
+    }
+    Publish-ApprovedAdoCustomReport -Assessment $assessment -PrivateOutput $privateOutput -TenantId $TenantId `
+      -SubscriptionId $SubscriptionId -StorageAccountName $StorageAccountName
+    $failed = @($assessment.Evidence.Cases.Values | Where-Object { $_ -ceq 'Failed' }).Count
+    Write-Host "Approved custom assessment archived. Manifest SHA-256: $($assessment.Evidence.ManifestSha256). Cases executed: $($assessment.Evidence.ExecutedCount). Custom findings: $failed."
+    if ($assessment.FailedCount -gt 0 -and $failOnTestFailuresBool) { throw 'Approved custom assessment reported findings.' }
+  }
+  finally { [IO.Directory]::Delete($privateOutput, $true) }
+  return
+}
+
+$workingDirectory = Get-Location
+$outputFolder = Join-Path -Path $workingDirectory -ChildPath 'test-results'
+if (-not (Test-Path -Path $outputFolder)) {
+  New-Item -Path $outputFolder -ItemType Directory -Force | Out-Null
+}
 $resultsXmlPath = Join-Path -Path $outputFolder -ChildPath 'test-results.xml'
 $latestHtmlPath = Join-Path -Path $outputFolder -ChildPath 'latest.html'
 
