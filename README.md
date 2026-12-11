@@ -17,6 +17,37 @@ After `azd init -t nathanmcnulty/azd-maester-azuredevops`, run from the template
 
 For offline repository checks, see [the development validation guide](docs/development.md).
 
+## Troubleshoot sign-in before provisioning
+
+The Azure Developer CLI (`azd`) and Azure CLI (`az`) keep separate sign-in sessions.
+`azd` runs provisioning; the preprovision hook uses `az` to request an Azure
+DevOps token for the selected subscription. Signing into one CLI does not
+refresh the other session.
+
+Check both from the shell where you will run `azd up`. Set `$environmentName`
+to the existing azd environment and `$tenantId` to its intended tenant ID.
+
+```powershell
+$subscriptionId = azd env get-value AZURE_SUBSCRIPTION_ID --environment $environmentName
+azd auth login --check-status
+az account show --subscription $subscriptionId --query '{subscription:id,tenant:tenantId,state:state}' --output json
+```
+
+Confirm the subscription ID, tenant ID and `Enabled` state before retrying.
+If a session expired or used another tenant, refresh the affected CLI with its
+normal interactive sign-in and complete your organization's MFA prompts.
+
+```powershell
+azd auth login --tenant-id $tenantId
+az login --tenant $tenantId
+```
+
+If Azure sign-in succeeds but the project preflight still returns `TF400813`,
+`401` or `403`, verify that the signed-in operator can open the selected Azure
+DevOps organization and project. Project membership and permission to create
+or push to a repository are separate from Azure subscription access. Share the
+failing step and status, keeping access tokens and account details private.
+
 ## Versioning and shared components
 
 This template uses the stable Maester module `2.2.0`. Shared azd hooks,
