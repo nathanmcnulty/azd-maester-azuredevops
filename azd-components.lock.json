@@ -15,7 +15,7 @@
         {
           "source": "components/powershell/maester-azd-hooks/Grant-MaesterGraphPermissions.ps1",
           "target": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "c15f59ad9a997278332cba8a80cf4f28c12b7321cf2f95144bd80510c43b9279"
+          "sha256": "d6ed29f6082a80aa10da1ad819178b7ee7e810bc2262ebe28dcabcb19852fc18"
         },
         {
           "source": "components/powershell/maester-azd-hooks/Maester-Helpers.psm1",
@@ -25,7 +25,7 @@
         {
           "source": "components/powershell/maester-azd-hooks/Maester-PreDownCleanup.psm1",
           "target": "scripts/vendor/Azd.MaesterHooks/Maester-PreDownCleanup.psm1",
-          "sha256": "bb69e44d2cdbc21ed468dc58490825002d4b8bf00b2e2296a28a5673f5f2d4b4"
+          "sha256": "d29f0a9a1b9e2b51e25705c5edcf4a6a53a0c5341ff9fd40944977ec5f4dba4a"
         },
         {
           "source": "components/powershell/maester-azd-hooks/Maester-PreProvision.psm1",

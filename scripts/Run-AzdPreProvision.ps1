@@ -72,6 +72,10 @@ function Invoke-AzureDevOpsPreflight {
   if ($projectStatus -ge 400 -or -not $project.id) {
     throw "Azure DevOps project '$projectName' was not accessible in organization '$organization'. HTTP $projectStatus"
   }
+  $projectVisibility = if ($project.PSObject.Properties['visibility']) { [string]$project.visibility } else { '' }
+  if ($projectVisibility -ine 'private') {
+    throw "Azure DevOps project '$projectName' has visibility '$projectVisibility'. Maester assessment reports and artifacts must only be published to a private Azure DevOps project."
+  }
 
   $repositoriesUri = "https://dev.azure.com/$organization/$($projectEncoded)/_apis/git/repositories?api-version=7.1-preview.1"
   $repositoriesStatus = 0

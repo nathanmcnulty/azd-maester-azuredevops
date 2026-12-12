@@ -124,7 +124,7 @@ function Remove-TrackedAzureRoleAssignments {
   }
 }
 
-function Remove-TrackedExchangeAppRoleAssignments {
+function Remove-TrackedAppRoleAssignments {
   param(
     [Parameter(Mandatory = $false)]
     [string]$SubscriptionId,
@@ -142,7 +142,7 @@ function Remove-TrackedExchangeAppRoleAssignments {
   }
 
   $SubscriptionId = Resolve-TargetSubscriptionId -SubscriptionId $SubscriptionId
-  Write-Host 'Removing Exchange appRoleAssignments created by this environment...'
+  Write-Host 'Removing appRoleAssignments created by this environment...'
   $graphToken = az account get-access-token --subscription $SubscriptionId --resource https://graph.microsoft.com/ --query accessToken -o tsv 2>$null
   $graphHeaders = @{ Authorization = "Bearer $graphToken" }
   foreach ($assignmentId in @($AssignmentIds)) {
@@ -154,7 +154,7 @@ function Remove-TrackedExchangeAppRoleAssignments {
       Invoke-RestMethod -Method DELETE -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalObjectId/appRoleAssignments/$assignmentId" -Headers $graphHeaders | Out-Null
     }
     catch {
-      Write-Warning "Failed to remove Exchange appRoleAssignment id '$assignmentId'."
+      Write-Warning "Failed to remove appRoleAssignment id '$assignmentId'."
     }
   }
 }
@@ -165,15 +165,19 @@ function Remove-ExchangeRbacAssignments {
     [string]$SubscriptionId,
 
     [Parameter(Mandatory = $false)]
-    [string]$RoleAssigneeDisplayName
+    [string]$RoleAssigneeDisplayName,
+    [string[]]$AssignmentIds = @(),
+    [string[]]$MappingIds = @()
   )
 
-  if ([string]::IsNullOrWhiteSpace($RoleAssigneeDisplayName)) {
+  $exactIdsOnly = $PSBoundParameters.ContainsKey('AssignmentIds') -or $PSBoundParameters.ContainsKey('MappingIds')
+  if (($exactIdsOnly -and ($AssignmentIds.Count + $MappingIds.Count) -eq 0) -or
+      (-not $exactIdsOnly -and [string]::IsNullOrWhiteSpace($RoleAssigneeDisplayName))) {
     return
   }
 
   $SubscriptionId = Resolve-TargetSubscriptionId -SubscriptionId $SubscriptionId
-  Write-Host "Attempting Exchange RBAC cleanup for '$RoleAssigneeDisplayName' (best-effort)..."
+  Write-Host 'Attempting Exchange RBAC cleanup (best-effort)...'
   try {
     if (-not (Test-ModuleAvailable -ModuleName 'ExchangeOnlineManagement')) {
       Write-Warning 'ExchangeOnlineManagement module is not available. Skipping Exchange RBAC cleanup.'
@@ -210,6 +214,35 @@ function Remove-ExchangeRbacAssignments {
     }
     else {
       Connect-ExchangeOnline -ShowBanner:$false -DisableWAM:$true | Out-Null
+    }
+
+    if ($exactIdsOnly) {
+      foreach ($assignmentId in $AssignmentIds) {
+        try {
+          Remove-ManagementRoleAssignment -Identity $assignmentId -Confirm:$false -ErrorAction Stop
+        }
+        catch {
+          Write-Warning "Could not remove Exchange role assignment '$assignmentId'. $($_.Exception.Message)"
+        }
+      }
+
+      foreach ($mappingId in $MappingIds) {
+        try {
+          # Get-ServicePrincipal can return all entries for an unknown identity.
+          $mapping = @(Get-ServicePrincipal -Identity $mappingId -ErrorAction Stop | Where-Object { $_.Guid -eq $mappingId })
+          if ($mapping.Count -ne 1) { continue }
+          $remainingAssignments = @(Get-ManagementRoleAssignment -RoleAssignee $mapping[0].ObjectId -ErrorAction Stop)
+          if ($remainingAssignments.Count -gt 0) {
+            Write-Warning "Preserving Exchange service principal mapping '$mappingId' because it still has role assignments."
+            continue
+          }
+          Remove-ServicePrincipal -Identity $mappingId -Confirm:$false -ErrorAction Stop
+        }
+        catch {
+          Write-Warning "Could not remove Exchange service principal mapping '$mappingId'. $($_.Exception.Message)"
+        }
+      }
+      return
     }
 
     try {
@@ -262,7 +295,7 @@ function Invoke-MaesterStandardPreDownCleanup {
 
   Remove-TrackedDirectoryRoleAssignments -SubscriptionId $subscriptionId -AssignmentIds $teamsRoleAssignmentIds
   Remove-TrackedAzureRoleAssignments -SubscriptionId $subscriptionId -RoleAssignmentIds $azureRoleAssignmentIds
-  Remove-TrackedExchangeAppRoleAssignments -SubscriptionId $subscriptionId -PrincipalObjectId $miPrincipalId -AssignmentIds $exoAppRoleAssignmentIds
+  Remove-TrackedAppRoleAssignments -SubscriptionId $subscriptionId -PrincipalObjectId $miPrincipalId -AssignmentIds $exoAppRoleAssignmentIds
   Remove-ExchangeRbacAssignments -SubscriptionId $subscriptionId -RoleAssigneeDisplayName $exoServicePrincipalDisplayName
 
   if (-not [string]::IsNullOrWhiteSpace($resourceGroupName)) {
@@ -422,13 +455,9 @@ function Remove-TrackedBaseRoleAssignments {
 
 function Invoke-MaesterAzureDevOpsPreDownCleanup {
   [CmdletBinding()]
-  param()
+  param([Parameter(Mandatory)][hashtable]$EnvironmentValues)
 
-  $envValues = Get-AzdEnvironmentValues
-  if (-not $envValues -or $envValues.Count -eq 0) {
-    Write-Warning 'Could not load azd environment values during Azure DevOps predown cleanup. Skipping.'
-    return
-  }
+  $envValues = $EnvironmentValues
 
   $resourceGroupName = Get-AzdEnvironmentValue -Values $envValues -Name 'AZURE_RESOURCE_GROUP'
   $subscriptionId = Get-AzdEnvironmentValue -Values $envValues -Name 'AZURE_SUBSCRIPTION_ID'
@@ -444,39 +473,19 @@ function Invoke-MaesterAzureDevOpsPreDownCleanup {
   $adoPipelineId = Get-AzdEnvironmentValue -Values $envValues -Name 'AZDO_PIPELINE_ID'
   $adoServiceConnectionName = Get-AzdEnvironmentValue -Values $envValues -Name 'AZDO_SERVICE_CONNECTION_NAME'
   $adoServiceConnectionId = Get-AzdEnvironmentValue -Values $envValues -Name 'AZDO_SERVICE_CONNECTION_ID'
-  $workloadAppId = Get-AzdEnvironmentValue -Values $envValues -Name 'AZDO_WORKLOAD_APP_ID'
   $workloadAppObjectId = Get-AzdEnvironmentValue -Values $envValues -Name 'AZDO_WORKLOAD_APP_OBJECT_ID'
   $workloadServicePrincipalObjectId = Get-AzdEnvironmentValue -Values $envValues -Name 'AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID'
   $easyAuthAppObjectId = Get-AzdEnvironmentValue -Values $envValues -Name 'EASY_AUTH_ENTRA_APP_OBJECT_ID'
-  $easyAuthAppClientId = Get-AzdEnvironmentValue -Values $envValues -Name 'EASY_AUTH_ENTRA_APP_CLIENT_ID'
-  $exoServicePrincipalDisplayName = Get-AzdEnvironmentValue -Values $envValues -Name 'EXO_SERVICE_PRINCIPAL_DISPLAY_NAME'
-  $workloadIdentityDisplayName = Get-AzdEnvironmentValue -Values $envValues -Name 'AZDO_WORKLOAD_IDENTITY_DISPLAY_NAME'
 
   $baseRoleAssignmentIds = @(ConvertFrom-JsonArrayOrEmpty -Json (Get-AzdEnvironmentValue -Values $envValues -Name 'AZDO_BASE_ROLE_ASSIGNMENT_IDS'))
   $teamsRoleAssignmentIds = @(ConvertFrom-JsonArrayOrEmpty -Json (Get-AzdEnvironmentValue -Values $envValues -Name 'TEAMS_READER_ROLE_ASSIGNMENT_IDS'))
   $azureRoleAssignmentIds = @(ConvertFrom-JsonArrayOrEmpty -Json (Get-AzdEnvironmentValue -Values $envValues -Name 'AZURE_ROLE_ASSIGNMENT_IDS'))
   $exoAppRoleAssignmentIds = @(ConvertFrom-JsonArrayOrEmpty -Json (Get-AzdEnvironmentValue -Values $envValues -Name 'EXO_APPROLE_ASSIGNMENT_IDS'))
 
-  if ([string]::IsNullOrWhiteSpace($exoServicePrincipalDisplayName) -and -not [string]::IsNullOrWhiteSpace($workloadIdentityDisplayName)) {
-    $exoServicePrincipalDisplayName = $workloadIdentityDisplayName
-  }
-
-  if (-not [string]::IsNullOrWhiteSpace($workloadServicePrincipalObjectId) -and @($exoAppRoleAssignmentIds).Count -eq 0) {
-    try {
-      $exchangeManageAsAppRoleId = 'dc50a0fb-09a3-484d-be87-e023b12c6440'
-      $appAssignmentsUrl = "https://graph.microsoft.com/v1.0/servicePrincipals/$workloadServicePrincipalObjectId/appRoleAssignments?`$select=id,appRoleId"
-      $graphToken = az account get-access-token --subscription $subscriptionId --resource https://graph.microsoft.com/ --query accessToken -o tsv 2>$null
-      $appAssignmentsPayload = Invoke-RestMethod -Method GET -Uri $appAssignmentsUrl -Headers @{ Authorization = "Bearer $graphToken" }
-      $resolvedAssignmentIds = @($appAssignmentsPayload.value | Where-Object { $_.appRoleId -eq $exchangeManageAsAppRoleId } | ForEach-Object { $_.id } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-      if ($resolvedAssignmentIds.Count -gt 0) {
-        $exoAppRoleAssignmentIds = @($resolvedAssignmentIds)
-        Write-Host "Resolved $($exoAppRoleAssignmentIds.Count) Exchange appRoleAssignment id(s) from Microsoft Graph for cleanup."
-      }
-    }
-    catch {
-      Write-Warning "Could not resolve Exchange appRoleAssignments for cleanup. Error: $($_.Exception.Message)"
-    }
-  }
+  $appRoleReceipts = @(ConvertFrom-JsonArrayOrEmpty -Json (Get-AzdEnvironmentValue -Values $envValues -Name 'AZDO_CREATED_APP_ROLE_ASSIGNMENTS'))
+  $easyAuthGrantIds = @(ConvertFrom-JsonArrayOrEmpty -Json (Get-AzdEnvironmentValue -Values $envValues -Name 'EASY_AUTH_CREATED_OAUTH2_GRANT_IDS') | Where-Object { $_ -match '^[A-Za-z0-9_-]+$' })
+  $exoRbacIds = @(ConvertFrom-JsonArrayOrEmpty -Json (Get-AzdEnvironmentValue -Values $envValues -Name 'EXO_CREATED_RBAC_ASSIGNMENT_IDS') | Where-Object { [guid]::TryParse($_, [ref][guid]::Empty) -and [guid]$_ -ne [guid]::Empty })
+  $exoMappingIds = @(ConvertFrom-JsonArrayOrEmpty -Json (Get-AzdEnvironmentValue -Values $envValues -Name 'EXO_CREATED_SP_MAPPING_IDS') | Where-Object { [guid]::TryParse($_, [ref][guid]::Empty) -and [guid]$_ -ne [guid]::Empty })
 
   if (-not [string]::IsNullOrWhiteSpace($subscriptionId)) {
     & az account get-access-token --subscription $subscriptionId --resource https://management.azure.com/ --output none 2>$null
@@ -490,132 +499,94 @@ function Invoke-MaesterAzureDevOpsPreDownCleanup {
   Remove-TrackedDirectoryRoleAssignments -SubscriptionId $subscriptionId -AssignmentIds $teamsRoleAssignmentIds
   Remove-TrackedAzureRoleAssignments -SubscriptionId $subscriptionId -RoleAssignmentIds $azureRoleAssignmentIds
   Remove-TrackedBaseRoleAssignments -SubscriptionId $subscriptionId -RoleAssignmentIds $baseRoleAssignmentIds
-  Remove-TrackedExchangeAppRoleAssignments -SubscriptionId $subscriptionId -PrincipalObjectId $workloadServicePrincipalObjectId -AssignmentIds $exoAppRoleAssignmentIds
+  Remove-TrackedAppRoleAssignments -SubscriptionId $subscriptionId -PrincipalObjectId $workloadServicePrincipalObjectId -AssignmentIds $exoAppRoleAssignmentIds
 
-  $exchangeIdentityCandidates = @(
-    @(
-      $exoServicePrincipalDisplayName,
-      $workloadIdentityDisplayName,
-      $workloadAppId,
-      $workloadServicePrincipalObjectId
-    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
-  )
-
-  foreach ($identity in $exchangeIdentityCandidates) {
-    Remove-ExchangeRbacAssignments -SubscriptionId $subscriptionId -RoleAssigneeDisplayName $identity
+  $appRoleAssignments = foreach ($receipt in $appRoleReceipts) {
+    $principalId, $assignmentId = $receipt -split '/', 2
+    $principalGuid = [guid]::Empty
+    if ([guid]::TryParse($principalId, [ref]$principalGuid) -and $principalGuid -ne [guid]::Empty -and $assignmentId -match '^[A-Za-z0-9_-]+$') {
+      [pscustomobject]@{ Principal = $principalGuid; Id = $assignmentId }
+    }
   }
+  foreach ($group in ($appRoleAssignments | Group-Object -Property Principal)) {
+    Remove-TrackedAppRoleAssignments -SubscriptionId $subscriptionId -PrincipalObjectId $group.Name -AssignmentIds $group.Group.Id
+  }
+  Remove-ExchangeRbacAssignments -SubscriptionId $subscriptionId -AssignmentIds $exoRbacIds -MappingIds $exoMappingIds
 
   $adoProjectEncoded = $null
   $adoProjectId = $null
   $retryAdoServiceConnectionId = $null
   $retryAdoServiceConnectionName = $null
 
-  if (-not [string]::IsNullOrWhiteSpace($adoOrganization) -and -not [string]::IsNullOrWhiteSpace($adoProject)) {
-    try {
-      $adoProjectEncoded = [System.Uri]::EscapeDataString($adoProject)
+  if ($adoOrganization -and $adoProject) {
+    $adoProjectEncoded = [System.Uri]::EscapeDataString($adoProject)
 
+    if ($adoPipelineId) {
       try {
-        $projectResponse = Invoke-AdoRest -SubscriptionId $subscriptionId -Method GET -Uri "https://dev.azure.com/$adoOrganization/_apis/projects/$($adoProjectEncoded)?api-version=7.1-preview.4"
-        if ($projectResponse -and $projectResponse.id) {
-          $adoProjectId = [string]$projectResponse.id
-        }
+        Write-Host "Removing Azure DevOps pipeline '$adoPipelineName' ($adoPipelineId)..."
+        Invoke-AdoRest -SubscriptionId $subscriptionId -Method DELETE -Uri "https://dev.azure.com/$adoOrganization/$adoProjectEncoded/_apis/build/definitions/$($adoPipelineId)?api-version=7.1" -AllowNotFound | Out-Null
       }
       catch {
-        Write-Warning "Failed to resolve Azure DevOps project id for '$adoProject'. Service connection cleanup may be incomplete. Error: $($_.Exception.Message)"
+        Write-Warning "Pipeline cleanup failed for '$adoPipelineId'. $($_.Exception.Message)"
       }
+    }
 
-      if (-not [string]::IsNullOrWhiteSpace($adoPipelineId)) {
-        Write-Host "Removing Azure DevOps pipeline '$adoPipelineName' ($adoPipelineId)..."
-        Invoke-AdoRest -SubscriptionId $subscriptionId -Method DELETE -Uri "https://dev.azure.com/$adoOrganization/$adoProjectEncoded/_apis/build/definitions/$($adoPipelineId)?api-version=7.1" | Out-Null
+    if ($adoServiceConnectionId) {
+      if ([guid]::TryParse($adoProject, [ref][guid]::Empty)) {
+        $adoProjectId = $adoProject
       }
-      elseif (-not [string]::IsNullOrWhiteSpace($adoPipelineName)) {
+      else {
         try {
-          $pipelines = Invoke-AdoRest -SubscriptionId $subscriptionId -Method GET -Uri "https://dev.azure.com/$adoOrganization/$adoProjectEncoded/_apis/pipelines?api-version=7.1-preview.1"
-          $pipeline = @($pipelines.value | Where-Object { $_.name -eq $adoPipelineName } | Select-Object -First 1)
-          if ($pipeline.Count -gt 0 -and $pipeline[0].id) {
-            Write-Host "Removing Azure DevOps pipeline '$adoPipelineName' ($($pipeline[0].id))..."
-            Invoke-AdoRest -SubscriptionId $subscriptionId -Method DELETE -Uri "https://dev.azure.com/$adoOrganization/$adoProjectEncoded/_apis/build/definitions/$($pipeline[0].id)?api-version=7.1" | Out-Null
+          $projectResponse = Invoke-AdoRest -SubscriptionId $subscriptionId -Method GET -Uri "https://dev.azure.com/$adoOrganization/_apis/projects/$($adoProjectEncoded)?api-version=7.1-preview.4"
+          if ($projectResponse -and $projectResponse.id) {
+            $adoProjectId = [string]$projectResponse.id
           }
         }
         catch {
+          Write-Warning "Failed to resolve Azure DevOps project id for '$adoProject'. $($_.Exception.Message)"
         }
       }
 
-      if (-not [string]::IsNullOrWhiteSpace($adoServiceConnectionId)) {
-        Write-Host "Removing Azure DevOps service connection '$adoServiceConnectionName' ($adoServiceConnectionId)..."
-        $removed = Remove-AdoServiceConnectionById -SubscriptionId $subscriptionId -Organization $adoOrganization -ProjectEncoded $adoProjectEncoded -ServiceConnectionId $adoServiceConnectionId -ProjectId $adoProjectId
-        if (-not $removed) {
-          Write-Warning "Failed to remove Azure DevOps service connection id '$adoServiceConnectionId'."
-          $retryAdoServiceConnectionId = $adoServiceConnectionId
-          $retryAdoServiceConnectionName = $adoServiceConnectionName
-        }
+      Write-Host "Removing Azure DevOps service connection '$adoServiceConnectionName' ($adoServiceConnectionId)..."
+      $removed = Remove-AdoServiceConnectionById -SubscriptionId $subscriptionId -Organization $adoOrganization -ProjectEncoded $adoProjectEncoded -ServiceConnectionId $adoServiceConnectionId -ProjectId $adoProjectId
+      if (-not $removed) {
+        Write-Warning "Failed to remove Azure DevOps service connection id '$adoServiceConnectionId'."
+        $retryAdoServiceConnectionId = $adoServiceConnectionId
+        $retryAdoServiceConnectionName = $adoServiceConnectionName
       }
-      elseif (-not [string]::IsNullOrWhiteSpace($adoServiceConnectionName)) {
-        try {
-          $encodedEndpointName = [System.Uri]::EscapeDataString($adoServiceConnectionName)
-          $serviceConnections = Invoke-AdoRest -SubscriptionId $subscriptionId -Method GET -Uri "https://dev.azure.com/$adoOrganization/$adoProjectEncoded/_apis/serviceendpoint/endpoints?endpointNames=$encodedEndpointName&includeFailed=true&api-version=7.1-preview.4"
-          $serviceConnection = @($serviceConnections.value | Where-Object { $_.name -eq $adoServiceConnectionName } | Select-Object -First 1)
-          if ($serviceConnection.Count -gt 0 -and $serviceConnection[0].id) {
-            Write-Host "Removing Azure DevOps service connection '$adoServiceConnectionName' ($($serviceConnection[0].id))..."
-            $removed = Remove-AdoServiceConnectionById -SubscriptionId $subscriptionId -Organization $adoOrganization -ProjectEncoded $adoProjectEncoded -ServiceConnectionId ([string]$serviceConnection[0].id) -ProjectId $adoProjectId
-            if (-not $removed) {
-              Write-Warning "Failed to remove Azure DevOps service connection '$adoServiceConnectionName' ($($serviceConnection[0].id))."
-              $retryAdoServiceConnectionId = [string]$serviceConnection[0].id
-              $retryAdoServiceConnectionName = $adoServiceConnectionName
-            }
-          }
-        }
-        catch {
-        }
-      }
+    }
 
-      if ($adoRepositoryCreated -and -not [string]::IsNullOrWhiteSpace($adoRepositoryId)) {
+    if ($adoRepositoryCreated -and $adoRepositoryId) {
+      try {
         Write-Host "Removing Azure DevOps repository '$adoRepositoryName' ($adoRepositoryId)..."
-        Invoke-AdoRest -SubscriptionId $subscriptionId -Method DELETE -Uri "https://dev.azure.com/$adoOrganization/$adoProjectEncoded/_apis/git/repositories/$($adoRepositoryId)?api-version=7.1-preview.1" | Out-Null
+        Invoke-AdoRest -SubscriptionId $subscriptionId -Method DELETE -Uri "https://dev.azure.com/$adoOrganization/$adoProjectEncoded/_apis/git/repositories/$($adoRepositoryId)?api-version=7.1-preview.1" -AllowNotFound | Out-Null
       }
-      elseif ($adoRepositoryCreated -and -not [string]::IsNullOrWhiteSpace($adoRepositoryName)) {
-        try {
-          $repos = Invoke-AdoRest -SubscriptionId $subscriptionId -Method GET -Uri "https://dev.azure.com/$adoOrganization/$adoProjectEncoded/_apis/git/repositories?api-version=7.1-preview.1"
-          $repo = @($repos.value | Where-Object { $_.name -eq $adoRepositoryName } | Select-Object -First 1)
-          if ($repo.Count -gt 0 -and $repo[0].id) {
-            Write-Host "Removing Azure DevOps repository '$adoRepositoryName' ($($repo[0].id))..."
-            Invoke-AdoRest -SubscriptionId $subscriptionId -Method DELETE -Uri "https://dev.azure.com/$adoOrganization/$adoProjectEncoded/_apis/git/repositories/$($repo[0].id)?api-version=7.1-preview.1" | Out-Null
-          }
-        }
-        catch {
-        }
-      }
-      elseif (-not [string]::IsNullOrWhiteSpace($adoRepositoryName)) {
-        Write-Host "Preserving Azure DevOps repository '$adoRepositoryName' because it was not created by this environment."
+      catch {
+        Write-Warning "Repository cleanup failed for '$adoRepositoryId'. $($_.Exception.Message)"
       }
     }
-    catch {
-      Write-Warning "Azure DevOps cleanup encountered an error. Continuing with remaining cleanup. Error: $($_.Exception.Message)"
+    elseif ($adoRepositoryName) {
+      Write-Host "Preserving Azure DevOps repository '$adoRepositoryName' because it was not created by this environment."
     }
   }
 
-  if (-not [string]::IsNullOrWhiteSpace($workloadAppObjectId)) {
-    Write-Host "Removing workload identity Entra application object '$workloadAppObjectId'..."
+  foreach ($grantId in $easyAuthGrantIds) {
     try {
       $graphToken = az account get-access-token --subscription $subscriptionId --resource https://graph.microsoft.com/ --query accessToken -o tsv 2>$null
-      Invoke-RestMethod -Method DELETE -Uri "https://graph.microsoft.com/v1.0/applications/$workloadAppObjectId" -Headers @{ Authorization = "Bearer $graphToken" } | Out-Null
+      Invoke-RestMethod -Method DELETE -Uri "https://graph.microsoft.com/v1.0/oauth2PermissionGrants/$grantId" -Headers @{ Authorization = "Bearer $graphToken" } | Out-Null
     }
     catch {
-      Write-Warning "Failed to remove Entra application object '$workloadAppObjectId'."
+      Write-Warning "Failed to remove Easy Auth consent grant '$grantId'."
     }
   }
-  elseif (-not [string]::IsNullOrWhiteSpace($workloadAppId)) {
-    Write-Host "Removing workload identity Entra application appId '$workloadAppId'..."
+  foreach ($appObjectId in @($workloadAppObjectId, $easyAuthAppObjectId) | Where-Object { $_ } | Select-Object -Unique) {
+    Write-Host "Removing Entra application object '$appObjectId'..."
     try {
       $graphToken = az account get-access-token --subscription $subscriptionId --resource https://graph.microsoft.com/ --query accessToken -o tsv 2>$null
-      $filter = [System.Uri]::EscapeDataString("appId eq '$workloadAppId'")
-      $application = (Invoke-RestMethod -Method GET -Uri "https://graph.microsoft.com/v1.0/applications?`$filter=$filter&`$select=id" -Headers @{ Authorization = "Bearer $graphToken" }).value | Select-Object -First 1
-      if ($application.id) {
-        Invoke-RestMethod -Method DELETE -Uri "https://graph.microsoft.com/v1.0/applications/$($application.id)" -Headers @{ Authorization = "Bearer $graphToken" } | Out-Null
-      }
+      Invoke-RestMethod -Method DELETE -Uri "https://graph.microsoft.com/v1.0/applications/$appObjectId" -Headers @{ Authorization = "Bearer $graphToken" } | Out-Null
     }
     catch {
-      Write-Warning "Failed to remove Entra application appId '$workloadAppId'."
+      Write-Warning "Failed to remove Entra application object '$appObjectId'."
     }
   }
 
@@ -628,14 +599,6 @@ function Invoke-MaesterAzureDevOpsPreDownCleanup {
     if (-not $removed) {
       Write-Warning "Retry failed for Azure DevOps service connection '$retryAdoServiceConnectionName' ($retryAdoServiceConnectionId)."
     }
-  }
-
-  if (-not [string]::IsNullOrWhiteSpace($resourceGroupName)) {
-    Remove-WebAppEasyAuthEntraApplications `
-      -ResourceGroupName $resourceGroupName `
-      -SubscriptionId $subscriptionId `
-      -AdditionalApplicationObjectIds @($easyAuthAppObjectId) `
-      -AdditionalClientIds @($easyAuthAppClientId)
   }
 
   Write-Host 'Azure DevOps predown cleanup completed.'

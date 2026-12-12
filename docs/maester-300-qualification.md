@@ -1,7 +1,10 @@
 # Maester 3.0.0 offline qualification for Azure DevOps
 
-Keep the deployed default at Maester **2.2.0**. This pilot runs independently
-from the pipeline, generated source, setup, and production package lock.
+This branch promotes the deployed default in `runtime-packages.lock.json` to
+Maester **3.0.0** while keeping the offline pilot and explicit Maester **2.2.0**
+rollback verification independently runnable. See
+[`docs/maester-300-lab-acceptance.md`](maester-300-lab-acceptance.md) for the
+required live-lab acceptance and rollback procedure.
 
 ## Reproduce locally
 
@@ -66,9 +69,9 @@ only against the reviewed consent baseline once that dependency is resolved.
 
 For this pilot, discard the synthetic outputs. It installs into a temporary
 directory and neither changes generated pipeline source nor changes consent.
-The rollback command verifies the main lock with the existing installer,
-imports 2.2.0 alongside the pinned Graph and Pester modules, and verifies its
-embedded Pester test discovery path.
+The rollback command verifies the independently pinned Maester 2.2.0 archive
+against its SHA-256, imports it alongside the pinned Graph and Pester modules,
+and verifies its embedded Pester test discovery path.
 
 For a future hosted candidate, capture the last accepted **generated pipeline
 repository commit** before deployment. Restore its runner, package installer,
