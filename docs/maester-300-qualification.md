@@ -69,9 +69,9 @@ only against the reviewed consent baseline once that dependency is resolved.
 
 For this pilot, discard the synthetic outputs. It installs into a temporary
 directory and neither changes generated pipeline source nor changes consent.
-The rollback command verifies the main lock with the existing installer,
-imports 2.2.0 alongside the pinned Graph and Pester modules, and verifies its
-embedded Pester test discovery path.
+The rollback command verifies the independently pinned Maester 2.2.0 archive
+against its SHA-256, imports it alongside the pinned Graph and Pester modules,
+and verifies its embedded Pester test discovery path.
 
 For a future hosted candidate, capture the last accepted **generated pipeline
 repository commit** before deployment. Restore its runner, package installer,
