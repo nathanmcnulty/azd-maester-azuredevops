@@ -170,6 +170,10 @@ Describe 'Maester 3.0.0 strict assessment evidence gate' {
     New-Item -ItemType Directory -Path $script:workDir -Force | Out-Null
     $script:junitPath = Join-Path $script:workDir 'test-results.xml'
 
+    # Only the fixture template digest is substituted; report files use the real hash.
+    Mock Get-FileHash -ModuleName Maester.AssessmentEvidence {
+      Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath -Algorithm $Algorithm
+    }
     Mock Get-FileHash -ModuleName Maester.AssessmentEvidence -ParameterFilter { $LiteralPath -like '*ReportTemplate.html' } {
       [pscustomobject]@{ Hash = '7ADAC152B617DEDE727DD268D45A887F13AAA21E410911FEBE2F09C109B05F22' }
     }
