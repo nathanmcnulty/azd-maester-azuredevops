@@ -7,6 +7,7 @@ Deploys a production-style Maester monitoring solution using Azure DevOps Pipeli
 - Entra workload identity app + federated credential automation
 - Managed identity style permissions (Graph app roles + optional Exchange/Teams/Azure)
 - Storage-backed report history (`archive`) and latest pointer (`latest/latest.html`)
+- [Approved custom tests](docs/approved-custom-tests.md) as an explicit, separately qualified manual run.
 - Optional App Service + Easy Auth portal in WebApp mode
 
 ## Quickstart (existing Azure DevOps project)
