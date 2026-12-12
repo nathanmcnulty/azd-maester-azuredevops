@@ -1,6 +1,7 @@
 # Offline repository validation
 
-Use PowerShell 7.6 or newer for repository validation. Run the same suite as
+Use PowerShell 7.6 or newer for local setup, azd hooks, repository validation
+and pipeline execution. Run the same suite as
 GitHub validation from the repository root:
 
 ```powershell
@@ -13,3 +14,8 @@ writes results to `test-results/repository.xml`. The deployed assessment has a
 separate hash-verified runtime package lock that already selects Pester 6.2.0.
 Live pipeline execution, consent, and deployment verification have separate
 acceptance gates.
+
+The generated Azure DevOps pipeline checks the agent's PowerShell version before
+the Azure CLI service connection task. Use an agent with PowerShell 7.6 or newer.
+Existing generated repositories receive this change when setup republishes
+the pipeline template and runner.
