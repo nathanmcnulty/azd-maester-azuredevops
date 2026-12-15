@@ -21,6 +21,6 @@ $config.TestResult.Enabled = $true
 $config.TestResult.OutputPath = Join-Path $resultDirectory 'repository.xml'
 $result = Invoke-Pester -Configuration $config
 if ($result.Result -ne 'Passed' -or $result.PassedCount -eq 0 -or
-    $result.InconclusiveCount -ne 0 -or $result.NotRunCount -ne 0) {
+    $result.SkippedCount -ne 0 -or $result.InconclusiveCount -ne 0 -or $result.NotRunCount -ne 0) {
     throw 'Repository validation did not complete successfully.'
 }
