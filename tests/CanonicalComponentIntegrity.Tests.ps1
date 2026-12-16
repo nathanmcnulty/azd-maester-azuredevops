@@ -7,7 +7,7 @@ Describe 'Reviewed canonical component and permission evidence' {
   It 'pins the reviewed pilot revision and validates all eight vendored hashes' {
     $hooks.version | Should -Be '1.0.0'
     $hooks.sourceRepository | Should -Be 'https://github.com/nathanmcnulty/azd-reference'
-    $hooks.sourceRevision | Should -Be 'fd26f7351f36c569067ae37edcb35d6b6cc40f29'
+    $hooks.sourceRevision | Should -Be 'c30bb99fbb89a0fa7b03c314fc52660579acf7cc'
     $hooks.files.Count | Should -Be 8
     foreach ($file in $hooks.files) {
       (Get-FileHash -LiteralPath (Join-Path $root $file.target) -Algorithm SHA256).Hash.ToLowerInvariant() | Should -Be $file.sha256

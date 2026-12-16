@@ -5,7 +5,7 @@
       "id": "maester-azd-hooks",
       "version": "1.0.0",
       "sourceRepository": "https://github.com/nathanmcnulty/azd-reference",
-      "sourceRevision": "fd26f7351f36c569067ae37edcb35d6b6cc40f29",
+      "sourceRevision": "c30bb99fbb89a0fa7b03c314fc52660579acf7cc",
       "files": [
         {
           "source": "components/powershell/maester-azd-hooks/Get-ManagedIdentityPrincipal.ps1",
