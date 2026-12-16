@@ -703,6 +703,14 @@ if ([string]::IsNullOrWhiteSpace($ScheduleCron)) {
   $ScheduleCron = '0 0 * * 0'
 }
 
+# Validate fresh ARM metadata before authentication or any target/permission writes.
+if ([string]::IsNullOrWhiteSpace($TenantId)) {
+  throw 'TenantId is required to validate the intended setup target.'
+}
+$selectedSubscription = Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId
+$SubscriptionId = $selectedSubscription.id
+$TenantId = $selectedSubscription.tenantId
+
 $existingContext = Get-AzContext -ErrorAction SilentlyContinue
 $requiresLogin = $true
 if ($existingContext -and $existingContext.Subscription -and $existingContext.Subscription.Id -eq $SubscriptionId) {
@@ -739,6 +747,12 @@ elseif ($requiresLogin) {
 }
 
 $currentContext = Get-AzContext
+if (-not $currentContext -or -not $currentContext.Subscription -or -not $currentContext.Tenant -or
+    [string]::IsNullOrWhiteSpace($currentContext.Tenant.Id) -or
+    $currentContext.Subscription.Id -ne $SubscriptionId -or
+    ($TenantId -and $currentContext.Tenant.Id -ne $TenantId)) {
+  throw 'Azure PowerShell context could not be confirmed for the selected subscription and tenant. Authenticate to the selected target and retry setup.'
+}
 if (-not $TenantId -and $currentContext -and $currentContext.Tenant) {
   $TenantId = $currentContext.Tenant.Id
 }
@@ -1173,7 +1187,7 @@ if ($IncludeExchange -and $exchangeSetupStatus -eq 'pending') {
       Write-Verbose "Could not resolve tenant initial domain: $($_.Exception.Message)"
     }
 
-    Connect-ExchangeOnlineSilent -Organization $exoOrganization
+    Connect-ExchangeOnlineSilent -Organization $exoOrganization -TenantId $TenantId
 
     $existingExchangeSp = $null
     foreach ($identityValue in @($servicePrincipal.DisplayName, $servicePrincipal.AppId, $servicePrincipal.Id)) {
@@ -1550,6 +1564,8 @@ $pipelineRepoPath = $pipelineRepoPath.TrimStart('/')
 $templateContent = Get-Content -Path $pipelineTemplatePath -Raw
 $runnerScriptContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Invoke-MaesterAzureDevOpsRun.ps1') -Raw
 $moduleInstallerContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Install-LockedModules.ps1') -Raw
+$driftInputsContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Maester.DriftInputs.psm1') -Raw
+$driftRunContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Maester.DriftRun.psm1') -Raw
 $moduleLockContent = Get-Content -Path (Join-Path -Path $projectRoot -ChildPath 'runtime-packages.lock.json') -Raw
 
 $replacementMap = @{
@@ -1587,6 +1603,14 @@ $pipelineFiles = @(
   [pscustomobject]@{
     Path = 'scripts/Install-LockedModules.ps1'
     Content = $moduleInstallerContent
+  },
+  [pscustomobject]@{
+    Path = 'scripts/Maester.DriftInputs.psm1'
+    Content = $driftInputsContent
+  },
+  [pscustomobject]@{
+    Path = 'scripts/Maester.DriftRun.psm1'
+    Content = $driftRunContent
   },
   [pscustomobject]@{
     Path = 'runtime-packages.lock.json'
