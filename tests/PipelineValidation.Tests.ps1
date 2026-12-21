@@ -113,10 +113,10 @@ Describe 'Maester assessment outcome boundary' {
   }
 
   It 'distinguishes the MT.1024 request from unrelated or empty discovery at <Site>' -ForEach @(
-    @{ Site = 'exact-401'; Expected = '*could not read the Entra recommendations*'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 3; Status = 401; Blocked = $true }
-    @{ Site = 'exact-403'; Expected = '*could not read the Entra recommendations*'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 3; Status = 403; Blocked = $true }
+    @{ Site = 'exact-401'; Expected = '*could not read the Entra recommendations*'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 13; Status = 401; Blocked = $true }
+    @{ Site = 'exact-403'; Expected = '*could not read the Entra recommendations*'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 13; Status = 403; Blocked = $true }
     @{ Site = 'empty-foreach'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 11; Status = 0; Blocked = $false }
-    @{ Site = 'foreign-file'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Other/Entra'; Line = 3; Status = 401; Blocked = $false }
+    @{ Site = 'foreign-file'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Other/Entra'; Line = 13; Status = 401; Blocked = $false }
     @{ Site = 'entitlement-403'; Expected = '*unauthorized or forbidden Graph read*'; Folder = 'Maester/Entra'; File = 'Test-MtEntitlementManagementValidResourceRoles.Tests.ps1'; Line = 3; Status = 403; Blocked = $true }
     @{ Site = 'entitlement-404'; Folder = 'Maester/Entra'; File = 'Test-MtEntitlementManagementDeletedGroups.Tests.ps1'; Line = 3; Status = 404; Blocked = $false }
     @{ Site = 'unrelated-403'; Folder = 'Maester/Entra'; File = 'Test-Unrelated.Tests.ps1'; Line = 3; Status = 403; Blocked = $false }

@@ -61,7 +61,7 @@ Describe 'Approved drift run boundary' {
         $recommendations = Join-Path $testsRoot 'Maester/Entra/Test-EntraRecommendations.Tests.ps1'
         $null = New-Item -ItemType Directory -Path (Split-Path $recommendations) -Force
         Set-Content -LiteralPath $recommendations -Value @(
-            '# Fixture', '# Exact request line follows',
+            (@('# Fixture') * 12) +
             'throw [Net.Http.HttpRequestException]::new("Synthetic request denial", $null, [Net.HttpStatusCode]::Unauthorized)'
         )
         $maesterInvokeParameters = @{}
