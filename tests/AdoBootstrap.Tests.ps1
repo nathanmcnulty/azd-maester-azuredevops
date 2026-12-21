@@ -336,6 +336,35 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
       $records[1].exactIds.Count | Should -Be 0
     }
   }
+  It 'stops after a contradictory repository create response and retains its exact receipt: <_>' -ForEach @('name','project','name array','project array') {
+    InModuleScope Maester-AdoBootstrap -Parameters @{ field = $_ } {
+      $plan = Get-MaesterAdoBootstrapPlan -Parameters $parameters
+      Mock Invoke-MaesterAdoRequest {
+        $response = $repo | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        switch ($field) {
+          name { $response.name = 'different-repository' }
+          project { $response.project.id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }
+          'name array' { $response.name = @($repo.name) }
+          'project array' { $response.project.id = @($repo.project.id) }
+        }
+        $state.writes.Add([pscustomobject]@{ method = $Method; uri = $Uri; body = $Body })
+        return $response
+      } -ParameterFilter { $Method -ceq 'POST' -and $Uri -like '*/git/repositories?*' }
+      {
+        Invoke-MaesterAdoBootstrapPlan -Parameters $parameters -ApprovedPlanHash $plan.planHash -OwnershipSession $global:MaesterBootstrapTestSession
+      } | Should -Throw '*Repository creation returned a name or project outside the approved target*'
+      $state.writes | Should -HaveCount 1
+      $records = @((Get-MaesterOwnershipJournal -Session $global:MaesterBootstrapTestSession).records)
+      $records | Should -HaveCount 1
+      $records[0].kind | Should -BeExactly 'AdoRepository'
+      $records[0].exactIds.repositoryId | Should -BeExactly $repo.id
+      $records[0].state | Should -BeExactly 'conflict'
+      {
+        Invoke-MaesterAdoBootstrapPlan -Parameters $parameters -ApprovedPlanHash $plan.planHash -OwnershipSession $global:MaesterBootstrapTestSession
+      } | Should -Throw '*earlier ownership operation has an unresolved outcome or conflict*'
+      $state.writes | Should -HaveCount 1
+    }
+  }
   It 'retains exact app IDs but stops on creation-response configuration drift: <_>' -ForEach @('redirectUris','identifierUris','groupMembershipClaims','enableIdTokenIssuance','enableAccessTokenIssuance','signInAudience') {
     InModuleScope Maester-AdoBootstrap -Parameters @{ field = $_ } {
       $plan = Get-MaesterAdoBootstrapPlan -Parameters $parameters
