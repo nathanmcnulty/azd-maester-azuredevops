@@ -10,6 +10,18 @@ param(
   [Parameter(Mandatory = $true)]
   [string]$PipelineName,
 
+  [ValidateRange(1, [int]::MaxValue)]
+  [int]$PipelineId,
+
+  [ValidateRange(1, [int]::MaxValue)]
+  [int]$PipelineRevision,
+
+  [guid]$ProjectId,
+
+  [guid]$RepositoryId,
+
+  [string]$PipelineYamlPath,
+
   [Parameter(Mandatory = $false)]
   [string]$Branch = 'main',
 
@@ -163,13 +175,31 @@ if ($SubscriptionId -and [string]::IsNullOrWhiteSpace($devOpsToken)) {
 $devOpsToken = Get-AzureDevOpsAccessToken -SubscriptionId $SubscriptionId -TenantId $TenantId
 Connect-ADOPS -Organization $AdoOrganization -OAuthToken $devOpsToken -SkipVerification | Out-Null
 
-$pipeline = Get-ADOPSPipeline -Project $AdoProject -Name $PipelineName -Organization $AdoOrganization
-if (-not $pipeline) {
-  throw "Pipeline '$PipelineName' was not found in project '$AdoProject'."
+$hasDefinitionTarget = $PSBoundParameters.ContainsKey('PipelineId') -or $PSBoundParameters.ContainsKey('PipelineRevision') -or $PSBoundParameters.ContainsKey('ProjectId') -or
+  $PSBoundParameters.ContainsKey('RepositoryId') -or $PSBoundParameters.ContainsKey('PipelineYamlPath')
+if ($hasDefinitionTarget) {
+  if ($PipelineId -le 0 -or $PipelineRevision -le 0 -or -not $ProjectId -or -not $RepositoryId -or $ProjectId -eq [guid]::Empty -or $RepositoryId -eq [guid]::Empty -or
+      [string]::IsNullOrWhiteSpace($PipelineYamlPath)) {
+    throw 'PipelineId, PipelineRevision, ProjectId, RepositoryId, and PipelineYamlPath are all required for exact validation.'
+  }
+  $base = "https://dev.azure.com/$AdoOrganization/$ProjectId/_apis"
+  $definition = Invoke-ADOPSRestMethod -Method GET -Uri "$base/build/definitions/$($PipelineId)?api-version=7.1"
+  $refName = if ($Branch.StartsWith('refs/heads/')) { $Branch } else { "refs/heads/$Branch" }
+  Assert-MaesterPipelineDefinition -Definition $definition -PipelineId $PipelineId -PipelineName $PipelineName -ProjectId $ProjectId -RepositoryId $RepositoryId -YamlPath $PipelineYamlPath -Branch $refName
+  if ($definition.revision -ne $PipelineRevision) {
+    throw "Pipeline $PipelineId revision changed before queueing."
+  }
+  $runBody = @{ resources = @{ repositories = @{ self = @{ refName = $refName } } } } | ConvertTo-Json -Depth 6
+  $run = Invoke-ADOPSRestMethod -Method POST -Uri "$base/pipelines/$PipelineId/runs?pipelineVersion=$PipelineRevision&api-version=7.1" -Body $runBody
 }
-
-$run = Start-ADOPSPipeline -Project $AdoProject -Name $PipelineName -Branch $Branch -Organization $AdoOrganization
-$pipelineId = [string](Get-OptionalPropertyValue -InputObject $pipeline -PropertyName 'id')
+else {
+  $pipeline = Get-ADOPSPipeline -Project $AdoProject -Name $PipelineName -Organization $AdoOrganization
+  if (-not $pipeline) {
+    throw "Pipeline '$PipelineName' was not found in project '$AdoProject'."
+  }
+  $run = Start-ADOPSPipeline -Project $AdoProject -Name $PipelineName -Branch $Branch -Organization $AdoOrganization
+  $pipelineId = [int](Get-OptionalPropertyValue -InputObject $pipeline -PropertyName 'id')
+}
 $runId = [string](Get-OptionalPropertyValue -InputObject $run -PropertyName 'id')
 if (-not $runId) {
   throw "Pipeline '$PipelineName' was started but run id could not be determined."
