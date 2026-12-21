@@ -156,8 +156,11 @@ $module = Get-Module Maester
 
 $fullOutput = (New-Item -ItemType Directory -Path (Join-Path $Workspace 'complete')).FullName
 $runId = [guid]::NewGuid().ToString('D')
+$profileRoot = Join-Path $Workspace '01-fixtures'
+Set-Content -LiteralPath (Join-Path $profileRoot 'maester300-pester-ids.json') '["FIXTURE.1001"]'
+$profile = Get-Maester300CustomProfile -ProjectRoot $profileRoot
 $parameters = @{
-  Path = (Join-Path $Workspace '01-fixtures/Custom')
+  Path = $profile.TestsPath
   Config = @{ Metadata = @{ RunId = $runId } }
   TestId = @('MT.1068', 'MT.1069', 'FIXTURE.1001')
   SkipPack = $true
@@ -168,7 +171,7 @@ $parameters = @{
   SkipVersionCheck = $true
   OutputMode = 'Plain'
 }
-$result = Invoke-Maester300WithEngineEvidence -Parameters $parameters -OutputDirectory $fullOutput
+$result = Invoke-Maester300WithEngineEvidence -Parameters $parameters -OutputDirectory $fullOutput -ExpectedPesterIds $profile.ExpectedPesterIds
 $junit = Join-Path $fullOutput 'assessment-junit.xml'
 & $module {
   param($Result, $Path)
@@ -187,6 +190,18 @@ if ($evidence.Counts.PassedCount -ne 2 -or $evidence.Counts.FailedCount -ne 1 -o
   passed = $evidence.Counts.PassedCount
   failed = $evidence.Counts.FailedCount
   executedCore = $evidence.CoreCases
+  executedPester = $profile.ExpectedPesterIds
   reportSha256 = $evidence.ReportSha256
   attempts = $global:OfflineTransportAttempts
 } | ConvertTo-Json -Depth 4
+
+$wrongOutput = (New-Item -ItemType Directory -Path (Join-Path $Workspace 'wrong-membership')).FullName
+$reason = $null
+try {
+  $null = Invoke-Maester300WithEngineEvidence -Parameters $parameters -OutputDirectory $wrongOutput -ExpectedPesterIds 'FIXTURE.9999'
+}
+catch { $reason = $_.Exception.Message }
+if ($reason -cne 'assessment.pesterMembershipMismatch' -or $global:OfflineTransportAttempts -ne 0) {
+  throw 'Expected exact Pester membership rejection without transport.'
+}
+[pscustomobject]@{ name = 'WrongMembership'; verdict = $reason; attempts = $global:OfflineTransportAttempts } | ConvertTo-Json

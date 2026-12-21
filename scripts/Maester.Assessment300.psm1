@@ -640,11 +640,38 @@ function Assert-MaesterPesterEngineEvidence {
 }
 
 
+function Get-Maester300CustomProfile {
+  param([Parameter(Mandatory)][string]$ProjectRoot)
+
+  $root = Get-Item -LiteralPath (Join-Path $ProjectRoot 'Custom') -Force -ErrorAction SilentlyContinue
+  $manifest = Get-Item -LiteralPath (Join-Path $ProjectRoot 'maester300-pester-ids.json') -Force -ErrorAction SilentlyContinue
+  if ($root -isnot [IO.DirectoryInfo] -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+      $manifest -isnot [IO.FileInfo] -or ($manifest.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'assessment.customProfileRequired: Commit a Custom folder and maester300-pester-ids.json to opt in.'
+  }
+  $files = @(Get-ChildItem -LiteralPath $root.FullName -Recurse -Force -ErrorAction Stop)
+  if (@($files | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -gt 0 -or
+      @($files | Where-Object { $_ -is [IO.FileInfo] -and $_.Name -like '*.Tests.ps1' }).Count -eq 0) {
+    throw 'assessment.customProfileInvalid'
+  }
+
+  $ids = Get-Content -LiteralPath $manifest.FullName -Raw -ErrorAction Stop | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+  if ($ids -isnot [array] -or $ids.Count -eq 0) { throw 'assessment.expectedPesterIdsInvalid' }
+  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($id in $ids) {
+    if ($id -isnot [string] -or $id -cnotmatch '^[a-zA-Z][a-zA-Z0-9_-]*(\.[a-zA-Z0-9_-]+)+\z' -or -not $seen.Add($id)) {
+      throw 'assessment.expectedPesterIdsInvalid'
+    }
+  }
+  [pscustomobject]@{ TestsPath = $root.FullName; ExpectedPesterIds = [string[]]$ids }
+}
+
 function Invoke-Maester300WithEngineEvidence {
   [CmdletBinding()]
   param(
     [Parameter(Mandatory)][hashtable]$Parameters,
-    [Parameter(Mandatory)][string]$OutputDirectory
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [string[]]$ExpectedPesterIds
   )
 
   $directory = Get-Item -LiteralPath $OutputDirectory -Force -ErrorAction Stop
@@ -669,6 +696,14 @@ function Invoke-Maester300WithEngineEvidence {
   }
 
   Assert-MaesterPesterEngineEvidence -Path $witness -Rows $output[0].Tests
+  if ($PSBoundParameters.ContainsKey('ExpectedPesterIds')) {
+    $expected = [Collections.Generic.HashSet[string]]::new([string[]]$ExpectedPesterIds, [StringComparer]::Ordinal)
+    $executed = @($output[0].Tests | Where-Object { $_.Format -ceq 'Pester' -and $_.Result -cin @('Passed', 'Failed') })
+    $actual = [string[]]@($executed | ForEach-Object { $_.Id })
+    if ($expected.Count -eq 0 -or $actual.Count -ne $expected.Count -or -not $expected.SetEquals($actual)) {
+      throw 'assessment.pesterMembershipMismatch'
+    }
+  }
   $allowedFiles = @('assessment.html', 'assessment.json', 'assessment.md', 'assessment-summary.md', 'pester-engine.xml')
   foreach ($file in Get-ChildItem -LiteralPath $OutputDirectory -Force -ErrorAction Stop) {
     if ($file -isnot [IO.FileInfo] -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
@@ -741,4 +776,4 @@ function Assert-Maester300BlobReadback {
   }
 }
 
-Export-ModuleMember -Function Assert-Maester300GraphContext, Assert-Maester300PrivateAdoProject, Assert-Maester300PrivateStorageContainer, Assert-Maester300BlobReadback, Get-Maester300ExcludedTestIdsForDisabledWorkloads, Get-MaesterAssessmentEvidence, Invoke-Maester300WithEngineEvidence
+Export-ModuleMember -Function Assert-Maester300GraphContext, Assert-Maester300PrivateAdoProject, Assert-Maester300PrivateStorageContainer, Assert-Maester300BlobReadback, Get-Maester300ExcludedTestIdsForDisabledWorkloads, Get-Maester300CustomProfile, Get-MaesterAssessmentEvidence, Invoke-Maester300WithEngineEvidence

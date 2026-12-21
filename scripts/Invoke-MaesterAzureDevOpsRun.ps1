@@ -435,6 +435,10 @@ if ($useMaester300 -and $EnableApprovedDrift) {
 if ($useMaester300 -and $env:TF_BUILD -eq 'true' -and $env:BUILD_REASON -cne 'Manual') {
   throw 'The Maester 3.0.0 opt-in is only available in a manually queued pipeline run.'
 }
+if ($useMaester300) {
+  Import-Module (Join-Path $PSScriptRoot 'Maester.Assessment300.psm1') -Force -ErrorAction Stop
+  $customProfile = Get-Maester300CustomProfile -ProjectRoot (Split-Path $PSScriptRoot -Parent)
+}
 $lockName = if ($useMaester300) { 'runtime-packages.maester300.lock.json' } else { 'runtime-packages.lock.json' }
 Write-Host 'Installing hash-verified PowerShell modules...'
 $lockPath = Join-Path (Split-Path $PSScriptRoot -Parent) $lockName
@@ -485,7 +489,6 @@ $graphAccessToken = Get-AzAccessTokenPlainText -ResourceUrl 'https://graph.micro
 $graphSecureToken = ConvertTo-SecureString -String $graphAccessToken -AsPlainText -Force
 Connect-MgGraph -AccessToken $graphSecureToken -NoWelcome
 if ($useMaester300) {
-  Import-Module (Join-Path $PSScriptRoot 'Maester.Assessment300.psm1') -Force -ErrorAction Stop
   Assert-Maester300GraphContext -Context (Get-MgContext)
 }
 
@@ -672,7 +675,6 @@ $approvedDriftRun = $null
 $approvedDriftReceipt = $null
 $approvedDriftRunResult = $null
 $approvedDriftPrimaryFailure = $null
-$emptyCustomPath = $null
 $outputFolder = $null
 $maester300OutputVerified = $false
 
@@ -689,7 +691,6 @@ try {
   }
   elseif ($useMaester300) {
     $outputFolder = [IO.Directory]::CreateTempSubdirectory('maester300-assessment-').FullName
-    $emptyCustomPath = [IO.Directory]::CreateTempSubdirectory('maester300-custom-').FullName
     $runId = [guid]::NewGuid().ToString('D')
   }
   else {
@@ -799,7 +800,7 @@ try {
         if ($includeTeamsBool) { $enabledWorkloads += 'Teams' }
         if ($includeAzureBool) { $enabledWorkloads += 'Azure' }
         $assessment300Parameters = @{
-          Path = $emptyCustomPath
+          Path = $customProfile.TestsPath
           Config = @{ Metadata = @{ RunId = $runId } }
           ExcludeTestId = Get-Maester300ExcludedTestIdsForDisabledWorkloads -IncludeExchange $includeExchangeBool -IncludeTeams $includeTeamsBool -IncludeAzure $includeAzureBool
           SkipPack = $true
@@ -811,7 +812,8 @@ try {
           OutputMode = 'Plain'
           WarningAction = 'SilentlyContinue'
         }
-        $assessmentOutput = @(Invoke-Maester300WithEngineEvidence -Parameters $assessment300Parameters -OutputDirectory $outputFolder)
+        $assessmentOutput = @(Invoke-Maester300WithEngineEvidence -Parameters $assessment300Parameters -OutputDirectory $outputFolder `
+          -ExpectedPesterIds $customProfile.ExpectedPesterIds)
       }
       else {
         $assessmentOutput = @(Invoke-Maester @maesterInvokeParameters -PassThru 2>&1)
@@ -953,9 +955,6 @@ catch {
 finally {
   if ($useMaester300 -and -not $maester300OutputVerified -and $null -ne $outputFolder) {
     Remove-Item -LiteralPath $outputFolder -Recurse -Force -ErrorAction SilentlyContinue
-  }
-  if ($null -ne $emptyCustomPath) {
-    Remove-Item -LiteralPath $emptyCustomPath -Recurse -Force -ErrorAction SilentlyContinue
   }
   if ($EnableApprovedDrift -and $null -ne $approvedDriftRun) {
     try {

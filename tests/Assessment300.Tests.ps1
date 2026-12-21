@@ -361,6 +361,22 @@ Describe 'Maester 3.0 opt-in boundaries' {
     @(Get-ChildItem -LiteralPath $output -Force).Count | Should -Be 0
   }
 
+  It 'requires real Custom test files and a nonempty ordinal membership profile before authentication' {
+    $root = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'custom-profile')).FullName
+    { Get-Maester300CustomProfile -ProjectRoot $root } | Should -Throw '*assessment.customProfileRequired*'
+    $custom = (New-Item -ItemType Directory -Path (Join-Path $root 'Custom')).FullName
+    $manifest = Join-Path $root 'maester300-pester-ids.json'
+    Set-Content -LiteralPath $manifest -Value '["CUSTOM.1001"]'
+    { Get-Maester300CustomProfile -ProjectRoot $root } | Should -Throw '*assessment.customProfileInvalid*'
+    Set-Content -LiteralPath (Join-Path $custom 'Policy.Tests.ps1') '# reviewed test fixture file'
+    Set-Content -LiteralPath $manifest -Value '["CUSTOM.1001","CUSTOM.1001"]'
+    { Get-Maester300CustomProfile -ProjectRoot $root } | Should -Throw '*assessment.expectedPesterIdsInvalid*'
+    Set-Content -LiteralPath $manifest -Value '["CUSTOM.1001"]'
+    $profile = Get-Maester300CustomProfile -ProjectRoot $root
+    $profile.TestsPath | Should -BeExactly $custom
+    $profile.ExpectedPesterIds | Should -Be @('CUSTOM.1001')
+  }
+
   It 'keeps the default lock and queue selection independent of the opt-in' {
     $default = (Get-Content -Raw (Join-Path $repoRoot 'runtime-packages.lock.json') | ConvertFrom-Json).packages
     $optIn = (Get-Content -Raw (Join-Path $repoRoot 'runtime-packages.maester300.lock.json') | ConvertFrom-Json).packages
