@@ -1465,6 +1465,8 @@ $runnerScriptContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPa
 $moduleInstallerContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Install-LockedModules.ps1') -Raw
 $driftInputsContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Maester.DriftInputs.psm1') -Raw
 $driftRunContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Maester.DriftRun.psm1') -Raw
+$maester300EvidenceContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Maester.Assessment300.psm1') -Raw
+$maester300LockContent = Get-Content -LiteralPath (Join-Path $projectRoot 'runtime-packages.maester300.lock.json') -Raw
 $moduleLockContent = Get-Content -Path (Join-Path -Path $projectRoot -ChildPath 'runtime-packages.lock.json') -Raw
 
 $replacementMap = @{
@@ -1514,6 +1516,14 @@ $pipelineFiles = @(
   [pscustomobject]@{
     Path = 'runtime-packages.lock.json'
     Content = $moduleLockContent
+  },
+  [pscustomobject]@{
+    Path = 'scripts/Maester.Assessment300.psm1'
+    Content = $maester300EvidenceContent
+  },
+  [pscustomobject]@{
+    Path = 'runtime-packages.maester300.lock.json'
+    Content = $maester300LockContent
   }
 )
 

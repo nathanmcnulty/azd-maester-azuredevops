@@ -244,7 +244,39 @@ Describe 'Verified report archive and latest' {
     $StorageAccountName = 'privatefixture'
     Set-Content -LiteralPath $verifiedLatest 'last verified report'
     Set-Content -LiteralPath $latestHtmlPath 'new verified report'
+    $useMaester300 = $false
     { & $publishStorage } | Should -Throw '*synthetic archive write failed*'
     Get-Content -LiteralPath $verifiedLatest | Should -BeExactly 'last verified report'
+  }
+}
+
+Describe 'Maester 3.0 archive readback boundary' {
+  It 'leaves latest untouched on an archive readback mismatch' {
+    $source = Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'
+    $ast = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$null, [ref]$null)
+    $block = $ast.Find({
+      param($node)
+      $node -is [Management.Automation.Language.IfStatementAst] -and
+        $node.Extent.Text.StartsWith('if (-not [string]::IsNullOrWhiteSpace($StorageAccountName))') -and
+        $node.Extent.Text.Contains('Set-AzStorageBlobContent')
+    }, $true)
+    $calls = [Collections.Generic.List[string]]::new()
+    function New-AzStorageContext { param($StorageAccountName, [switch]$UseConnectedAccount) 'fixture-context' }
+    function Assert-Maester300PrivateStorageContainer { param($Context, $Name) $calls.Add("privacy:$Name") }
+    function Set-AzStorageBlobContent {
+      [CmdletBinding()]
+      param($File, $Container, $Blob, $Context, [switch]$Force)
+      $calls.Add("write:$Container")
+    }
+    function Assert-Maester300BlobReadback {
+      param($Context, $Container, $Blob, $ExpectedPath)
+      $calls.Add("verify:$Container")
+      throw 'assessment.reportReadbackMismatch:archive'
+    }
+    $useMaester300 = $true
+    $StorageAccountName = 'isolated'
+    $archiveGzipPath = Join-Path $TestDrive 'new-report.html.gz'
+    { & ([scriptblock]::Create($block.Extent.Text)) } | Should -Throw '*assessment.reportReadbackMismatch:archive*'
+    ($calls -join ',') | Should -BeExactly 'privacy:archive,privacy:latest,write:archive,verify:archive'
   }
 }

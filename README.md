@@ -75,6 +75,12 @@ This template uses the stable Maester module `2.2.0`. Shared azd hooks,
 permission setup, and the optional report web app are vendored from
 `nathanmcnulty/azd-reference` and recorded in `azd-components.lock.json`.
 
+Scheduled runs use Maester 2.2.0. The candidate pipeline also exposes Maester
+3.0.0 as a manual queue parameter for qualification. It uses a separate package
+lock and requires fresh Pester NUnit3 engine output plus verified Maester
+reports before publication. Native Azure DevOps qualification is pending.
+Approved drift and mail delivery are outside this opt-in.
+
 The original multi-variant catalog remains available at
 [`nathanmcnulty/azd-maester`](https://github.com/nathanmcnulty/azd-maester) while
 the migration is being completed.

@@ -40,6 +40,9 @@ param(
   [Parameter(Mandatory = $false)]
   [switch]$EnableApprovedDrift,
 
+  [ValidateSet('2.2.0', '3.0.0')]
+  [string]$MaesterVersion = '2.2.0',
+
   [Parameter(Mandatory = $false)]
   [string]$DriftInputRoot,
 
@@ -425,11 +428,22 @@ Assert-ApprovedDriftCliOptions `
   -MailRecipient $MailRecipient `
   -IncludeWebApp $includeWebAppBool
 
+$useMaester300 = $MaesterVersion -ceq '3.0.0'
+if ($useMaester300 -and $EnableApprovedDrift) {
+  throw 'Maester 3.0.0 opt-in does not accept approved drift inputs.'
+}
+if ($useMaester300 -and $env:TF_BUILD -eq 'true' -and $env:BUILD_REASON -cne 'Manual') {
+  throw 'The Maester 3.0.0 opt-in is only available in a manually queued pipeline run.'
+}
+$lockName = if ($useMaester300) { 'runtime-packages.maester300.lock.json' } else { 'runtime-packages.lock.json' }
 Write-Host 'Installing hash-verified PowerShell modules...'
-$lockPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'runtime-packages.lock.json'
+$lockPath = Join-Path (Split-Path $PSScriptRoot -Parent) $lockName
 $lock = Get-Content -LiteralPath $lockPath -Raw -ErrorAction Stop | ConvertFrom-Json
 $versions = @{}
 foreach ($package in $lock.packages) { $versions[[string]$package.name] = [string]$package.version }
+if ($versions['Maester'] -cne $MaesterVersion) {
+  throw "The runtime package lock does not specify Maester $MaesterVersion."
+}
 $tempRoot = if ([string]::IsNullOrWhiteSpace($env:AGENT_TEMPDIRECTORY)) { [IO.Path]::GetTempPath() } else { $env:AGENT_TEMPDIRECTORY }
 $moduleRoot = Join-Path $tempRoot "maester-modules-$([guid]::NewGuid().ToString('N'))"
 & (Join-Path $PSScriptRoot 'Install-LockedModules.ps1') -LockPath $lockPath -DestinationRoot $moduleRoot
@@ -470,6 +484,10 @@ Write-Host 'Acquiring Microsoft Graph token and connecting...'
 $graphAccessToken = Get-AzAccessTokenPlainText -ResourceUrl 'https://graph.microsoft.com' -Tenant $TenantId
 $graphSecureToken = ConvertTo-SecureString -String $graphAccessToken -AsPlainText -Force
 Connect-MgGraph -AccessToken $graphSecureToken -NoWelcome
+if ($useMaester300) {
+  Import-Module (Join-Path $PSScriptRoot 'Maester.Assessment300.psm1') -Force -ErrorAction Stop
+  Assert-Maester300GraphContext -Context (Get-MgContext)
+}
 
 if ($includeExchangeBool) {
   Write-Host 'Connecting to Exchange Online with workload identity token...'
@@ -654,6 +672,9 @@ $approvedDriftRun = $null
 $approvedDriftReceipt = $null
 $approvedDriftRunResult = $null
 $approvedDriftPrimaryFailure = $null
+$emptyCustomPath = $null
+$outputFolder = $null
+$maester300OutputVerified = $false
 
 try {
   if ($EnableApprovedDrift) {
@@ -666,6 +687,11 @@ try {
     )
     $outputFolder = $approvedDriftRun.OutputParent
   }
+  elseif ($useMaester300) {
+    $outputFolder = [IO.Directory]::CreateTempSubdirectory('maester300-assessment-').FullName
+    $emptyCustomPath = [IO.Directory]::CreateTempSubdirectory('maester300-custom-').FullName
+    $runId = [guid]::NewGuid().ToString('D')
+  }
   else {
     $outputFolder = Initialize-MaesterPipelineOutputFolder -Path (Join-Path $workingDirectory.Path 'test-results')
     if ($env:TF_BUILD -eq 'true') {
@@ -674,35 +700,37 @@ try {
   }
 
   $maesterModule = (Get-Command Invoke-Maester -ErrorAction Stop).Module
-  $expectedMaesterRoot = Join-Path $moduleRoot 'Maester/2.2.0'
+  $expectedMaesterRoot = Join-Path $moduleRoot "Maester/$MaesterVersion"
   $pathComparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
-  if (-not $maesterModule -or $maesterModule.Version -ne [version]'2.2.0' -or
+  if (-not $maesterModule -or $maesterModule.Version -ne [version]$MaesterVersion -or
       -not [string]::Equals($maesterModule.ModuleBase, $expectedMaesterRoot, $pathComparison)) {
-    throw 'The active Invoke-Maester command is outside the verified Maester 2.2.0 module.'
+    throw "The active Invoke-Maester command is outside the verified Maester $MaesterVersion module."
   }
 
-  $testsCandidates = @(
-    (Join-Path -Path $expectedMaesterRoot -ChildPath 'maester-tests')
-    (Join-Path -Path $expectedMaesterRoot -ChildPath 'tests')
-  )
-  $testsRoot = $null
-  foreach ($candidate in $testsCandidates) {
-    if (-not (Test-Path -Path $candidate -PathType Container)) {
-      continue
+  if (-not $useMaester300) {
+    $testsCandidates = @(
+      (Join-Path -Path $expectedMaesterRoot -ChildPath 'maester-tests')
+      (Join-Path -Path $expectedMaesterRoot -ChildPath 'tests')
+    )
+    $testsRoot = $null
+    foreach ($candidate in $testsCandidates) {
+      if (-not (Test-Path -Path $candidate -PathType Container)) {
+        continue
+      }
+
+      $testFile = Get-ChildItem -Path $candidate -Recurse -Filter '*.Tests.ps1' -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($testFile) {
+        $testsRoot = $candidate
+        break
+      }
     }
 
-    $testFile = Get-ChildItem -Path $candidate -Recurse -Filter '*.Tests.ps1' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($testFile) {
-      $testsRoot = $candidate
-      break
+    if (-not $testsRoot) {
+      throw "Could not locate the embedded Maester 2.2.0 tests under module path '$expectedMaesterRoot'."
     }
-  }
 
-  if (-not $testsRoot) {
-    throw "Could not locate the embedded Maester 2.2.0 tests under module path '$expectedMaesterRoot'."
+    Write-Host "Using embedded Maester 2.2.0 tests from '$testsRoot'."
   }
-
-  Write-Host "Using embedded Maester 2.2.0 tests from '$testsRoot'."
 
   if ($EnableApprovedDrift) {
     try {
@@ -727,23 +755,25 @@ try {
   $resultsXmlPath = if ($EnableApprovedDrift) { $null } else { Join-Path -Path $outputFolder -ChildPath 'test-results.xml' }
   $latestHtmlPath = if ($EnableApprovedDrift) { $null } else { Join-Path -Path $outputFolder -ChildPath 'latest.html' }
 
-  $pesterConfiguration = New-PesterConfiguration
-  # Exclude ambient drift before discovery. The explicit approved adapter removes
-  # only this exclusion after validating and privately staging approved bytes.
-  $pesterConfiguration.Run.ExcludePath = @((Join-Path -Path $testsRoot -ChildPath 'Maester/Drift/MT1060Drift.tests.ps1'))
-  if (-not $EnableApprovedDrift) {
-    $pesterConfiguration.TestResult.Enabled = $true
-    $pesterConfiguration.TestResult.OutputFormat = 'NUnitXml'
-    $pesterConfiguration.TestResult.OutputPath = $resultsXmlPath
-  }
+  if (-not $useMaester300) {
+    $pesterConfiguration = New-PesterConfiguration
+    # Exclude ambient drift before discovery. The explicit approved adapter removes
+    # only this exclusion after validating and privately staging approved bytes.
+    $pesterConfiguration.Run.ExcludePath = @((Join-Path -Path $testsRoot -ChildPath 'Maester/Drift/MT1060Drift.tests.ps1'))
+    if (-not $EnableApprovedDrift) {
+      $pesterConfiguration.TestResult.Enabled = $true
+      $pesterConfiguration.TestResult.OutputFormat = 'NUnitXml'
+      $pesterConfiguration.TestResult.OutputPath = $resultsXmlPath
+    }
 
-  $maesterInvokeParameters = @{
-    Path = $testsRoot
-    PesterConfiguration = $pesterConfiguration
-    OutputFolder = $outputFolder
-    OutputFolderFileName = 'assessment'
-    NonInteractive = $true
-    WarningAction = 'SilentlyContinue'
+    $maesterInvokeParameters = @{
+      Path = $testsRoot
+      PesterConfiguration = $pesterConfiguration
+      OutputFolder = $outputFolder
+      OutputFolderFileName = 'assessment'
+      NonInteractive = $true
+      WarningAction = 'SilentlyContinue'
+    }
   }
 
   Write-Host 'Running Maester tests...'
@@ -763,7 +793,29 @@ try {
     }
     else {
       [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
-      $assessmentOutput = @(Invoke-Maester @maesterInvokeParameters -PassThru 2>&1)
+      if ($useMaester300) {
+        $enabledWorkloads = @('Graph')
+        if ($includeExchangeBool) { $enabledWorkloads += @('ExchangeOnline', 'SecurityCompliance') }
+        if ($includeTeamsBool) { $enabledWorkloads += 'Teams' }
+        if ($includeAzureBool) { $enabledWorkloads += 'Azure' }
+        $assessment300Parameters = @{
+          Path = $emptyCustomPath
+          Config = @{ Metadata = @{ RunId = $runId } }
+          ExcludeTestId = Get-Maester300ExcludedTestIdsForDisabledWorkloads -IncludeExchange $includeExchangeBool -IncludeTeams $includeTeamsBool -IncludeAzure $includeAzureBool
+          SkipPack = $true
+          SkipGraphConnect = $true
+          NonInteractive = $true
+          NoLogo = $true
+          DisableTelemetry = $true
+          SkipVersionCheck = $true
+          OutputMode = 'Plain'
+          WarningAction = 'SilentlyContinue'
+        }
+        $assessmentOutput = @(Invoke-Maester300WithEngineEvidence -Parameters $assessment300Parameters -OutputDirectory $outputFolder)
+      }
+      else {
+        $assessmentOutput = @(Invoke-Maester @maesterInvokeParameters -PassThru 2>&1)
+      }
     }
     $assessmentExitCode = $global:LASTEXITCODE
   }
@@ -792,6 +844,23 @@ try {
     }
     Write-Host 'Selected approved drift HTML report.'
   }
+  elseif ($useMaester300) {
+    $resultsXmlPath = Join-Path $outputFolder 'assessment-junit.xml'
+    # With raw NUnit3 enabled, Maester leaves the XML destination to Pester.
+    # Produce the merged format independently and reconcile it with structured results.
+    & $maesterModule {
+      param($Result, $Path)
+      Export-MtTestResultXml -MaesterResults $Result -Path $Path -Format JUnitXml -ErrorAction Stop
+    } $assessmentOutput[0] $resultsXmlPath
+    $verifiedReport = $null
+    $evidence = Get-MaesterAssessmentEvidence -Output $assessmentOutput -RunId $runId -OutputDirectory $outputFolder `
+      -JunitPath $resultsXmlPath -ExpectedTenantIds @($TenantId) -EnabledWorkloads $enabledWorkloads -VerifiedReportBytes ([ref]$verifiedReport)
+    $failureCount = $evidence.Counts.FailedCount
+    [IO.File]::WriteAllBytes($latestHtmlPath, $verifiedReport)
+    if ($env:TF_BUILD -eq 'true') {
+      Assert-Maester300PrivateAdoProject
+    }
+  }
   else {
     $failureCount = Get-VerifiedMaesterFindingCount -Output $assessmentOutput -PesterExitCode $assessmentExitCode -ResultPath $resultsXmlPath
     $expectedHtml = Join-Path $outputFolder 'assessment.html'
@@ -810,15 +879,27 @@ try {
   }
 
   $timestamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
-  $archiveGzipPath = Join-Path -Path $outputFolder -ChildPath "maester-report-$timestamp.html.gz"
+  $archiveName = if ($useMaester300) { "maester-report-$timestamp-$runId.html.gz" } else { "maester-report-$timestamp.html.gz" }
+  $archiveGzipPath = Join-Path -Path $outputFolder -ChildPath $archiveName
   Compress-FileToGzip -InputFilePath $latestHtmlPath -OutputFilePath $archiveGzipPath
 
   if (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
     Write-Host "Uploading reports to storage account '$StorageAccountName'..."
     $storageContext = New-AzStorageContext -StorageAccountName $StorageAccountName -UseConnectedAccount
 
-    Set-AzStorageBlobContent -File $archiveGzipPath -Container 'archive' -Blob (Split-Path -Path $archiveGzipPath -Leaf) -Context $storageContext -Force -ErrorAction Stop | Out-Null
+    if ($useMaester300) {
+      Assert-Maester300PrivateStorageContainer -Context $storageContext -Name 'archive'
+      Assert-Maester300PrivateStorageContainer -Context $storageContext -Name 'latest'
+    }
+    $archiveBlob = Split-Path -Path $archiveGzipPath -Leaf
+    Set-AzStorageBlobContent -File $archiveGzipPath -Container 'archive' -Blob $archiveBlob -Context $storageContext -Force -ErrorAction Stop | Out-Null
+    if ($useMaester300) {
+      Assert-Maester300BlobReadback -Context $storageContext -Container 'archive' -Blob $archiveBlob -ExpectedPath $archiveGzipPath
+    }
     Set-AzStorageBlobContent -File $latestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force -ErrorAction Stop | Out-Null
+    if ($useMaester300) {
+      Assert-Maester300BlobReadback -Context $storageContext -Container 'latest' -Blob 'latest.html' -ExpectedPath $latestHtmlPath
+    }
   }
   else {
     Write-Warning 'StorageAccountName was not provided. Skipping report upload to Azure Storage.'
@@ -843,6 +924,13 @@ try {
     Publish-AzWebApp -ResourceGroupName $WebAppResourceGroup -Name $WebAppName -ArchivePath $zipPath -Force | Out-Null
   }
 
+  $maester300OutputVerified = $useMaester300
+  if ($useMaester300 -and $env:TF_BUILD -eq 'true') {
+    $escapedOutput = $outputFolder.Replace('%', '%AZP25').Replace("`r", '%0D').Replace("`n", '%0A')
+    Write-Host "##vso[task.setvariable variable=Maester300OutputDirectory;isReadOnly=true]$escapedOutput"
+    Write-Host '##vso[task.setvariable variable=Maester300OutputReady;isReadOnly=true]true'
+  }
+
   if ($failureCount -gt 0) {
     $failureMessage = "$failureCount Maester test(s) failed."
     if ($failOnTestFailuresBool) {
@@ -863,6 +951,12 @@ catch {
   throw
 }
 finally {
+  if ($useMaester300 -and -not $maester300OutputVerified -and $null -ne $outputFolder) {
+    Remove-Item -LiteralPath $outputFolder -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  if ($null -ne $emptyCustomPath) {
+    Remove-Item -LiteralPath $emptyCustomPath -Recurse -Force -ErrorAction SilentlyContinue
+  }
   if ($EnableApprovedDrift -and $null -ne $approvedDriftRun) {
     try {
       Remove-ApprovedDriftRunRoot
