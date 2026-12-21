@@ -6,6 +6,8 @@ BeforeAll {
   $script:entrypoint = Join-Path $scripts 'Run-AzdPreProvision.ps1'
   $script:sourceScripts = $scripts
   $script:sharedOwnership = (Get-Command Invoke-MaesterPreProvision -Module Maester-PreProvision).Parameters.ContainsKey('BeforeOwnership')
+  $script:originalAzd = (Get-Command azd -CommandType Function -ErrorAction SilentlyContinue)?.ScriptBlock
+  function global:azd { throw 'Unexpected azd call outside the offline fixture.' }
 
   function Invoke-AdoPreProvisionFixture {
     param([string]$EnvironmentName = 'preflight-test')
@@ -41,6 +43,14 @@ BeforeAll {
       }
     }
     & $script:entrypoint -EnvironmentName $EnvironmentName -TenantId $fixture.TenantId -SubscriptionId $fixture.SubscriptionId
+  }
+}
+
+AfterAll {
+  if ($null -ne $script:originalAzd) {
+    Set-Item -LiteralPath function:global:azd -Value $script:originalAzd
+  } else {
+    Remove-Item -LiteralPath function:global:azd
   }
 }
 
