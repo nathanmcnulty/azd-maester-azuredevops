@@ -49,7 +49,19 @@ Describe 'Azure DevOps setup entrypoint and reviewed planner integration (offlin
     }
     function global:azd {
       $f = $global:AdoEntrypointFixture; $global:LASTEXITCODE = 0
-      if ($args[0] -eq 'env' -and $args[1] -eq 'get-values') { return ($f.Environment | ConvertTo-Json -Compress) }
+      if ($args[0] -eq 'env' -and $args[1] -eq 'get-values') {
+        $values = @{} + $f.Environment
+        if ($args -contains '-e') {
+          $f.NamedEnvironmentReads++
+          if ($f.NamedEnvironmentReads -eq $f.OverrideEnvironmentOnRead) {
+            if ($f.RejectDuplicateProfile) {
+              return (($values | ConvertTo-Json -Compress).TrimEnd('}') + ',"PERMISSION_PROFILE":"Minimal","permission_profile":"Extended"}')
+            }
+            $values[$f.OverrideEnvironmentKey] = $f.OverrideEnvironmentValue
+          }
+        }
+        return ($values | ConvertTo-Json -Compress)
+      }
       if ($args[0] -eq 'env' -and $args[1] -eq 'set') {
         if ($args[2] -cne '-e' -or $args[3] -cne 'offline') { throw 'Environment writes must name the exact reviewed environment.' }
         $f.Writes.Add([pscustomobject]@{ provider = 'azd'; uri = ($args -join ' '); body = $null })
@@ -137,6 +149,7 @@ Describe 'Azure DevOps setup entrypoint and reviewed planner integration (offlin
         AdoRepositoryName = 'repo'; AdoPipelineName = 'pipeline'; AdoServiceConnectionName = 'connection'
       }
       foreach ($key in $Overrides.Keys) { $parameters[$key] = $Overrides[$key] }
+      $global:AdoEntrypointFixture.NamedEnvironmentReads = 0
       $global:AdoEntrypointFixture.SeedAccessOwnership = [bool]$Overrides['Apply'] -and $global:AdoEntrypointFixture.OwnAccessTargets
       if ($ActualFile) { & (Join-Path $script:entryScripts 'Setup-PostDeploy.ps1') @parameters }
       else { & $script:entryMain @parameters }
@@ -209,6 +222,7 @@ if ($Apply) {
       Events = [Collections.Generic.List[string]]::new(); Writes = [Collections.Generic.List[object]]::new(); GraphApplied = [Collections.Generic.List[object]]::new(); GraphSessions = [Collections.Generic.List[object]]::new()
       InteractivePrompts = [Collections.Generic.List[string]]::new(); InteractiveConfirm = $script:interactiveConfirm; RunResponseMutation = ''; FullyGranted = $false; AfterGraphGrant = $null; DefinitionReads = 0; MutateDefinitionAt = 0; ValidationMutation = ''; ValidationDefinitionReads = 0; CreatedPipelineReturnId = ''; OnPipelineCreated = $null
       Authorized = @{}; BroadAuthorization = $false; Branch = 'main'; BranchHead = 'a' * 40; BranchReads = 0; DriftBranchAt = 0; PushedFiles = @(); ArmReads = 0
+      NamedEnvironmentReads = 0; OverrideEnvironmentOnRead = 0; OverrideEnvironmentKey = ''; OverrideEnvironmentValue = $null; RejectDuplicateProfile = $false
       Environment = @{ AZURE_ENV_NAME = 'offline'; AZURE_SUBSCRIPTION_ID = $subscription; AZURE_RESOURCE_GROUP = 'rg-offline'; STORAGE_ACCOUNT_NAME = 'offlineaccount'; WEB_APP_ENABLED = 'false' }
       SubscriptionMetadata = @{ id = "/subscriptions/$subscription"; subscriptionId = $subscription; tenantId = $tenant; displayName = 'Offline subscription'; state = 'Enabled' }
       Context = [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = $subscription; Name = 'Offline subscription' }; Tenant = [pscustomobject]@{ Id = $tenant } }
@@ -516,6 +530,54 @@ if ($Apply) {
     $global:AdoEntrypointFixture.GraphSessions.Count | Should -Be 0
     Assert-NoAdoEntrypointWrites
   }
+  It 'rejects <name> without requesting a setup Graph session' -ForEach @(
+    @{ name = 'array-shaped mail flag'; key = 'INCLUDE_MAIL_SEND'; value = @('true') }
+    @{ name = 'array-shaped report flag'; key = 'INCLUDE_REPORT_SETTINGS_WRITE'; value = @('true') }
+    @{ name = 'Boolean mail flag'; key = 'INCLUDE_MAIL_SEND'; value = $true }
+    @{ name = 'Boolean report flag'; key = 'INCLUDE_REPORT_SETTINGS_WRITE'; value = $true }
+    @{ name = 'null report flag'; key = 'INCLUDE_REPORT_SETTINGS_WRITE'; value = $null }
+    @{ name = 'uppercase mail flag'; key = 'INCLUDE_MAIL_SEND'; value = 'TRUE' }
+  ) {
+    $f = $global:AdoEntrypointFixture
+    $f.Environment[$key] = $value
+    { Invoke-OfflineAdoEntrypoint -ActualFile } | Should -Throw "*$key must be true or false as a scalar string*"
+    $f.GraphSessions.Count | Should -Be 0
+    Assert-NoAdoEntrypointWrites
+  }
+
+  It 'honors an explicitly disabled optional grant even when saved and process inputs would be rejected' {
+    $f = $global:AdoEntrypointFixture
+    $f.Environment.INCLUDE_MAIL_SEND = @('true')
+    $f.Environment.INCLUDE_REPORT_SETTINGS_WRITE = $true
+    $env:INCLUDE_MAIL_SEND = 'TRUE'
+    $plan = Invoke-OfflineAdoEntrypoint @{ IncludeMailSend = $false; IncludeReportSettingsWrite = $false } -ActualFile
+    $plan.details.graphPlan.details.mail | Should -BeFalse
+    $plan.details.graphPlan.details.reportSettingsWrite | Should -BeFalse
+    Assert-NoAdoEntrypointWrites
+  }
+
+  It 'blocks <name> on a late named environment read before any provider write' -ForEach @(
+    @{ name = 'pre-journal profile drift'; read = 3; key = 'PERMISSION_PROFILE'; value = 'Minimal'; duplicate = $false; journal = 0; message = '*permission profile changed after review*' }
+    @{ name = 'locked profile drift'; read = 4; key = 'PERMISSION_PROFILE'; value = 'Minimal'; duplicate = $false; journal = 1; message = '*permission profile changed after review*' }
+    @{ name = 'locked Full profile'; read = 4; key = 'PERMISSION_PROFILE'; value = 'Full'; duplicate = $false; journal = 1; message = '*requires permission profile Minimal or Extended*' }
+    @{ name = 'locked array profile'; read = 4; key = 'PERMISSION_PROFILE'; value = @('Extended'); duplicate = $false; journal = 1; message = '*requires permission profile Minimal or Extended*' }
+    @{ name = 'locked duplicate profile'; read = 4; key = 'PERMISSION_PROFILE'; value = $null; duplicate = $true; journal = 1; message = '*duplicate keys*' }
+    @{ name = 'locked optional capability drift'; read = 4; key = 'INCLUDE_MAIL_SEND'; value = 'true'; duplicate = $false; journal = 1; message = '*optional permission capabilities changed after review*' }
+    @{ name = 'locked non-string report capability'; read = 4; key = 'INCLUDE_REPORT_SETTINGS_WRITE'; value = $true; duplicate = $false; journal = 1; message = '*INCLUDE_REPORT_SETTINGS_WRITE must be true or false as a scalar string*' }
+  ) {
+    $f = $global:AdoEntrypointFixture
+    $plan = Invoke-OfflineAdoEntrypoint -ActualFile
+    $f.OverrideEnvironmentOnRead = $read
+    $f.OverrideEnvironmentKey = $key
+    $f.OverrideEnvironmentValue = $value
+    $f.RejectDuplicateProfile = $duplicate
+    { Invoke-OfflineAdoEntrypoint @{ Apply = $true; ApprovedPlanHash = $plan.planHash } -ActualFile } | Should -Throw $message
+    $f.NamedEnvironmentReads | Should -Be $read
+    Should -Invoke Register-MaesterExternalSetupStarted -Times $journal -Exactly
+    Should -Invoke Open-MaesterOwnershipJournal -Times $journal -Exactly
+    Assert-NoAdoEntrypointWrites
+  }
+
   It 'authenticates exactly once with the selected deduplicated scope union: <_>' -ForEach @('access', 'bootstrap', 'runtimeSwitch', 'runtimeEnvironment', 'teamsBootstrap', 'webTeamsBootstrap') {
     $mode = $_
     $parameters = @{}

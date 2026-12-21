@@ -435,6 +435,34 @@ function Remove-DirectoryQuiet {
   }
 }
 
+function Get-AdoSetupCapability {
+  param([Collections.IDictionary]$Values, [string]$Key)
+
+  $saved = $Values[$Key]
+  $ambient = [Environment]::GetEnvironmentVariable($Key)
+  if (($Values.Contains($Key) -and ($saved -isnot [string] -or $saved -cnotin @('true', 'false'))) -or
+      ($ambient -and $ambient -cnotin @('true', 'false'))) {
+    throw "$Key must be true or false as a scalar string."
+  }
+  if ($ambient) { return $ambient -ceq 'true' }
+  return $saved -ceq 'true'
+}
+
+function Get-ReviewedAdoSetupDeploymentValues {
+  $Values = Get-MaesterDeploymentValues -EnvironmentName $EnvironmentName -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -RequireExactJson
+
+  $freshProfile = Resolve-Maester22PermissionProfile $Values['PERMISSION_PROFILE']
+  if (-not [string]::Equals($freshProfile, $PermissionProfile, [StringComparison]::Ordinal) -or
+      ($env:PERMISSION_PROFILE -and -not [string]::Equals($env:PERMISSION_PROFILE, $freshProfile, [StringComparison]::Ordinal))) {
+    throw 'The selected azd permission profile changed after review. Review a fresh setup plan.'
+  }
+  if ((-not $mailSendExplicit -and (Get-AdoSetupCapability $Values 'INCLUDE_MAIL_SEND') -ne [bool]$IncludeMailSend) -or
+      (-not $reportWriteExplicit -and (Get-AdoSetupCapability $Values 'INCLUDE_REPORT_SETTINGS_WRITE') -ne [bool]$IncludeReportSettingsWrite)) {
+    throw 'The selected azd optional permission capabilities changed after review. Review a fresh setup plan.'
+  }
+  return $Values
+}
+
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $projectRoot
 
@@ -672,14 +700,10 @@ foreach ($name in @('MAESTER_SETUP_CLIENT_ID','MAESTER_SETUP_ACCOUNT','MAESTER_S
 }
 $bootstrapSelection = $env:MAESTER_SETUP_INCLUDE_RUNTIME_BOOTSTRAP
 if ($bootstrapSelection -and $bootstrapSelection -notin @('true','false')) { throw 'MAESTER_SETUP_INCLUDE_RUNTIME_BOOTSTRAP must be true or false.' }
-foreach ($capability in @('IncludeMailSend', 'IncludeReportSettingsWrite')) {
-  $key = if ($capability -eq 'IncludeMailSend') { 'INCLUDE_MAIL_SEND' } else { 'INCLUDE_REPORT_SETTINGS_WRITE' }
-  if (-not $PSBoundParameters.ContainsKey($capability)) {
-    $value = if ([Environment]::GetEnvironmentVariable($key)) { [Environment]::GetEnvironmentVariable($key) } else { Get-EnvValue $envLines $key }
-    if ($null -ne $value -and $value -notin @('true', 'false')) { throw "$key must be true or false." }
-    Set-Variable -Name $capability -Value ($value -eq 'true')
-  }
-}
+$mailSendExplicit = $PSBoundParameters.ContainsKey('IncludeMailSend')
+$reportWriteExplicit = $PSBoundParameters.ContainsKey('IncludeReportSettingsWrite')
+if (-not $mailSendExplicit) { $IncludeMailSend = Get-AdoSetupCapability $envLines 'INCLUDE_MAIL_SEND' }
+if (-not $reportWriteExplicit) { $IncludeReportSettingsWrite = Get-AdoSetupCapability $envLines 'INCLUDE_REPORT_SETTINGS_WRITE' }
 if ($ApplyBootstrap) { $Bootstrap = $true }
 if ($ApplyPipeline) { $PreparePipeline = $true }
 if (($Bootstrap -and ($PreparePipeline -or $ApprovedPipelinePlanHash)) -or ($PreparePipeline -and ($Apply -or $ApprovedPlanHash))) { throw 'Runtime bootstrap, pipeline preparation and setup access approval are separate stages.' }
@@ -717,11 +741,12 @@ if ($Bootstrap) {
   if (-not $ApplyBootstrap) { Write-Host 'Bootstrap plan only. Review the exact operations and use -ApplyBootstrap -ApprovedBootstrapPlanHash.'; return $bootstrapPlan }
   if ($ApprovedBootstrapPlanHash -cne $bootstrapPlan.planHash) { throw 'Bootstrap inventory changed after review. Approve the fresh exact plan before any writes.' }
   Assert-MaesterConsentPlanApproval -Plan $bootstrapPlan -ApprovedPlanHash $ApprovedBootstrapPlanHash
+  $null = Get-ReviewedAdoSetupDeploymentValues
   Register-MaesterExternalSetupStarted -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName | Out-Null
   $ownershipSession = Open-MaesterOwnershipJournal -ProjectRoot $projectRoot -Binding (Get-MaesterAdoOwnershipBinding -Parameters $adoParameters -Snapshot $bootstrapPlan.details.inventory)
   # The lifecycle lock must precede fresh environment/target verification and
   # remain held through all writes and exact readbacks in this invocation.
-  $lockedValues = Get-MaesterDeploymentValues -EnvironmentName $EnvironmentName -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName
+  $lockedValues = Get-ReviewedAdoSetupDeploymentValues
   $null = Resolve-MaesterDeploymentTargets -EnvironmentValues $lockedValues -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -GetResource {
     param($path); (Invoke-AzRestMethod -Method GET -Path $path).Content | ConvertFrom-Json
   }
@@ -892,10 +917,11 @@ if ($PreparePipeline -or -not $initialPipelineInventory.pipeline) {
   if (-not $ApplyPipeline) { Write-Host 'Pipeline preparation plan only. Review and use -ApplyPipeline -ApprovedPipelinePlanHash. No access grants or run are included.'; return $preparationPlan }
   if ($ApprovedPipelinePlanHash -cne $preparationPlan.planHash) { throw 'Pipeline preparation changed after review. Approve the fresh exact plan before any writes.' }
   Assert-MaesterConsentPlanApproval -Plan $preparationPlan -ApprovedPlanHash $ApprovedPipelinePlanHash
+  $null = Get-ReviewedAdoSetupDeploymentValues
   Register-MaesterExternalSetupStarted -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName | Out-Null
   $ownershipSession = Open-MaesterOwnershipJournal -ProjectRoot $projectRoot -Binding (Get-MaesterAdoOwnershipBinding -Parameters $adoParameters -Snapshot $adoIdentity.snapshot)
   Assert-MaesterOwnershipApplyReady -Session $ownershipSession
-  $lockedValues = Get-MaesterDeploymentValues -EnvironmentName $EnvironmentName -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName
+  $lockedValues = Get-ReviewedAdoSetupDeploymentValues
   $null = Resolve-MaesterDeploymentTargets -EnvironmentValues $lockedValues -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -GetResource {
     param($path); (Invoke-AzRestMethod -Method GET -Path $path).Content | ConvertFrom-Json
   }
@@ -956,9 +982,10 @@ if ($InteractiveConsent) { $ApprovedPlanHash = Confirm-MaesterConsentPlan -Plan 
 if (-not $Apply) { Write-Host 'Plan only. No grants, app changes, pipeline permissions, file pushes, runs or receipts were written.'; return $accessPlan }
 if ($ApprovedPlanHash -cne $accessPlan.planHash) { throw 'Setup access changed after review. Generate and approve the new plan before any writes.' }
 Assert-MaesterConsentPlanApproval -Plan $accessPlan -ApprovedPlanHash $ApprovedPlanHash
+$null = Get-ReviewedAdoSetupDeploymentValues
 Register-MaesterExternalSetupStarted -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName | Out-Null
 $ownershipSession = Open-MaesterOwnershipJournal -ProjectRoot $projectRoot -Binding (Get-MaesterAdoOwnershipBinding -Parameters $adoParameters -Snapshot $adoIdentity.snapshot)
-$lockedValues = Get-MaesterDeploymentValues -EnvironmentName $EnvironmentName -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName
+$lockedValues = Get-ReviewedAdoSetupDeploymentValues
 $lockedTargets = Resolve-MaesterDeploymentTargets -EnvironmentValues $lockedValues -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -GetResource {
   param($path); (Invoke-AzRestMethod -Method GET -Path $path).Content | ConvertFrom-Json
 }
