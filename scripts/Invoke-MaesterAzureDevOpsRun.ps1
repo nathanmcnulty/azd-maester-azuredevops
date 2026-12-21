@@ -699,6 +699,7 @@ try {
     PesterConfiguration = $pesterConfiguration
     OutputFolder = $outputFolder
     NonInteractive = $true
+    DisableTelemetry = $true
     WarningAction = 'SilentlyContinue'
   }
 
