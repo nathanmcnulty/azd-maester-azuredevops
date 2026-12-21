@@ -160,6 +160,40 @@ Describe 'Exact reused repository publication reversion' {
     { Invoke-MaesterAdoPublicationReversion @arguments } | Should -Throw '*refs/heads/*'
   }
 
+  It 'reconciles an accepted push after a lost terminal checkpoint and preserves later unrelated work' {
+    Set-Content $newFile 'disposable publication'
+    $published = Save-FixtureCommit 'publication'
+    $arguments.OperationId = Add-PublicationReceipt '' $published @('new.yml')
+    $null = Invoke-FixtureGit push --quiet $remote main
+    $plan = Invoke-MaesterAdoPublicationReversion @arguments
+    $global:FailAdoTerminalCheckpoint = $true
+    try {
+      Mock Set-MaesterOwnedOperationState -ModuleName Maester-AdoPublicationReversion {
+        $command = (Get-Module Maester-OwnershipJournal).ExportedCommands['Set-MaesterOwnedOperationState']
+        & $command -Session $Session -OperationId $OperationId -State $State
+      }
+      Mock Set-MaesterOwnedOperationState -ModuleName Maester-AdoPublicationReversion {
+        $global:FailAdoTerminalCheckpoint = $false
+        throw 'simulated lost terminal checkpoint'
+      } -ParameterFilter { $State -eq 'deleted' -and $global:FailAdoTerminalCheckpoint }
+      { Invoke-MaesterAdoPublicationReversion @arguments -Apply -ExpectedTip $published -ApprovedPlanHash $plan.planHash } |
+        Should -Throw '*simulated lost terminal checkpoint*'
+      (Get-MaesterOwnershipJournal $session).records[0].state | Should -BeExactly deleting
+      $inverse = (Invoke-FixtureGit ls-remote $remote refs/heads/main).Split("`t")[0]
+      $inverse | Should -Not -BeExactly $published
+      $null = Invoke-FixtureGit pull --quiet --ff-only $remote main
+      Set-Content $notes 'later unrelated content'
+      $later = Save-FixtureCommit 'unrelated later work'
+      $null = Invoke-FixtureGit push --quiet $remote main
+      $result = Invoke-MaesterAdoPublicationReversion @arguments -Apply -ExpectedTip $published -ApprovedPlanHash $plan.planHash
+      $result.currentTip | Should -BeExactly $later
+      $result.revertedCommit | Should -BeExactly $inverse
+      (Invoke-FixtureGit ls-remote $remote refs/heads/main).Split("`t")[0] | Should -BeExactly $later
+      (Get-MaesterOwnershipJournal $session).records[0].state | Should -BeExactly deleted
+    }
+    finally { Remove-Variable FailAdoTerminalCheckpoint -Scope Global -ErrorAction SilentlyContinue }
+  }
+
   It 'requires PowerShell 7.6 for both publication scripts' {
     $paths = Get-ChildItem (Join-Path $root 'scripts/publication') -File
     $paths.Count | Should -Be 2
