@@ -880,6 +880,7 @@ try {
     OutputFolder = $outputFolder
     OutputFolderFileName = 'assessment'
     NonInteractive = $true
+    DisableTelemetry = $true
     WarningAction = 'SilentlyContinue'
   }
 

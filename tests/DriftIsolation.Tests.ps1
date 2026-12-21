@@ -13,6 +13,8 @@ BeforeAll {
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterAssessmentRequests'
   }, $true)
   . ([scriptblock]::Create($discovery.Extent.Text))
+  $parameterStart = $script:runner.IndexOf('$maesterInvokeParameters = @{')
+  $script:invocationWithParameters = [scriptblock]::Create($script:runner.Substring($parameterStart, $invokeEnd - $parameterStart))
   $script:originalDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
   $script:originalMarker = [Environment]::GetEnvironmentVariable('DRIFT_TEST_MARKER', 'Process')
 
@@ -22,9 +24,12 @@ BeforeAll {
       $Path,
       $PesterConfiguration,
       $OutputFolder,
+      $OutputFolderFileName,
+      [switch]$DisableTelemetry,
       [switch]$NonInteractive,
       [switch]$PassThru
     )
+    $script:observedDisableTelemetry = $DisableTelemetry.IsPresent
     $script:observedDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
     if ($script:throwDuringRun) { throw 'controlled Maester failure' }
   }
@@ -64,6 +69,28 @@ Describe 'Default-disabled drift isolation' {
 
     $script:observedDriftRoot | Should -BeNullOrEmpty
     [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process') | Should -BeNullOrEmpty
+  }
+
+  It 'passes DisableTelemetry to the ordinary and approved-drift call, approved drift <Approved>' -ForEach @(
+    @{ Approved = $false }
+    @{ Approved = $true }
+  ) {
+    $EnableApprovedDrift = $Approved
+    $testsRoot = 'fixture-tests'
+    $pesterConfiguration = New-PesterConfiguration
+    $outputFolder = 'fixture-output'
+    $approvedDriftReceipt = [pscustomobject]@{ StageRoot = 'fixture-stage' }
+    $approvedDriftRun = [pscustomobject]@{ Root = 'fixture-root'; OutputParent = $outputFolder }
+    $script:throwDuringRun = $false
+    $script:observedDisableTelemetry = $false
+    function Invoke-MaesterApprovedDrift {
+      param($Receipt, $RunRoot, $OutputParent, $TestsPath, $SuitePath, $MaesterInvokeParameters)
+      Invoke-Maester @MaesterInvokeParameters -PassThru
+    }
+
+    & $script:invocationWithParameters | Out-Null
+
+    $script:observedDisableTelemetry | Should -BeTrue
   }
 
   It 'excludes the locked drift file before discovery while an ordinary test runs' {
