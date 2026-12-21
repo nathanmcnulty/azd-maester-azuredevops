@@ -25,11 +25,15 @@ and `values`. The observation must be from the last 15 minutes and no older
 than the receipt checkpoint.
 
 - **Endpoint binding values** are app ID, scope, draft and readiness flags,
-  issuer, and subject. Supply those six fields only. Never include a full
-  service endpoint or its authentication payload.
-- **Permission values** are Boolean `allPipelinesAuthorized` and the complete
-  list of explicitly authorized numeric definition IDs as strings. The
-  existing receipt does not capture denied-entry metadata.
+  issuer, and subject. For complete receipts, also supply Boolean `isShared`
+  and `projectReferences` with each exact project ID and the canonical nullable
+  SHA-256 fields for project name, endpoint name and description. Keep raw
+  reference text and authentication payloads out of the observation.
+- **Permission values** are Boolean `allPipelinesAuthorized` and
+  `pipelinePermissions` with every exact numeric definition ID as a string
+  and its Boolean authorization, including denied entries. Legacy receipts
+  compare their authorized-ID projection only. A legacy projection is
+  incomplete when reviewing a complete receipt.
 - A match to the original projection records that the supplied observation is
   at the recorded before state. It is not evidence that a restore was performed.
 - A match to the acknowledged afterstate keeps the operation blocked on
@@ -39,10 +43,15 @@ than the receipt checkpoint.
 
 ## Remaining dependencies
 
-The current journal does not record the endpoint's full project-reference
-before/after projection or the full permission inventory needed for a restore.
-That requires a reviewed canonical journal evolution. A future action must bind
-the original consent and the exact selected project, endpoint/resource, provider
+For permitted mutations to owned resources, setup captures the paired inventory
+before dispatch. Setup stops if it cannot preserve project-reference metadata and
+rechecks the exact endpoint snapshot immediately before the binding write.
+Permission inventories must identify the exact requested resource and be complete.
+The vendor journal acknowledges the operation only after an
+independent, exact readback matches the planned afterstate. An interrupted or
+contradictory readback leaves a blocking pending or conflict receipt. These
+projections support offline review. A future restoration action must bind the
+original consent and the exact selected project, endpoint/resource, provider
 revision, and acknowledged values. A new generation must append a distinct
 intent and reference the terminal predecessor. Pending or contradictory writes
 must remain inspectable and block replays, including when the provider may have

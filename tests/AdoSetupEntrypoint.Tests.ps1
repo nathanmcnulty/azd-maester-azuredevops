@@ -115,7 +115,7 @@ Describe 'Azure DevOps setup entrypoint and reviewed planner integration (offlin
         return $inventory
       }
       if ($Uri.Contains('/serviceendpoint/endpoints?')) { return [pscustomobject]@{ value = @($f.Endpoint | Where-Object { $_ }) } }
-      if ($Uri -like '*/pipelinePermissions/*') { return [pscustomobject]@{ allPipelines = @{ authorized = [bool]$f.BroadAuthorization }; pipelines = @(if ($f.FullyGranted) { @(@{ id = $f.Pipeline.id; authorized = $true }) } elseif ($f.Authorized.ContainsKey($Uri)) { @($f.Authorized[$Uri]) } else { @() }) } }
+      if ($Uri -like '*/pipelinePermissions/*') { return [pscustomobject]@{ resource = @{ type = ([uri]$Uri).Segments[-2].TrimEnd('/'); id = ([uri]$Uri).Segments[-1] }; allPipelines = @{ authorized = [bool]$f.BroadAuthorization }; pipelines = @(if ($f.FullyGranted) { @(@{ id = $f.Pipeline.id; authorized = $true }) } elseif ($f.Authorized.ContainsKey($Uri)) { @($f.Authorized[$Uri]) } else { @() }) } }
       if ($Uri.Contains('/build/definitions?')) { return [pscustomobject]@{ value = @($f.Pipeline | Where-Object { $_ }) } }
       if ($Uri -like '*/build/definitions/*') {
         $f.DefinitionReads++
@@ -194,7 +194,7 @@ if ($Apply) {
         tenantid = $tenant; serviceprincipalid = '66666666-6666-4666-8666-666666666666'; scope = "/subscriptions/$subscription/resourceGroups/rg-offline"
         workloadIdentityFederationIssuer = 'https://vstoken.dev.azure.com/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; workloadIdentityFederationSubject = 'sc://org/project/connection'
       } }
-      serviceEndpointProjectReferences = @([pscustomobject]@{ projectReference = $project })
+      serviceEndpointProjectReferences = @([pscustomobject]@{ name = 'connection'; projectReference = $project })
     }
     $app = [pscustomobject]@{ id = '77777777-7777-4777-8777-777777777777'; appId = '66666666-6666-4666-8666-666666666666'; displayName = 'sc-app-maester-offline'; signInAudience = 'AzureADMyOrg'; passwordCredentials = @(); keyCredentials = @(); identifierUris = @(); groupMembershipClaims = $null; web = @{ redirectUris = @(); implicitGrantSettings = @{ enableIdTokenIssuance = $false; enableAccessTokenIssuance = $false } } }
     $principal = [pscustomobject]@{ id = '88888888-8888-4888-8888-888888888888'; appId = $app.appId; displayName = $app.displayName; servicePrincipalType = 'Application'; appOwnerOrganizationId = $tenant; passwordCredentials = @(); keyCredentials = @() }

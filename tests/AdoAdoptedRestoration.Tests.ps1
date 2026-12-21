@@ -130,4 +130,90 @@ Describe 'Review of adopted Azure DevOps mutation receipts' {
     (Get-MaesterAdoAdoptedRestorationReview -OwnershipSession $session -OperationId $receipt.operationId -Observation $observation).Reason |
       Should -BeExactly 'ConcurrentChangeConflict'
   }
+
+  It 'reviews complete pipeline evidence without discarding denied rows or substituting partial observations: <Case>' -ForEach @(
+    @{ Case='reordered'; Reason='RecordedAfterMatchesConditionalWriteUnqualified' }
+    @{ Case='before'; Reason='RecordedBeforeMatchesNotRestoreProof' }
+    @{ Case='missing denied entry'; Reason='ConcurrentChangeConflict' }
+    @{ Case='denied entry flipped'; Reason='ConcurrentChangeConflict' }
+    @{ Case='legacy projection'; Reason='IncompleteProjection' }
+    @{ Case='contradictory legacy IDs'; Reason='IncompleteProjection' }
+    @{ Case='null all-pipelines'; Reason='IncompleteProjection' }
+    @{ Case='duplicate pipeline'; Reason='IncompleteProjection' }
+    @{ Case='non-ordinal URL'; Reason='TargetMismatch' }
+  ) {
+    $denied = @{ pipelineId = '19'; authorized = $false }
+    $granted = @{ pipelineId = '23'; authorized = $true }
+    $parameters.Before = @{ allPipelinesAuthorized = $false; pipelinePermissions = @($denied) }
+    $parameters.After = @{ allPipelinesAuthorized = $false; pipelinePermissions = @($granted,$denied) }
+    $receipt = Start-MaesterOwnedOperation -Session $session @parameters
+    $observed = @{ allPipelinesAuthorized = $false; pipelinePermissions = @($denied,$granted) }
+    $null = Complete-MaesterOwnedOperation -Session $session -OperationId $receipt.operationId -ExactIds @{resourceId=$endpointId} -After $observed
+    $observation.values = $observed
+    $now = [datetimeoffset]::UtcNow
+    $observation.observedUtc = $now.ToString('o')
+    switch ($Case) {
+      'before' { $observed.pipelinePermissions = @($denied) }
+      'missing denied entry' { $observed.pipelinePermissions = @($granted) }
+      'denied entry flipped' { $observed.pipelinePermissions = @(@{ pipelineId = '19'; authorized = $true },$granted) }
+      'legacy projection' { $observation.values = @{ allPipelinesAuthorized = $false; pipelineIds = @('23') } }
+      'contradictory legacy IDs' { $observed.pipelineIds = @('19','23') }
+      'null all-pipelines' { $observed.allPipelinesAuthorized = $null }
+      'duplicate pipeline' { $observed.pipelinePermissions += $granted }
+      'non-ordinal URL' { $observation.organizationUrl = 'https://dev.azure.com/fi' + [char]0x00ad + 'xture' }
+    }
+    $hash = (Get-FileHash -LiteralPath $session.JournalPath).Hash
+    $result = Get-MaesterAdoAdoptedRestorationReview -OwnershipSession $session -OperationId $receipt.operationId -Observation $observation -Now $now
+    $result.Reason | Should -BeExactly $Reason
+    $result.Status | Should -BeExactly 'Blocked'
+    $result.Executable | Should -BeFalse
+    (Get-FileHash -LiteralPath $session.JournalPath).Hash | Should -BeExactly $hash
+  }
+
+  It 'reviews both project references and distinguishes incomplete, missing, or changed inventory: <Case>' -ForEach @(
+    @{ Case='reordered'; Reason='RecordedAfterMatchesConditionalWriteUnqualified' }
+    @{ Case='missing project'; Reason='ConcurrentChangeConflict' }
+    @{ Case='changed digest'; Reason='ConcurrentChangeConflict' }
+    @{ Case='missing digest'; Reason='IncompleteProjection' }
+    @{ Case='duplicate project'; Reason='IncompleteProjection' }
+    @{ Case='raw description'; Reason='IncompleteProjection' }
+  ) {
+    $parameters.Key = 'binding'
+    $parameters.Kind = 'AdoServiceConnectionBinding'
+    $parameters.Expected.Remove('resourceType')
+    $parameters.Expected.Remove('resourceId')
+    $parameters.Expected.serviceConnectionId = $endpointId
+    $parameters.Expected.appId = '77777777-7777-4777-8777-777777777777'
+    $parameters.Expected.applicationObjectId = '88888888-8888-4888-8888-888888888888'
+    $selected = @{ projectId = $binding.projectId; projectNameSha256 = ('1' * 64); nameSha256 = ('2' * 64); descriptionSha256 = $null }
+    $unrelated = @{ projectId = '99999999-9999-4999-8999-999999999999'; projectNameSha256 = ('3' * 64); nameSha256 = ('4' * 64); descriptionSha256 = ('5' * 64) }
+    $parameters.Before = @{
+      appId=''; scope=$binding.resourceGroupId; isDraft=$true; isReady=$true; isShared=$true
+      issuer='https://issuer.example.test'; subject='sc://fixture/project/endpoint'; projectReferences=@($selected,$unrelated)
+    }
+    $parameters.After = @{} + $parameters.Before
+    $parameters.After.appId = $parameters.Expected.appId
+    $parameters.After.isDraft = $false
+    $receipt = Start-MaesterOwnedOperation -Session $session @parameters
+    $observed = @{} + $parameters.After
+    $observed.projectReferences = @((@{} + $unrelated),(@{} + $selected))
+    $null = Complete-MaesterOwnedOperation -Session $session -OperationId $receipt.operationId -ExactIds @{ serviceConnectionId = $endpointId } -After $observed
+    switch ($Case) {
+      'missing project' { $observed.projectReferences = @($selected) }
+      'changed digest' { $observed.projectReferences[0].descriptionSha256 = '6' * 64 }
+      'missing digest' { $observed.projectReferences[0].Remove('descriptionSha256') }
+      'duplicate project' { $observed.projectReferences += $unrelated }
+      'raw description' { $observed.projectReferences[0].descriptionSha256 = 'private-reference-description' }
+    }
+    $observation.values = $observed
+    $now = [datetimeoffset]::UtcNow
+    $observation.observedUtc = $now.ToString('o')
+    $hash = (Get-FileHash -LiteralPath $session.JournalPath).Hash
+    $result = Get-MaesterAdoAdoptedRestorationReview -OwnershipSession $session -OperationId $receipt.operationId -Observation $observation -Now $now
+    $result.Reason | Should -BeExactly $Reason
+    $result.Status | Should -BeExactly 'Blocked'
+    $result.Executable | Should -BeFalse
+    ($result | ConvertTo-Json) | Should -Not -Match 'private-reference-description'
+    (Get-FileHash -LiteralPath $session.JournalPath).Hash | Should -BeExactly $hash
+  }
 }

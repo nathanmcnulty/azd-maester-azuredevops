@@ -699,7 +699,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "c4f1123e1b6dfe5526f0e2078532835d543a065775040f1f91d66a8f9de5e407"
+          "sha256": "ad98d4fa5424806dc7d7299bde8e46e46588479861cd4680bf3bd76483eab998"
         }
       ]
     },
@@ -729,7 +729,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "c4f1123e1b6dfe5526f0e2078532835d543a065775040f1f91d66a8f9de5e407"
+          "sha256": "ad98d4fa5424806dc7d7299bde8e46e46588479861cd4680bf3bd76483eab998"
         }
       ]
     },
@@ -759,7 +759,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "c4f1123e1b6dfe5526f0e2078532835d543a065775040f1f91d66a8f9de5e407"
+          "sha256": "ad98d4fa5424806dc7d7299bde8e46e46588479861cd4680bf3bd76483eab998"
         }
       ]
     },
@@ -789,7 +789,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "c4f1123e1b6dfe5526f0e2078532835d543a065775040f1f91d66a8f9de5e407"
+          "sha256": "ad98d4fa5424806dc7d7299bde8e46e46588479861cd4680bf3bd76483eab998"
         }
       ]
     },
@@ -819,7 +819,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "c4f1123e1b6dfe5526f0e2078532835d543a065775040f1f91d66a8f9de5e407"
+          "sha256": "ad98d4fa5424806dc7d7299bde8e46e46588479861cd4680bf3bd76483eab998"
         }
       ]
     },
@@ -849,7 +849,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "c4f1123e1b6dfe5526f0e2078532835d543a065775040f1f91d66a8f9de5e407"
+          "sha256": "ad98d4fa5424806dc7d7299bde8e46e46588479861cd4680bf3bd76483eab998"
         }
       ]
     },
@@ -879,7 +879,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "c4f1123e1b6dfe5526f0e2078532835d543a065775040f1f91d66a8f9de5e407"
+          "sha256": "ad98d4fa5424806dc7d7299bde8e46e46588479861cd4680bf3bd76483eab998"
         }
       ]
     },

@@ -2,31 +2,91 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+function Test-MaesterAdoRestorePipelineId {
+  param($Id)
+
+  $Id -is [string] -and $Id -cmatch '\A[1-9][0-9]{0,9}\z' -and [long]$Id -le [int]::MaxValue
+}
+
+function ConvertTo-MaesterAdoRestorePipelineIds {
+  param($Values)
+
+  if ($Values -isnot [Collections.IList] -or $Values.Count -gt 256) { return }
+  $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($id in $Values) {
+    if (-not (Test-MaesterAdoRestorePipelineId $id) -or -not $ids.Add($id)) { return }
+  }
+  return ,@($ids | Sort-Object -CaseSensitive)
+}
+
 function ConvertTo-MaesterAdoRestoreProjection {
-  param([string]$Kind, $Values)
+  param([string]$Kind, $Values, [switch]$Complete)
 
   if ($Values -isnot [System.Collections.IDictionary]) { return }
+  $projection = [ordered]@{}
   if ($Kind -ceq 'AdoServiceConnectionBinding') {
     $fields = @('appId', 'scope', 'isDraft', 'isReady', 'issuer', 'subject')
-    if ($Values.Count -ne $fields.Count) { return }
-    $projection = [ordered]@{}
+    $flags = @('isDraft', 'isReady')
+    if ($Complete) { $fields += 'isShared'; $flags += 'isShared' }
+    $count = $fields.Count + [int]$Complete.IsPresent
+    if ($Values.Count -ne $count) { return }
     foreach ($field in $fields) {
-      if (($field -cin @('isDraft', 'isReady') -and $Values[$field] -isnot [bool]) -or
-          ($field -cnotin @('isDraft', 'isReady') -and $Values[$field] -isnot [string])) { return }
+      if (($field -cin $flags -and $Values[$field] -isnot [bool]) -or
+          ($field -cnotin $flags -and $Values[$field] -isnot [string])) { return }
       $projection[$field] = $Values[$field]
     }
-    return (ConvertTo-Json -InputObject $projection -Compress)
+    if ($Complete) {
+      $refs = $Values['projectReferences']
+      if ($refs -isnot [Collections.IList] -or $refs.Count -lt 1 -or $refs.Count -gt 256) { return }
+      $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+      $rows = [Collections.Generic.List[object]]::new()
+      foreach ($row in $refs) {
+        if ($row -isnot [Collections.IDictionary] -or $row.Count -ne 4) { return }
+        $id = $row['projectId']
+        $guid = [guid]::Empty
+        if ($id -isnot [string] -or -not [guid]::TryParseExact($id, 'D', [ref]$guid) -or $guid -eq [guid]::Empty -or
+            -not [string]::Equals($id, $guid.ToString(), [StringComparison]::Ordinal) -or -not $seen.Add($id)) { return }
+        $entry = [ordered]@{ projectId = $id }
+        foreach ($field in @('projectNameSha256', 'nameSha256', 'descriptionSha256')) {
+          if ($field -cnotin $row.Keys) { return }
+          $value = $row[$field]
+          if ($null -ne $value -and ($value -isnot [string] -or $value -cnotmatch '\A[0-9a-f]{64}\z')) { return }
+          $entry[$field] = $value
+        }
+        $rows.Add($entry)
+      }
+      $projection.projectReferences = @($rows | Sort-Object -Property { $_.projectId } -CaseSensitive)
+    }
+  } else {
+    if ($Values['allPipelinesAuthorized'] -isnot [bool]) { return }
+    $projection.allPipelinesAuthorized = $Values['allPipelinesAuthorized']
+    $hasIds = 'pipelineIds' -cin $Values.Keys
+    if ($hasIds) {
+      $ids = ConvertTo-MaesterAdoRestorePipelineIds $Values['pipelineIds']
+      if ($null -eq $ids) { return }
+    }
+    if ($Complete) {
+      $inventory = $Values['pipelinePermissions']
+      if ($Values.Count -ne (2 + [int]$hasIds) -or $inventory -isnot [Collections.IList] -or $inventory.Count -gt 256) { return }
+      $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+      $rows = [Collections.Generic.List[object]]::new()
+      foreach ($row in $inventory) {
+        if ($row -isnot [Collections.IDictionary] -or $row.Count -ne 2) { return }
+        $id = $row['pipelineId']
+        if (-not (Test-MaesterAdoRestorePipelineId $id) -or $row['authorized'] -isnot [bool] -or -not $seen.Add($id)) { return }
+        $rows.Add([ordered]@{ pipelineId = $id; authorized = $row['authorized'] })
+      }
+      $projection.pipelinePermissions = @($rows | Sort-Object -Property { $_.pipelineId } -CaseSensitive)
+      if ($hasIds) {
+        $authorized = @($projection.pipelinePermissions | Where-Object authorized | ForEach-Object pipelineId)
+        if (-not [string]::Equals(($ids -join ','), ($authorized -join ','), [StringComparison]::Ordinal)) { return }
+      }
+    } else {
+      if ($Values.Count -ne 2 -or -not $hasIds) { return }
+      $projection.pipelineIds = $ids
+    }
   }
-
-  if ($Values.Count -ne 2 -or $Values['allPipelinesAuthorized'] -isnot [bool] -or
-      $Values['pipelineIds'] -isnot [System.Collections.IList] -or $Values['pipelineIds'].Count -gt 256) { return }
-  $ids = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-  foreach ($id in $Values['pipelineIds']) {
-    if ($id -isnot [string] -or $id -cnotmatch '\A[1-9][0-9]{0,9}\z' -or
-        [long]$id -gt [int]::MaxValue -or -not $ids.Add($id)) { return }
-  }
-  $projection = [ordered]@{allPipelinesAuthorized=$Values['allPipelinesAuthorized'];pipelineIds=@($ids | Sort-Object -CaseSensitive)}
-  return (ConvertTo-Json -InputObject $projection -Compress)
+  return (ConvertTo-Json -InputObject $projection -Depth 5 -Compress)
 }
 
 function Get-MaesterAdoAdoptedRestorationReview {
@@ -57,7 +117,7 @@ function Get-MaesterAdoAdoptedRestorationReview {
   $target = @{organizationUrl=$organizationUrl;organizationId=$record.expected.organizationId;
     projectId=$record.expected.projectId;resourceType=$resourceType;resourceId=$resourceId}
   foreach ($key in $target.Keys) {
-    if ($target[$key] -and $Observation[$key] -is [string] -and $Observation[$key] -ceq $target[$key]) { continue }
+    if ($target[$key] -and $Observation[$key] -is [string] -and [string]::Equals($Observation[$key], $target[$key], [StringComparison]::Ordinal)) { continue }
     $result.Reason = 'TargetMismatch'
     return [pscustomobject]$result
   }
@@ -81,12 +141,14 @@ function Get-MaesterAdoAdoptedRestorationReview {
     return [pscustomobject]$result
   }
 
-  $before = ConvertTo-MaesterAdoRestoreProjection $record.kind $record.before
-  $after = ConvertTo-MaesterAdoRestoreProjection $record.kind $record.after
-  $observed = ConvertTo-MaesterAdoRestoreProjection $record.kind $Observation['values']
+  $field = if ($endpointBinding) { 'projectReferences' } else { 'pipelinePermissions' }
+  $complete = $field -cin $record.before.Keys -or $field -cin $record.after.Keys
+  $before = ConvertTo-MaesterAdoRestoreProjection $record.kind $record.before -Complete:$complete
+  $after = ConvertTo-MaesterAdoRestoreProjection $record.kind $record.after -Complete:$complete
+  $observed = ConvertTo-MaesterAdoRestoreProjection $record.kind $Observation['values'] -Complete:$complete
   $result.Reason = if (-not $before -or -not $after -or -not $observed) { 'IncompleteProjection' }
-    elseif ($observed -ceq $before) { 'RecordedBeforeMatchesNotRestoreProof' }
-    elseif ($observed -ceq $after) { 'RecordedAfterMatchesConditionalWriteUnqualified' }
+    elseif ([string]::Equals($observed, $before, [StringComparison]::Ordinal)) { 'RecordedBeforeMatchesNotRestoreProof' }
+    elseif ([string]::Equals($observed, $after, [StringComparison]::Ordinal)) { 'RecordedAfterMatchesConditionalWriteUnqualified' }
     else { 'ConcurrentChangeConflict' }
   return [pscustomobject]$result
 }

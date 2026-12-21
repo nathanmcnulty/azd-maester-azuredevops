@@ -330,7 +330,11 @@ function Get-MaesterAdoBootstrapSnapshot {
       serviceEndpointProjectReferences = @([pscustomobject]@{ name = $ServiceConnectionName; projectReference = [pscustomobject]@{ id = $projectInfo.id; name = $projectInfo.name } })
     }
   } else { $null }
-  [pscustomobject][ordered]@{ organization = [pscustomobject][ordered]@{ id = $organizationId; name = $Organization }; project = $safeProject; repository = $safeRepository; endpoint = $safeEndpoint; application = $safeApplication; principal = $safePrincipal
+  $endpointBindingReceipt = $null
+  if ($endpoint) {
+    $endpointBindingReceipt = Get-MaesterEndpointBindingState $endpoint
+  }
+  [pscustomobject][ordered]@{ endpointBindingReceipt = $endpointBindingReceipt; organization = [pscustomobject][ordered]@{ id = $organizationId; name = $Organization }; project = $safeProject; repository = $safeRepository; endpoint = $safeEndpoint; application = $safeApplication; principal = $safePrincipal
     credentialMetadata = @($credentialMetadata | Sort-Object ownerType,type,keyId)
     existingAppRoles = @($existingAppRoles | ForEach-Object { [ordered]@{ id = $_.id; principalId = $_.principalId; resourceId = $_.resourceId; appRoleId = $_.appRoleId; resolvedPermission = $_.resolvedPermission } } | Sort-Object { $_.id })
     existingDirectoryRoles = @($existingDirectoryRoles | ForEach-Object { [ordered]@{ id = $_.id; principalId = $_.principalId; roleDefinitionId = $_.roleDefinitionId; directoryScopeId = $_.directoryScopeId; roleName = $_.roleDefinition.displayName } } | Sort-Object { $_.id })
@@ -431,13 +435,62 @@ function Find-MaesterOwnedOperationId {
 
 function Get-MaesterEndpointBindingState {
   param($Endpoint)
-  @{
-    appId = [string](Get-MaesterAdoProperty $Endpoint.authorization.parameters 'serviceprincipalid' '')
-    scope = [string](Get-MaesterAdoProperty $Endpoint.authorization.parameters 'scope' '')
-    isDraft = [bool](Get-MaesterAdoProperty $Endpoint.data 'isDraft' $false); isReady = [bool]$Endpoint.isReady
-    issuer = [string](Get-MaesterAdoProperty $Endpoint.authorization.parameters 'workloadIdentityFederationIssuer' '')
-    subject = [string](Get-MaesterAdoProperty $Endpoint.authorization.parameters 'workloadIdentityFederationSubject' '')
+
+  $refs = Get-MaesterAdoProperty $Endpoint 'serviceEndpointProjectReferences'
+  $data = Get-MaesterAdoProperty $Endpoint 'data'
+  $authorization = Get-MaesterAdoProperty (Get-MaesterAdoProperty $Endpoint 'authorization') 'parameters'
+  $isDraft = Get-MaesterAdoProperty $data 'isDraft'
+  $isReady = Get-MaesterAdoProperty $Endpoint 'isReady'
+  $isShared = Get-MaesterAdoProperty $Endpoint 'isShared'
+  if ($refs -isnot [Collections.IList] -or $refs.Count -lt 1 -or $refs.Count -gt 256 -or
+      $isDraft -isnot [bool] -or $isReady -isnot [bool] -or $isShared -isnot [bool]) { return }
+  $state = [ordered]@{ isDraft = $isDraft; isReady = $isReady; isShared = $isShared }
+  $fields = [ordered]@{ appId='serviceprincipalid'; scope='scope'; issuer='workloadIdentityFederationIssuer'; subject='workloadIdentityFederationSubject' }
+  foreach ($field in $fields.GetEnumerator()) {
+    $value = Get-MaesterAdoProperty $authorization $field.Value $(if ($field.Key -ceq 'appId') { '' })
+    if ($value -isnot [string]) { return }
+    $state[$field.Key] = $value
   }
+  $projects = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $references = [Collections.Generic.List[object]]::new()
+  foreach ($ref in $refs) {
+    $project = Get-MaesterAdoProperty $ref 'projectReference'
+    $id = Get-MaesterAdoProperty $project 'id'
+    $projectId = [guid]::Empty
+    if ($id -isnot [string] -or -not [guid]::TryParseExact($id, 'D', [ref]$projectId) -or
+        $projectId -eq [guid]::Empty -or -not $projects.Add($projectId.ToString())) { return }
+    $entry = [ordered]@{ projectId = $projectId.ToString() }
+    $text = @{
+      projectNameSha256 = Get-MaesterAdoProperty $project 'name'
+      nameSha256 = Get-MaesterAdoProperty $ref 'name'
+      descriptionSha256 = Get-MaesterAdoProperty $ref 'description'
+    }
+    foreach ($key in @('projectNameSha256', 'nameSha256', 'descriptionSha256')) {
+      $value = $text[$key]
+      if ($null -ne $value -and $value -isnot [string]) { return }
+      $entry[$key] = if ($null -ne $value) {
+        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($value))).ToLowerInvariant()
+      } else { $null }
+    }
+    $references.Add($entry)
+  }
+  $state.projectReferences = $references.ToArray()
+  return $state
+}
+
+function ConvertTo-MaesterEndpointBindingEvidence {
+  param($State, [switch]$ReferencesOnly)
+
+  if ($null -eq $State) { return }
+  $references = @($State.projectReferences | ForEach-Object {
+    [ordered]@{ projectId = $_.projectId; projectNameSha256 = $_.projectNameSha256; nameSha256 = $_.nameSha256; descriptionSha256 = $_.descriptionSha256 }
+  })
+  if ($ReferencesOnly) { return ConvertTo-Json -InputObject $references -Depth 5 -Compress }
+  $projection = [ordered]@{
+    appId = $State.appId; scope = $State.scope; isDraft = $State.isDraft; isReady = $State.isReady
+    issuer = $State.issuer; subject = $State.subject; isShared = $State.isShared; projectReferences = $references
+  }
+  return ConvertTo-Json -InputObject $projection -Depth 5 -Compress
 }
 
 function Get-MaesterApplicationCreationBaseline {
@@ -498,7 +551,9 @@ function Start-MaesterAdoBootstrapOwnership {
       $args.Kind = 'AdoServiceConnectionBinding'; $args.Ownership = 'Mutation'
       $args.Expected = @{ organizationId = $s.organization.id; projectId = $s.project.id; serviceConnectionId = $s.endpoint.id
         applicationObjectId = $s.application.id; appId = $s.application.appId }
-      $args.Before = Get-MaesterEndpointBindingState $s.endpoint; $args.After = Get-MaesterEndpointBindingState $Operation.body
+      $args.Before = $s.endpointBindingReceipt
+      $args.After = Get-MaesterEndpointBindingState $Operation.body
+      if ($null -eq $args.Before -or $null -eq $args.After) { throw 'Endpoint binding requires complete before and planned project-reference inventories.' }
       $parent = Find-MaesterOwnedOperationId -Session $Session -Kind AdoServiceConnection -IdField serviceConnectionId -Id $s.endpoint.id
       if ($parent) { $args.CoveredByOperationId = $parent }
     }
@@ -519,9 +574,32 @@ function Invoke-MaesterAdoBootstrapPlan {
     if (-not (Find-MaesterOwnedOperationId -Session $OwnershipSession -Kind AdoServiceConnection -IdField serviceConnectionId -Id $endpointId)) {
       throw 'The selected service endpoint is adopted. Binding updates are blocked because shared restoration is unqualified.'
     }
+    $binding = $plan.details.operations | Where-Object kind -CEQ 'EndpointBinding'
+    $before = $plan.details.inventory.endpointBindingReceipt
+    $after = Get-MaesterEndpointBindingState $binding.body
+    if ($null -eq $before -or $null -eq $after) {
+      throw 'Endpoint binding requires complete before and planned project-reference inventories.'
+    }
+    $beforeReferences = ConvertTo-MaesterEndpointBindingEvidence $before -ReferencesOnly
+    $afterReferences = ConvertTo-MaesterEndpointBindingEvidence $after -ReferencesOnly
+    if (-not [string]::Equals($beforeReferences, $afterReferences, [StringComparison]::Ordinal)) {
+      throw 'Endpoint binding cannot preserve the existing project-reference metadata. No bootstrap operation was applied.'
+    }
   }
   $receipts = [Collections.Generic.List[object]]::new()
   foreach ($op in $plan.details.operations) {
+    if ($op.kind -ceq 'EndpointBinding') {
+      $freshParameters = $Parameters.Clone()
+      $freshParameters.ExpectedServiceConnectionId = $plan.details.inventory.endpoint.id
+      $current = Get-MaesterAdoBootstrapSnapshot @freshParameters
+      $plannedBefore = ConvertTo-MaesterEndpointBindingEvidence $plan.details.inventory.endpointBindingReceipt
+      $currentBefore = ConvertTo-MaesterEndpointBindingEvidence $current.endpointBindingReceipt
+      if ($current.organization.id -cne $plan.details.inventory.organization.id -or
+          $current.project.id -cne $plan.details.inventory.project.id -or
+          -not [string]::Equals($plannedBefore, $currentBefore, [StringComparison]::Ordinal)) {
+        throw 'Endpoint binding before inventory changed after approval. Review a fresh plan before any binding write.'
+      }
+    }
     $operationId = Start-MaesterAdoBootstrapOwnership -Session $OwnershipSession -Plan $plan -Operation $op
     $response = if ($op.uri.StartsWith('https://graph.microsoft.com/')) {
       Invoke-GraphRestRequest -Method $op.method -Uri $op.uri -Body ($op.body | ConvertTo-Json -Depth 40 -Compress) -ContentType 'application/json'
@@ -537,7 +615,13 @@ function Invoke-MaesterAdoBootstrapPlan {
     }
     # Checkpoint the exact response BEFORE subsequent writes or readback. A
     # failing readback must not erase evidence of an already-created object.
-    Complete-MaesterOwnedOperation -Session $OwnershipSession -OperationId $operationId -ExactIds $ids | Out-Null
+    if ($op.kind -ceq 'EndpointBinding') {
+      if (-not [string]::Equals([string]$response.id, $plan.details.inventory.endpoint.id, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Bootstrap endpoint binding returned an identity outside the approved target. The pending receipt blocks retry.'
+      }
+    } else {
+      Complete-MaesterOwnedOperation -Session $OwnershipSession -OperationId $operationId -ExactIds $ids | Out-Null
+    }
     if ($op.kind -eq 'Repository') {
       $responseName = Get-MaesterAdoProperty $response 'name'
       $responseProject = Get-MaesterAdoProperty (Get-MaesterAdoProperty $response 'project') 'id'
@@ -573,11 +657,19 @@ function Invoke-MaesterAdoBootstrapPlan {
       Principal { [string]$snapshot.principal.id }
       Federation { if (@($snapshot.matchingFederation).Count -eq 1) { [string]$snapshot.matchingFederation[0].id } else { '' } }
     }
-    if ($receipt.kind -eq 'EndpointBinding' -and ($snapshot.endpoint.authorization.parameters.serviceprincipalid -ine $snapshot.application.appId -or
-        $snapshot.endpoint.authorization.parameters.scope -ine $snapshot.scope -or
-        (Get-MaesterAdoProperty $snapshot.endpoint.data 'isDraft' $false) -eq $true -or $snapshot.endpoint.isReady -ne $true)) {
-      Set-MaesterOwnedOperationState -Session $OwnershipSession -OperationId $receipt.operationId -State conflict | Out-Null
-      throw 'Bootstrap endpoint binding readback differs from the approved exact application, scope, draft state or readiness.'
+    if ($receipt.kind -ceq 'EndpointBinding') {
+      $ids = @{ serviceConnectionId = $receipt.id }
+      try {
+        if ($receipt.id -ine $actualId -or $snapshot.organization.id -cne $plan.details.inventory.organization.id -or
+            $snapshot.project.id -cne $plan.details.inventory.project.id -or $null -eq $snapshot.endpointBindingReceipt) {
+          throw 'The readback did not contain the exact endpoint and complete inventory.'
+        }
+        Complete-MaesterOwnedOperation -Session $OwnershipSession -OperationId $receipt.operationId -ExactIds $ids -After $snapshot.endpointBindingReceipt | Out-Null
+      } catch {
+        Set-MaesterOwnedOperationState -Session $OwnershipSession -OperationId $receipt.operationId -State conflict -ExactIds $ids | Out-Null
+        throw [InvalidOperationException]::new('Bootstrap endpoint binding readback differs from the approved endpoint or complete project-reference inventory.', $_.Exception)
+      }
+      continue
     }
     if ($receipt.id -ine $actualId) { Set-MaesterOwnedOperationState -Session $OwnershipSession -OperationId $receipt.operationId -State conflict | Out-Null; throw "Bootstrap $($receipt.kind) exact readback could not be verified. Stop and inspect before retrying." }
     if ($receipt.kind -eq 'Application') {
@@ -687,20 +779,34 @@ function Invoke-MaesterAdoPipelineCreation {
   Invoke-MaesterAdoRequest -Uri $creation.uri -TenantId $Parameters.TenantId -Method $creation.method -Body $creation.body
 }
 function Get-MaesterAdoPermissionState {
-  param([Parameter(Mandatory)]$Permissions)
+  param([Parameter(Mandatory)]$Permissions, [string]$ResourceType, [string]$ResourceId)
+
   $all = Get-MaesterAdoProperty (Get-MaesterAdoProperty $Permissions 'allPipelines') 'authorized'
   $pipelines = Get-MaesterAdoProperty $Permissions 'pipelines'
-  if ($all -isnot [bool] -or $null -eq $pipelines -or $pipelines -isnot [array]) { throw 'Unreadable Azure DevOps pipeline authorization inventory.' }
+  foreach ($field in @('@odata.nextLink', 'nextLink', 'continuationToken')) {
+    if ($null -ne (Get-MaesterAdoProperty $Permissions $field)) { throw 'Azure DevOps pipeline authorization inventory has a continuation.' }
+  }
+  if ($all -isnot [bool] -or $pipelines -isnot [array] -or $pipelines.Count -gt 256) { throw 'Unreadable Azure DevOps pipeline authorization inventory.' }
   if ($all) { throw 'Unexpected all-pipelines authorization is broader than the exact selected pipeline. Review and remove broad access separately before setup.' }
+  $resource = Get-MaesterAdoProperty $Permissions 'resource'
+  $type = Get-MaesterAdoProperty $resource 'type'
+  $id = Get-MaesterAdoProperty $resource 'id'
+  if ($type -isnot [string] -or $id -isnot [string] -or
+      -not [string]::Equals($type, $ResourceType, [StringComparison]::Ordinal) -or
+      -not [string]::Equals($id, $ResourceId, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Azure DevOps pipeline authorization inventory does not identify the exact requested resource.'
+  }
   $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   $values = @()
   foreach ($pipeline in $pipelines) {
-    $id = [string](Get-MaesterAdoProperty $pipeline 'id')
+    $id = Get-MaesterAdoProperty $pipeline 'id'
     $authorized = Get-MaesterAdoProperty $pipeline 'authorized'
-    if ($id -cnotmatch '^[1-9][0-9]*$' -or $authorized -isnot [bool] -or -not $ids.Add($id)) { throw 'Malformed or ambiguous Azure DevOps pipeline authorization inventory.' }
-    $values += [ordered]@{ id = $id; authorized = $authorized }
+    if (($id -isnot [int] -and $id -isnot [long] -and $id -isnot [string]) -or
+        [string]$id -cnotmatch '\A[1-9][0-9]{0,9}\z' -or [long]$id -gt [int]::MaxValue -or
+        $authorized -isnot [bool] -or -not $ids.Add([string]$id)) { throw 'Malformed or ambiguous Azure DevOps pipeline authorization inventory.' }
+    $values += [ordered]@{ id = [string]$id; authorized = $authorized }
   }
-  [ordered]@{ allPipelines = @{ authorized = $false }; pipelines = @($values | Sort-Object { [long]$_.id }) }
+  [ordered]@{ resource = @{ type = $ResourceType; id = $ResourceId }; allPipelines = @{ authorized = $false }; pipelines = @($values | Sort-Object { [long]$_.id }) }
 }
 function Test-MaesterAdoPermissionStateEqual {
   param($Actual, $Expected)
@@ -716,11 +822,14 @@ function Get-MaesterAdoAccessDelta {
   $operations = @(); $inventory = [ordered]@{}; $resourceUris = [ordered]@{}
   foreach ($resource in @(@{ type = 'endpoint'; id = $s.endpoint.id }, @{ type = 'repository'; id = "$($s.project.id).$($s.repository.id)" })) {
     $uri = "$($s.root)/pipelines/pipelinePermissions/$($resource.type)/$($resource.id)?api-version=7.1-preview.1"
-    $permissions = Get-MaesterAdoPermissionState (Invoke-MaesterAdoRequest -Uri $uri -TenantId $Parameters.TenantId)
+    $permissions = Get-MaesterAdoPermissionState (Invoke-MaesterAdoRequest -Uri $uri -TenantId $Parameters.TenantId) $resource.type $resource.id
     $inventory[$resource.type] = $permissions
     $resourceUris[$resource.type] = $uri
     $selected = @($permissions.pipelines | Where-Object { $_.id -ceq $pipelineId -and $_.authorized })
     if ($selected.Count -eq 0) {
+      if ($permissions.pipelines.Count -eq 256 -and $pipelineId -cnotin $permissions.pipelines.id) {
+        throw 'Azure DevOps pipeline authorization would exceed the complete journal inventory limit.'
+      }
       # The PATCH is an exact per-pipeline delta, not a replacement list. All
       # unrelated existing pipeline authorizations remain untouched.
       $operations += @{ method = 'PATCH'; uri = $uri; body = @{ pipelines = @(@{ id = [long]$pipelineId; authorized = $true }) }; pipelineId = $pipelineId
@@ -778,36 +887,47 @@ function Get-MaesterOwnedAdoAccessParents {
   return $parents
 }
 
+function Get-MaesterAdoPermissionReceipt {
+  param([bool]$AllPipelinesAuthorized, [array]$Entries)
+
+  @{
+    allPipelinesAuthorized = $AllPipelinesAuthorized
+    pipelineIds = @($Entries | Where-Object authorized | ForEach-Object id | Sort-Object -CaseSensitive)
+    pipelinePermissions = @($Entries | ForEach-Object { @{ pipelineId = $_.id; authorized = $_.authorized } })
+  }
+}
+
 function Invoke-MaesterAdoAccessDelta {
   param($Delta, [hashtable]$Parameters, $OwnershipSession, [string]$ApprovedPlanHash)
   if (-not $OwnershipSession) { throw 'An open ownership journal session is required before ADO authorization.' }
+  Assert-MaesterOwnershipApplyReady -Session $OwnershipSession
   $parents = Get-MaesterOwnedAdoAccessParents -Delta $Delta -OwnershipSession $OwnershipSession
   # Recheck even already-authorized resources after Graph/ARM work. A no-op
   # grant does not permit later publication under newly broadened ADO access.
   foreach ($resourceType in $Delta.inventory.Keys) {
-    $live = Get-MaesterAdoPermissionState (Invoke-MaesterAdoRequest -Uri $Delta.resourceUris[$resourceType] -TenantId $Parameters.TenantId)
-    if (-not (Test-MaesterAdoPermissionStateEqual $live $Delta.inventory[$resourceType])) { throw 'Azure DevOps pipeline authorization changed after approval; review a fresh plan.' }
+    $approved = $Delta.inventory[$resourceType]
+    $live = Get-MaesterAdoPermissionState (Invoke-MaesterAdoRequest -Uri $Delta.resourceUris[$resourceType] -TenantId $Parameters.TenantId) $resourceType $approved.resource.id
+    if (-not (Test-MaesterAdoPermissionStateEqual $live $approved)) { throw 'Azure DevOps pipeline authorization changed after approval; review a fresh plan.' }
   }
   foreach ($op in $Delta.operations) {
     $old = $Delta.inventory[$op.resourceType]
-    $live = Get-MaesterAdoPermissionState (Invoke-MaesterAdoRequest -Uri $op.uri -TenantId $Parameters.TenantId)
+    $live = Get-MaesterAdoPermissionState (Invoke-MaesterAdoRequest -Uri $op.uri -TenantId $Parameters.TenantId) $op.resourceType $op.resourceId
     if (-not (Test-MaesterAdoPermissionStateEqual $live $old)) { throw 'Azure DevOps pipeline authorization changed after approval; review a fresh plan.' }
-    $beforeIds = @($old.pipelines | Where-Object authorized | ForEach-Object { [string]$_.id })
-    $afterIds = @($beforeIds + [string]$op.pipelineId | Sort-Object -Unique)
+    $expectedEntries = @($old.pipelines | Where-Object id -CNE $op.pipelineId) + @(@{ id = $op.pipelineId; authorized = $true })
     $args = @{ Session = $OwnershipSession; Key = "Authorization:$($op.resourceType):$($op.resourceId):$($op.pipelineId)"; Kind = 'AdoPipelineAuthorization'
       PlanHash = $ApprovedPlanHash; Ownership = 'Mutation'; Expected = @{ organizationId = $op.organizationId; projectId = $op.projectId; resourceType = $op.resourceType; resourceId = $op.resourceId; pipelineId = [string]$op.pipelineId }
-      Before = @{ allPipelinesAuthorized = $false; pipelineIds = $beforeIds }; After = @{ allPipelinesAuthorized = $false; pipelineIds = $afterIds } }
-    $args.CoveredByOperationId = $parents[$op.uri]
+      Before = (Get-MaesterAdoPermissionReceipt $old.allPipelines.authorized $old.pipelines)
+      After = (Get-MaesterAdoPermissionReceipt $old.allPipelines.authorized $expectedEntries)
+      CoveredByOperationId = $parents[$op.uri] }
     $operationId = (Start-MaesterOwnedOperation @args).operationId
     $null = Invoke-MaesterAdoRequest -Uri $op.uri -TenantId $Parameters.TenantId -Method $op.method -Body $op.body
-    Complete-MaesterOwnedOperation -Session $OwnershipSession -OperationId $operationId -ExactIds @{ resourceId = $op.resourceId } | Out-Null
+    $ids = @{ resourceId = $op.resourceId }
     try {
-      $readback = Get-MaesterAdoPermissionState (Invoke-MaesterAdoRequest -Uri $op.uri -TenantId $Parameters.TenantId)
-      $expectedEntries = @($old.pipelines | Where-Object id -CNE $op.pipelineId) + @(@{id=$op.pipelineId;authorized=$true})
-      $expected = @{pipelines=@($expectedEntries | Sort-Object { [long]$_.id })}
-      if (-not (Test-MaesterAdoPermissionStateEqual $readback $expected)) { throw 'Azure DevOps exact pipeline authorization could not be verified without changing unrelated grants.' }
+      $readback = Get-MaesterAdoPermissionState (Invoke-MaesterAdoRequest -Uri $op.uri -TenantId $Parameters.TenantId) $op.resourceType $op.resourceId
+      $after = Get-MaesterAdoPermissionReceipt $readback.allPipelines.authorized $readback.pipelines
+      Complete-MaesterOwnedOperation -Session $OwnershipSession -OperationId $operationId -ExactIds $ids -After $after | Out-Null
     } catch {
-      Set-MaesterOwnedOperationState -Session $OwnershipSession -OperationId $operationId -State conflict | Out-Null
+      Set-MaesterOwnedOperationState -Session $OwnershipSession -OperationId $operationId -State conflict -ExactIds $ids | Out-Null
       throw
     }
   }

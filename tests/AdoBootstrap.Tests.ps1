@@ -48,7 +48,7 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
     $global:MaesterBootstrapTestSession = Open-MaesterOwnershipJournal -ProjectRoot $journalRoot.FullName -Binding @{
       environmentName = 'test'; tenantId = '11111111-1111-4111-8111-111111111111'; subscriptionId = '22222222-2222-4222-8222-222222222222'
       solutionName = 'azure-devops'; resourceGroupId = '/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-test'
-      setupClientId = $env:MAESTER_SETUP_CLIENT_ID; organizationId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; projectId = '33333333-3333-4333-8333-333333333333'
+      setupClientId = $env:MAESTER_SETUP_CLIENT_ID; organizationId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; projectId = '33333333-3333-4333-8333-333333333333'; adoOrganizationUrl = 'https://dev.azure.com/org'
     }
     InModuleScope Maester-AdoBootstrap {
       $script:parameters = @{
@@ -67,7 +67,7 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
         id = '55555555-5555-4555-8555-555555555555'; name = 'connection'; type = 'AzureRM'; url = 'https://management.azure.com/'; isReady = $true; isShared = $false
         data = [pscustomobject]@{ subscriptionId = $script:parameters.SubscriptionId; isDraft = $false }
         authorization = [pscustomobject]@{ scheme = 'WorkloadIdentityFederation'; parameters = [pscustomobject]@{ tenantid = $script:parameters.TenantId; serviceprincipalid = '66666666-6666-4666-8666-666666666666'; scope = "/subscriptions/$($script:parameters.SubscriptionId)/resourceGroups/rg-test"; workloadIdentityFederationIssuer = 'https://vstoken.dev.azure.com/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; workloadIdentityFederationSubject = 'sc://org/project/connection' } }
-        serviceEndpointProjectReferences = @([pscustomobject]@{ projectReference = $script:state.project })
+        serviceEndpointProjectReferences = @([pscustomobject]@{ name = 'connection'; projectReference = $script:state.project })
       }
       $script:app = [pscustomobject]@{ id = '77777777-7777-4777-8777-777777777777'; appId = '66666666-6666-4666-8666-666666666666'; displayName = 'sc-app-maester-test'; signInAudience = 'AzureADMyOrg'; passwordCredentials = @(); keyCredentials = @(); identifierUris = @(); groupMembershipClaims = $null; web = @{ redirectUris = @(); implicitGrantSettings = @{ enableIdTokenIssuance = $false; enableAccessTokenIssuance = $false } } }
       $script:sp = [pscustomobject]@{ id = '88888888-8888-4888-8888-888888888888'; appId = $script:app.appId; displayName = $script:app.displayName; servicePrincipalType = 'Application'; appOwnerOrganizationId = $script:parameters.TenantId; passwordCredentials = @(); keyCredentials = @() }
@@ -91,8 +91,12 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
         }
         if ($Uri -like '*/projects/project?*') { return $script:state.project }
         if ($Uri -like '*/pipelinePermissions/*') {
-          if ($script:state.permissions.ContainsKey($Uri)) { return $script:state.permissions[$Uri] }
-          return [pscustomobject]@{ allPipelines = @{ authorized = $false }; pipelines = @() }
+          if ($script:state.permissions.ContainsKey($Uri)) {
+            $inventory = $script:state.permissions[$Uri]
+            $inventory | Add-Member resource @{ type = ([uri]$Uri).Segments[-2].TrimEnd('/'); id = ([uri]$Uri).Segments[-1] } -Force
+            return $inventory
+          }
+          return [pscustomobject]@{ resource = @{ type = ([uri]$Uri).Segments[-2].TrimEnd('/'); id = ([uri]$Uri).Segments[-1] }; allPipelines = @{ authorized = $false }; pipelines = @() }
         }
         $values = if ($Uri -like '*/git/repositories?*') { @($script:state.repository | Where-Object { $_ }) } elseif ($Uri.Contains('/serviceendpoint/endpoints?')) { @($script:state.endpoint | Where-Object { $_ }) } else { throw "Unexpected ADO read $Uri" }
         if ($script:state.badCollection) { return [pscustomobject]@{} }
@@ -291,10 +295,70 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
       Add-TestAdoOwnership -Kinds AdoServiceConnection
       $endpoint.isReady = $false
       $plan = Get-MaesterAdoBootstrapPlan -Parameters $parameters
+      ($plan | ConvertTo-Json -Depth 25) | Should -Not -Match 'private reference note'
       @($plan.details.operations | ForEach-Object kind) | Should -Be @('EndpointBinding')
       $result = Invoke-MaesterAdoBootstrapPlan -OwnershipSession $global:MaesterBootstrapTestSession -Parameters $parameters -ApprovedPlanHash $plan.planHash
       $result.Snapshot.endpoint.isReady | Should -BeTrue
       $result.NextPlan.missing.Count | Should -Be 0
+      $journal = Get-MaesterOwnershipJournal -Session $global:MaesterBootstrapTestSession
+      $record = $journal.records | Where-Object kind -CEQ AdoServiceConnectionBinding
+      $record.state | Should -BeExactly applied
+      $record.before.projectReferences[0].nameSha256 | Should -Match '^[0-9a-f]{64}$'
+      $record.after.projectReferences[0].nameSha256 | Should -BeExactly $record.before.projectReferences[0].nameSha256
+      $record.after.projectReferences[0].descriptionSha256 | Should -BeNullOrEmpty
+      $record.after.projectReferences[0].projectId | Should -BeExactly $state.project.id
+      (Get-Content -LiteralPath $global:MaesterBootstrapTestSession.JournalPath -Raw) | Should -Not -Match 'private reference note'
+    }
+  }
+  It 'stops before PUT when the existing reference metadata cannot be preserved' {
+    InModuleScope Maester-AdoBootstrap {
+      $state.repository = $repo; $state.endpoint = $endpoint; $state.application = $app; $state.principal = $sp; $state.federations = @($fic)
+      Add-TestAdoOwnership -Kinds AdoServiceConnection
+      $endpoint.isReady = $false
+      $endpoint.serviceEndpointProjectReferences[0] | Add-Member description 'private reference note'
+      $plan = Get-MaesterAdoBootstrapPlan -Parameters $parameters
+      ($plan | ConvertTo-Json -Depth 25) | Should -Not -Match 'private reference note'
+      { Invoke-MaesterAdoBootstrapPlan -OwnershipSession $global:MaesterBootstrapTestSession -Parameters $parameters -ApprovedPlanHash $plan.planHash } | Should -Throw '*cannot preserve*'
+      $state.writes.Count | Should -Be 0
+      $endpoint.serviceEndpointProjectReferences[0].description | Should -BeExactly 'private reference note'
+    }
+  }
+  It 'stops before the binding intent and PUT when an earlier FIC operation is followed by reference drift' {
+    InModuleScope Maester-AdoBootstrap {
+      $state.repository = $repo; $state.endpoint = $endpoint; $state.application = $app; $state.principal = $sp
+      Add-TestAdoOwnership -Kinds AdoServiceConnection
+      $endpoint.isReady = $false
+      $plan = Get-MaesterAdoBootstrapPlan -Parameters $parameters
+      $plan.details.operations.kind | Should -Be @('Federation', 'EndpointBinding')
+      Mock Invoke-GraphRestRequest {
+        $script:state.federations = @($script:fic)
+        $script:state.endpoint.serviceEndpointProjectReferences[0] | Add-Member description 'concurrent edit'
+        $script:fic
+      } -ParameterFilter { $Method -eq 'POST' -and $Uri -like '*/federatedIdentityCredentials' }
+      { Invoke-MaesterAdoBootstrapPlan -OwnershipSession $global:MaesterBootstrapTestSession -Parameters $parameters -ApprovedPlanHash $plan.planHash } | Should -Throw '*before inventory changed after approval*'
+      Should -Invoke Invoke-MaesterAdoRequest -Times 0 -Exactly -ParameterFilter { $Method -eq 'PUT' }
+      (Get-MaesterOwnershipJournal -Session $global:MaesterBootstrapTestSession).records.kind | Should -Not -Contain AdoServiceConnectionBinding
+    }
+  }
+  It 'retains an unacknowledged binding when exact project-reference readback is partial' {
+    InModuleScope Maester-AdoBootstrap {
+      $state.repository = $repo; $state.endpoint = $endpoint; $state.application = $app; $state.principal = $sp; $state.federations = @($fic)
+      Add-TestAdoOwnership -Kinds AdoServiceConnection
+      $endpoint.isReady = $false
+      $plan = Get-MaesterAdoBootstrapPlan -Parameters $parameters
+      Mock Invoke-MaesterAdoRequest {
+        $pending = (Get-MaesterOwnershipJournal -Session $global:MaesterBootstrapTestSession).records | Where-Object kind -CEQ AdoServiceConnectionBinding
+        $pending.state | Should -BeExactly pending
+        $script:state.endpoint = $Body | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+        $script:state.endpoint.serviceEndpointProjectReferences = @()
+        $script:state.endpoint
+      } -ParameterFilter { $Method -eq 'PUT' }
+      { Invoke-MaesterAdoBootstrapPlan -OwnershipSession $global:MaesterBootstrapTestSession -Parameters $parameters -ApprovedPlanHash $plan.planHash } | Should -Throw '*belong only to the selected project*'
+      $receipt = (Get-MaesterOwnershipJournal -Session $global:MaesterBootstrapTestSession).records | Where-Object kind -CEQ AdoServiceConnectionBinding
+      $receipt.state | Should -BeExactly pending
+      $receipt.after.projectReferences.Count | Should -Be 1
+      { Invoke-MaesterAdoBootstrapPlan -OwnershipSession $global:MaesterBootstrapTestSession -Parameters $parameters -ApprovedPlanHash $plan.planHash } | Should -Throw '*unresolved outcome or conflict*'
+      Should -Invoke Invoke-MaesterAdoRequest -Times 1 -Exactly -ParameterFilter { $Method -eq 'PUT' }
     }
   }
   It 'rejects ignored endpoint binding writes despite a successful exact-ID response' {
@@ -462,7 +526,7 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
       $identity = Get-MaesterAdoIdentity @parameters
       Mock Invoke-MaesterAdoRequest {
         if (-not $script:state.permissions.ContainsKey($Uri)) {
-          $script:state.permissions[$Uri] = [pscustomobject]@{ allPipelines = @{ authorized = $false }; pipelines = @(@{ id = 99; authorized = $true }, @{ id = 8; authorized = $false }, @{ id = 11; authorized = $true }) }
+          $script:state.permissions[$Uri] = [pscustomobject]@{ resource = @{ type = ([uri]$Uri).Segments[-2].TrimEnd('/'); id = ([uri]$Uri).Segments[-1] }; allPipelines = @{ authorized = $false }; pipelines = @(@{ id = 99; authorized = $true }, @{ id = 8; authorized = $false }, @{ id = 11; authorized = $true }) }
         }
         if ($Method -eq 'PATCH') {
           $pending = @((Get-MaesterOwnershipJournal -Session $global:MaesterBootstrapTestSession).records | Where-Object { $_.kind -eq 'AdoPipelineAuthorization' -and $_.state -eq 'pending' })
@@ -607,7 +671,7 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
       }
     }
   }
-  It 'records conflicts and stops before authorizing later resources on contradictory readback: <mode>' -ForEach @('broadAccess', 'lostUnrelatedGrant', 'lostDeniedEntry', 'selectedMissing', 'unexpectedGrant') {
+  It 'records conflicts and stops before authorizing later resources on contradictory readback: <mode>' -ForEach @('broadAccess', 'lostUnrelatedGrant', 'lostDeniedEntry', 'selectedMissing', 'unexpectedGrant', 'foreignResource', 'continuation') {
     InModuleScope Maester-AdoBootstrap -Parameters @{ mode = $_ } {
       $state.repository = $repo; $state.endpoint = $endpoint; $state.application = $app; $state.principal = $sp; $state.federations = @($fic)
       Add-TestAdoOwnership
@@ -629,7 +693,14 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
             unexpectedGrant { $values += @{ id = 100; authorized = $true } }
           }
         }
-        [pscustomobject]@{ allPipelines = @{ authorized = $all }; pipelines = $values }
+        $response = [pscustomobject]@{ resource = @{ type = ([uri]$Uri).Segments[-2].TrimEnd('/'); id = ([uri]$Uri).Segments[-1] }; allPipelines = @{ authorized = $all }; pipelines = $values }
+        if ($script:state.writes.Count -gt 0) {
+          switch ($script:state.readbackMode) {
+            foreignResource { $response.resource.id = '99999999-9999-4999-8999-999999999999' }
+            continuation { $response | Add-Member continuationToken 'next-page' }
+          }
+        }
+        return $response
       } -ParameterFilter { $Uri -like '*/pipelinePermissions/*' }
       $delta = Get-MaesterAdoAccessDelta -Identity $identity -Parameters $parameters -Pipeline $pipeline
       @($delta.operations).Count | Should -Be 2
@@ -643,7 +714,31 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
       $records[0].expected.pipelineId | Should -BeExactly '17'
       $records[0].before.pipelineIds | Should -Be @('99')
       $records[0].after.pipelineIds | Should -Be @('17', '99')
+      ($records[0].before.pipelinePermissions | Where-Object pipelineId -CEQ '8').authorized | Should -BeFalse
+      ($records[0].after.pipelinePermissions | Where-Object pipelineId -CEQ '8').authorized | Should -BeFalse
       $records[0].exactIds.resourceId | Should -BeExactly $endpoint.id
+    }
+  }
+  It 'keeps a permission intent pending after a lost PATCH reply and cannot dispatch again' {
+    InModuleScope Maester-AdoBootstrap {
+      $state.repository = $repo; $state.endpoint = $endpoint; $state.application = $app; $state.principal = $sp; $state.federations = @($fic)
+      Add-TestAdoOwnership
+      $identity = Get-MaesterAdoIdentity @parameters
+      Mock Invoke-MaesterAdoRequest {
+        if ($Method -eq 'PATCH') {
+          $script:state.writes.Add([pscustomobject]@{ method = $Method; uri = $Uri; body = $Body })
+          throw 'synthetic lost provider reply'
+        }
+        [pscustomobject]@{ resource = @{ type = ([uri]$Uri).Segments[-2].TrimEnd('/'); id = ([uri]$Uri).Segments[-1] }; allPipelines = @{ authorized = $false }; pipelines = @(@{ id = 8; authorized = $false }) }
+      } -ParameterFilter { $Uri -like '*/pipelinePermissions/*' }
+      $delta = Get-MaesterAdoAccessDelta -Identity $identity -Parameters $parameters -Pipeline $pipeline
+      { Invoke-MaesterAdoAccessDelta -Delta $delta -Parameters $parameters -OwnershipSession $global:MaesterBootstrapTestSession -ApprovedPlanHash ('a' * 64) } | Should -Throw '*lost provider reply*'
+      $records = @((Get-MaesterOwnershipJournal -Session $global:MaesterBootstrapTestSession).records | Where-Object kind -CEQ AdoPipelineAuthorization)
+      $records.Count | Should -Be 1
+      $records[0].state | Should -BeExactly pending
+      $records[0].before.pipelinePermissions[0].authorized | Should -BeFalse
+      { Invoke-MaesterAdoAccessDelta -Delta $delta -Parameters $parameters -OwnershipSession $global:MaesterBootstrapTestSession -ApprovedPlanHash ('a' * 64) } | Should -Throw '*unresolved outcome or conflict*'
+      Should -Invoke Invoke-MaesterAdoRequest -Times 1 -Exactly -ParameterFilter { $Method -eq 'PATCH' }
     }
   }
   It 'never clears a concurrent broad grant and stops on its post-PATCH readback' {
@@ -664,7 +759,7 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
         }
         $values = @(@{ id = 99; authorized = $true })
         if ($script:state.selectedGranted) { $values += @{ id = 17; authorized = $true } }
-        [pscustomobject]@{ allPipelines = @{ authorized = $script:state.racingBroadGrant }; pipelines = $values }
+        [pscustomobject]@{ resource = @{ type = ([uri]$Uri).Segments[-2].TrimEnd('/'); id = ([uri]$Uri).Segments[-1] }; allPipelines = @{ authorized = $script:state.racingBroadGrant }; pipelines = $values }
       } -ParameterFilter { $Uri -like '*/pipelinePermissions/*' }
       $delta = Get-MaesterAdoAccessDelta -Identity $identity -Parameters $parameters -Pipeline $pipeline
       { Invoke-MaesterAdoAccessDelta -Delta $delta -Parameters $parameters -OwnershipSession $global:MaesterBootstrapTestSession -ApprovedPlanHash ('a' * 64) } | Should -Throw '*all-pipelines authorization*'
@@ -698,7 +793,9 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
     InModuleScope Maester-AdoBootstrap {
       $state.repository = $repo; $state.endpoint = $endpoint; $state.application = $app; $state.principal = $sp; $state.federations = @($fic)
       $identity = Get-MaesterAdoIdentity @parameters
-      Mock Invoke-MaesterAdoRequest { [pscustomobject]@{ allPipelines = @{ authorized = $false }; pipelines = @(@{ id = 99; authorized = $true }, @{ id = 17; authorized = $true }) } } -ParameterFilter { $Uri -like '*/pipelinePermissions/*' }
+      Mock Invoke-MaesterAdoRequest {
+        [pscustomobject]@{ resource = @{ type = ([uri]$Uri).Segments[-2].TrimEnd('/'); id = ([uri]$Uri).Segments[-1] }; allPipelines = @{ authorized = $false }; pipelines = @(@{ id = 99; authorized = $true }, @{ id = 17; authorized = $true }) }
+      } -ParameterFilter { $Uri -like '*/pipelinePermissions/*' }
       $delta = Get-MaesterAdoAccessDelta -Identity $identity -Parameters $parameters -Pipeline $pipeline
       $delta.pipelineId | Should -BeExactly '17'
       @($delta.operations).Count | Should -Be 0
