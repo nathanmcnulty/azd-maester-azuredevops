@@ -52,15 +52,23 @@ try {
         [guid]$repository.project.id -ne $projectId -or $projectId -ne [guid]$binding['adoProjectId']) {
       throw 'The provider returned a different organization, project or repository.'
     }
-    $uri = [uri]$repository.remoteUrl
-    $segments = @($uri.Segments | Select-Object -Skip 1 | ForEach-Object { [uri]::UnescapeDataString($_.TrimEnd('/')) })
-    if ($uri.Scheme -cne 'https' -or $uri.Host -cne 'dev.azure.com' -or $uri.Port -ne 443 -or
-        $uri.UserInfo -or $uri.Query -or $uri.Fragment -or $segments.Count -ne 4 -or
-        $segments[0] -ine $organizationName -or $segments[1] -notin @($projectId.ToString(), $repository.project.name) -or
-        $segments[2] -cne '_git' -or $segments[3] -notin @($repositoryId.ToString(), $repository.name)) {
+    $providerUrl = [string]$repository.remoteUrl
+    $urlPattern = '\Ahttps://(?:(?<username>[A-Za-z0-9][A-Za-z0-9-]{0,63})@)?dev\.azure\.com/(?<organization>[A-Za-z0-9][A-Za-z0-9-]{0,63})/(?<project>[^/?#@\\]+?)/_git/(?<repository>[^/?#@\\]+)\z'
+    if ($providerUrl -cnotmatch $urlPattern -or ($Matches['username'] -and $Matches['username'] -ine $organizationName) -or
+        $Matches['organization'] -ine $organizationName) {
       throw 'The exact repository did not return an approved HTTPS Git URL.'
     }
-    $uri.AbsoluteUri
+    $projectSegment = [uri]::UnescapeDataString($Matches['project'])
+    $repositorySegment = [uri]::UnescapeDataString($Matches['repository'])
+    if ($projectSegment -match '[/\\\x00-\x1f\x7f]|\A\.{1,2}\z' -or $repositorySegment -match '[/\\\x00-\x1f\x7f]|\A\.{1,2}\z' -or
+        $projectSegment -notin @($projectId.ToString(), $repository.project.name) -or
+        $repositorySegment -notin @($repositoryId.ToString(), $repository.name)) {
+      throw 'The exact repository did not return an approved HTTPS Git URL.'
+    }
+    # Azure Repos issues username-only URLs using the organization name.
+    # Use the immutable identifiers in the transport URL even when the
+    # provider advertises mutable friendly names in its clone URL.
+    "https://dev.azure.com/$organizationName/$projectId/_git/$repositoryId"
   }
   $remote = & $readTarget
   $guard = {

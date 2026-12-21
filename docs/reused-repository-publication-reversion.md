@@ -5,7 +5,8 @@ Select the exact acknowledged, uncovered `AdoRepositoryPublication` operation.
 Review the Azure DevOps organization, project, repository, ref, before and
 published commits, and path list. The command reads the existing journal under
 its normal lock and verifies the destination against Azure DevOps using the
-explicitly selected Azure CLI tenant and subscription.
+explicitly selected Azure CLI tenant and subscription. Git uses the verified
+project and repository GUIDs in its HTTPS destination.
 
 Run the plan from PowerShell 7.6 on the trusted setup host. Use Git and a
 tenant-bound Azure CLI session with permission to read and normally contribute
@@ -40,8 +41,10 @@ revert is already present in the new history. The journal contains operation
 metadata, file paths and Git object IDs. Keep credentials and file contents
 outside it.
 
-If a push fails or its result is uncertain, retain the plan and inspect the
-exact ref. Applying the same reviewed tip and digest can verify the original
+Before a push, the command records the exact approved tip, plan hash and
+deterministic inverse commit in a sidecar beside the ownership journal under
+its lifecycle lock. If a push fails or its result is uncertain, retain the plan
+and checkpoint and inspect the exact ref. Applying the same reviewed tip and digest can verify the original
 attempt if its exact commit is already present. If the tip is unchanged, the
 same explicit command can resume the operation. If another change intervened,
 stop for operator review. Pending publication records must be reconciled before

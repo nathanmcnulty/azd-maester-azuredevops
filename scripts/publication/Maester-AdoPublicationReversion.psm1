@@ -90,6 +90,40 @@ test "$remote_oid" = "$MAESTER_REVERT_TIP"
   $hooks
 }
 
+function Read-ReversionCheckpoint {
+  param([string]$Path)
+  $info = [IO.FileInfo]::new($Path)
+  if ($info.Attributes -band [IO.FileAttributes]::ReparsePoint -and $info.Exists) {
+    throw 'The reversion checkpoint cannot be a symbolic link.'
+  }
+  if ($null -ne $info.LinkTarget) { throw 'The reversion checkpoint cannot be a symbolic link.' }
+  if (-not $info.Exists) { return $null }
+  if ($info.Length -le 0 -or $info.Length -gt 1024) { throw 'The reversion checkpoint has an invalid size.' }
+  [IO.File]::ReadAllText($Path, [Text.UTF8Encoding]::new($false, $true))
+}
+
+function Write-ReversionCheckpoint {
+  param([string]$Path, [string]$Body)
+  $staging = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+  try {
+    $options = [IO.FileStreamOptions]::new()
+    $options.Mode = [IO.FileMode]::CreateNew
+    $options.Access = [IO.FileAccess]::Write
+    if (-not $IsWindows) {
+      $options.UnixCreateMode = [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite
+    }
+    $stream = [IO.FileStream]::new($staging, $options)
+    try {
+      $bytes = [Text.Encoding]::UTF8.GetBytes($Body)
+      $stream.Write($bytes, 0, $bytes.Length)
+      $stream.Flush($true)
+    }
+    finally { $stream.Dispose() }
+    [IO.File]::Move($staging, $Path)
+  }
+  finally { [IO.File]::Delete($staging) }
+}
+
 function Invoke-MaesterAdoPublicationReversion {
   [CmdletBinding()]
   param(
@@ -123,6 +157,17 @@ function Invoke-MaesterAdoPublicationReversion {
   }).Count) { throw 'Multiple active generations require a reviewed recovery plan.' }
 
   $branch = [string]$target.branch
+  if (-not $branch.StartsWith('refs/heads/', [StringComparison]::Ordinal)) {
+    throw 'Reversion requires a refs/heads/ branch.'
+  }
+  $checkpointPath = "$($Session.JournalPath).reversion-$($record.operationId).json"
+  $storedCheckpoint = Read-ReversionCheckpoint $checkpointPath
+  if (-not $storedCheckpoint -and $record.state -cne 'applied') {
+    throw 'The original durable reversion checkpoint is missing. Review the exact branch before proceeding.'
+  }
+  if ($storedCheckpoint -and -not $Apply) {
+    throw 'An approved reversion is already recorded. Use the original reviewed tip and plan hash.'
+  }
   $published = [string]$record.after.commitId
   $before = [string]$record.before.commitId
   Assert-ReversionCommit $published
@@ -138,8 +183,12 @@ function Invoke-MaesterAdoPublicationReversion {
     $network.GIT_ALLOW_PROTOCOL = 'file'
   }
   else {
-    if (-not $AssertProviderTarget -or $BearerToken -cnotmatch '\A[A-Za-z0-9._~-]+\z' -or
-        $Remote -cnotmatch '\Ahttps://dev\.azure\.com/[^/?#@]+/[^/?#@]+/_git/[^/?#@]+\z') {
+    $organization = [string]$journal.binding.adoOrganizationUrl
+    if ($organization -cnotmatch '\Ahttps://dev\.azure\.com/[A-Za-z0-9][A-Za-z0-9-]{0,63}/?\z') {
+      throw 'The journal does not bind an exact Azure DevOps organization.'
+    }
+    $expectedRemote = "$($organization.TrimEnd('/'))/$($target.projectId)/_git/$($target.repositoryId)"
+    if (-not $AssertProviderTarget -or $BearerToken -cnotmatch '\A[A-Za-z0-9._~-]+\z' -or $Remote -cne $expectedRemote) {
       throw 'Reversion requires the verified Azure DevOps destination and tenant-bound credential.'
     }
     $network.GIT_ALLOW_PROTOCOL = 'https'
@@ -239,6 +288,13 @@ function Invoke-MaesterAdoPublicationReversion {
     $commit = (Invoke-ReversionGit $workspace @('commit-tree',$tree,'-p',$ExpectedTip,'-m',"Revert Maester publication $($record.operationId) [$hash]") $author).Output.Trim()
     Assert-ReversionCommit $commit
 
+    $expectedCheckpoint = ConvertTo-Json -Compress -InputObject ([ordered]@{
+      operationId = $record.operationId; expectedTip = $ExpectedTip; planHash = $hash; inverseCommit = $commit
+    })
+    if ($storedCheckpoint -and $storedCheckpoint -cne $expectedCheckpoint) {
+      throw 'Reversion retry differs from the original durable approved checkpoint.'
+    }
+
     if ($current -cne $ExpectedTip) {
       if ($record.state -ceq 'applied' -or
           (Invoke-ReversionGit $workspace @('merge-base','--is-ancestor',$commit,$current) -AcceptedExitCodes @(0,1)).ExitCode -ne 0) {
@@ -252,6 +308,7 @@ function Invoke-MaesterAdoPublicationReversion {
       $network.MAESTER_REVERT_COMMIT = $commit
       $network.MAESTER_REVERT_REF = $branch
       $network.MAESTER_REVERT_TIP = $ExpectedTip
+      if (-not $storedCheckpoint) { Write-ReversionCheckpoint $checkpointPath $expectedCheckpoint }
       $null = Set-MaesterOwnedOperationState -Session $Session -OperationId $OperationId.ToString('D') -State deleting
       # Normal fast-forward only. The hook binds the server-advertised old ref;
       # Git's ref update rejects changes between negotiation and the server write.

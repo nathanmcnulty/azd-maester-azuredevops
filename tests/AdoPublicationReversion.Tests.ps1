@@ -17,10 +17,10 @@ BeforeAll {
     Invoke-FixtureGit rev-parse HEAD
   }
   function Add-PublicationReceipt {
-    param([AllowEmptyString()][string]$Before, [string]$After, [string[]]$Files, [switch]$Pending)
+    param([AllowEmptyString()][string]$Before, [string]$After, [string[]]$Files, [switch]$Pending, [string]$Branch = 'refs/heads/main')
     $record = Start-MaesterOwnedOperation -Session $session -Key "Publication:repo:main:${After}" -Kind AdoRepositoryPublication `
       -Ownership Mutation -PlanHash ('b' * 64) -Expected @{
-        organizationId = $binding.organizationId; projectId = $binding.projectId; repositoryId = $repositoryId; branch = 'refs/heads/main'
+        organizationId = $binding.organizationId; projectId = $binding.projectId; repositoryId = $repositoryId; branch = $Branch
       } -Before @{ commitId = $Before; files = $Files } -After @{ commitId = $After; files = $Files }
     if ($Pending) { return $record.operationId }
     (Complete-MaesterOwnedOperation -Session $session -OperationId $record.operationId -ExactIds @{
@@ -153,6 +153,13 @@ Describe 'Exact reused repository publication reversion' {
     (Get-MaesterOwnershipJournal $session).records[0].state | Should -BeExactly deleting
   }
 
+  It 'rejects an acknowledged non-head Git ref before contacting the remote' {
+    Set-Content $newFile 'new'
+    $published = Save-FixtureCommit 'publication'
+    $arguments.OperationId = Add-PublicationReceipt '' $published @('new.yml') -Branch 'refs/tags/main'
+    { Invoke-MaesterAdoPublicationReversion @arguments } | Should -Throw '*refs/heads/*'
+  }
+
   It 'requires PowerShell 7.6 for both publication scripts' {
     $paths = Get-ChildItem (Join-Path $root 'scripts/publication') -File
     $paths.Count | Should -Be 2
@@ -177,9 +184,93 @@ Describe 'Exact reused repository publication reversion' {
       Should -Throw '*transport failed*'
     (Get-MaesterOwnershipJournal $session).records[0].state | Should -BeExactly deleting
     (Invoke-FixtureGit ls-remote $remote refs/heads/main).Split("`t")[0] | Should -BeExactly $published
+    $checkpoint = "$($session.JournalPath).reversion-$($arguments.OperationId).json"
+    $saved = [IO.File]::ReadAllText($checkpoint)
+    $tuple = ConvertFrom-Json $saved
+    $tuple.expectedTip | Should -BeExactly $published
+    $tuple.planHash | Should -BeExactly $plan.planHash
+    $tuple.inverseCommit | Should -Match '^[0-9a-f]{40}$'
+    { Invoke-MaesterAdoPublicationReversion @arguments -ExpectedTip $published } | Should -Throw '*already recorded*'
+    [IO.File]::WriteAllText($checkpoint, ($saved.Replace($tuple.inverseCommit, ('a' * 40))))
+    { Invoke-MaesterAdoPublicationReversion @arguments -Apply -ExpectedTip $published -ApprovedPlanHash $plan.planHash } |
+      Should -Throw '*original durable approved checkpoint*'
+    [IO.File]::WriteAllText($checkpoint, $saved)
     Remove-Item -LiteralPath $hook -Force
     $result = Invoke-MaesterAdoPublicationReversion @arguments -Apply -ExpectedTip $published -ApprovedPlanHash $plan.planHash
     $result.state | Should -BeExactly Reverted
     (Get-MaesterOwnershipJournal $session).records[0].state | Should -BeExactly deleted
+  }
+}
+
+Describe 'Publication reversion entrypoint provider URL verification' {
+  BeforeEach {
+    $project = (New-Item -ItemType Directory (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))).FullName
+    $binding = @{
+      environmentName = 'test'; tenantId = '11111111-1111-4111-8111-111111111111'; subscriptionId = '22222222-2222-4222-8222-222222222222'
+      solutionName = 'azure-devops'; resourceGroupId = '/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-test'
+      setupClientId = '99999999-9999-4999-8999-999999999999'; organizationId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+      projectId = '33333333-3333-4333-8333-333333333333'; adoProjectId = '33333333-3333-4333-8333-333333333333'
+      organizationName = 'fixture'; projectName = 'Fixture Project'; adoOrganizationUrl = 'https://dev.azure.com/fixture'
+    }
+    $repositoryId = '44444444-4444-4444-8444-444444444444'
+    $session = Open-MaesterOwnershipJournal -ProjectRoot $project -Binding $binding
+    try { $operation = Add-PublicationReceipt ('a' * 40) ('c' * 40) @('azure-pipelines.yml') }
+    finally { $session.Dispose() }
+    $entry = Join-Path $root 'scripts/publication/Invoke-AdoPublicationReversion.ps1'
+    $params = @{ ProjectRoot = $project; EnvironmentName = 'test'; TenantId = $binding.tenantId; SubscriptionId = $binding.subscriptionId; OperationId = $operation }
+    $global:MaesterReversionOfflineRepo = @{ id = $repositoryId; name = 'Fixture Repo'; project = @{ id = $binding.projectId; name = 'Fixture Project' }; remoteUrl = '' }
+    $global:MaesterReversionOfflineOrg = $binding.organizationId
+    Import-Module (Join-Path $vendor 'Maester-SetupHelpers.psm1')
+    Mock Import-Module {}
+    Mock Get-AzCliAccessToken { 'offline-token' }
+    Mock Get-AzCliSubscriptionContext { @{ state = 'Enabled' } }
+    Mock Invoke-RestMethod {
+      if ($MaximumRedirection -ne 0 -or $Headers.Authorization -cne 'Bearer offline-token') { throw 'Unsafe API request.' }
+      if ($Uri.AbsolutePath -ceq '/fixture/_apis/connectionData') { return @{ instanceId = $global:MaesterReversionOfflineOrg } }
+      if ($Uri.AbsolutePath -ceq '/fixture/33333333-3333-4333-8333-333333333333/_apis/git/repositories/44444444-4444-4444-8444-444444444444') {
+        return $global:MaesterReversionOfflineRepo
+      }
+      throw 'Unexpected API request.'
+    }
+    Mock Invoke-MaesterAdoPublicationReversion {
+      & $AssertProviderTarget
+      $Remote
+    }
+  }
+
+  AfterEach {
+    Remove-Variable MaesterReversionOfflineOrg, MaesterReversionOfflineRepo -Scope Global -ErrorAction SilentlyContinue
+  }
+
+  It 'canonicalizes the provider username while keeping the exact verified repository path' -ForEach @(
+    @{ Decoration = 'FiXtUrE@' }
+    @{ Decoration = '' }
+  ) {
+    $global:MaesterReversionOfflineRepo.remoteUrl = "https://${Decoration}dev.azure.com/fixture/Fixture%20Project/_git/Fixture%20Repo"
+    & $entry @params | Should -BeExactly 'https://dev.azure.com/fixture/33333333-3333-4333-8333-333333333333/_git/44444444-4444-4444-8444-444444444444'
+    Should -Invoke Invoke-RestMethod -Times 4 -Exactly
+    Should -Invoke Get-AzCliSubscriptionContext -Times 1 -Exactly
+  }
+
+  It 'rejects <Url> before doing Git transport' -ForEach @(
+    @{ Url = 'https://fixture:password@dev.azure.com/fixture/Fixture%20Project/_git/Fixture%20Repo' }
+    @{ Url = 'https://different@dev.azure.com/fixture/Fixture%20Project/_git/Fixture%20Repo' }
+    @{ Url = 'https://fixture@foreign.invalid/fixture/Fixture%20Project/_git/Fixture%20Repo' }
+    @{ Url = 'https://fixture@dev.azure.com/other/Fixture%20Project/_git/Fixture%20Repo' }
+    @{ Url = 'https://fixture@dev.azure.com/fixture/Fixture%20Project/_git/other' }
+    @{ Url = 'https://fixture@dev.azure.com/fixture/Fixture%20Project/_git/Fixture%20Repo?x=1' }
+    @{ Url = 'https://fixture@dev.azure.com/fixture/Fixture%20Project/_git/Fixture%20Repo#jump' }
+    @{ Url = 'https://fixture@dev.azure.com/fixture/Fixture%20Project/_git/%2E%2E%2Fother' }
+  ) {
+    $global:MaesterReversionOfflineRepo.remoteUrl = $Url
+    { & $entry @params } | Should -Throw '*approved HTTPS Git URL*'
+    Should -Invoke Invoke-MaesterAdoPublicationReversion -Times 0 -Exactly
+  }
+
+  It 'rejects a lookalike repository URL when its GUID response does not match' {
+    $global:MaesterReversionOfflineRepo.remoteUrl = 'https://fixture@dev.azure.com/fixture/Fixture%20Project/_git/Fixture%20Repo'
+    $global:MaesterReversionOfflineRepo.id = '55555555-5555-4555-8555-555555555555'
+    { & $entry @params } | Should -Throw '*different organization, project or repository*'
+    Should -Invoke Invoke-MaesterAdoPublicationReversion -Times 0 -Exactly
   }
 }
