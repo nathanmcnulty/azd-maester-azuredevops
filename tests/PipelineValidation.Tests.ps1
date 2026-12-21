@@ -85,6 +85,11 @@ Describe 'Maester assessment outcome boundary' {
       $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-VerifiedMaesterFindingCount'
     }, $true)
     . ([scriptblock]::Create($functionAst.Extent.Text))
+    $discoveryAst = $ast.Find({
+      param($node)
+      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterAssessmentRequests'
+    }, $true)
+    . ([scriptblock]::Create($discoveryAst.Extent.Text))
     $outputInitializer = $ast.Find({
       param($node)
       $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Initialize-MaesterPipelineOutputFolder'
@@ -105,6 +110,39 @@ Describe 'Maester assessment outcome boundary' {
       Tests = @([pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() })
     }
     Set-Content -LiteralPath $path -Value '<test-results failures="0" errors="0" />'
+  }
+
+  It 'distinguishes the MT.1024 request from unrelated or empty discovery at <Site>' -ForEach @(
+    @{ Site = 'exact-401'; Expected = '*could not read the Entra recommendations*'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 13; Status = 401; Blocked = $true }
+    @{ Site = 'exact-403'; Expected = '*could not read the Entra recommendations*'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 13; Status = 403; Blocked = $true }
+    @{ Site = 'empty-foreach'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 11; Status = 0; Blocked = $false }
+    @{ Site = 'foreign-file'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Other/Entra'; Line = 13; Status = 401; Blocked = $false }
+    @{ Site = 'entitlement-403'; Expected = '*unauthorized or forbidden Graph read*'; Folder = 'Maester/Entra'; File = 'Test-MtEntitlementManagementValidResourceRoles.Tests.ps1'; Line = 3; Status = 403; Blocked = $true }
+    @{ Site = 'entitlement-404'; Folder = 'Maester/Entra'; File = 'Test-MtEntitlementManagementDeletedGroups.Tests.ps1'; Line = 3; Status = 404; Blocked = $false }
+    @{ Site = 'unrelated-403'; Folder = 'Maester/Entra'; File = 'Test-Unrelated.Tests.ps1'; Line = 3; Status = 403; Blocked = $false }
+  ) {
+    $testRoot = Join-Path $TestDrive $Site
+    $directory = Join-Path $testRoot $Folder
+    $null = New-Item -ItemType Directory -Path $directory -Force
+    $file = Join-Path $directory $File
+    $failure = if ($Status) { 'throw [Net.Http.HttpRequestException]::new("Synthetic denial", $null, [Net.HttpStatusCode]{0})' -f $Status }
+    else { 'throw [ArgumentException]::new("Empty ForEach", "ForEach")' }
+    Set-Content -LiteralPath $file -Value (@('# Fixture') * ($Line - 1) + $failure)
+    function Invoke-DiscoveryFixture {
+      [CmdletBinding()]
+      param([string]$Path)
+      try { & $Path } catch {}
+    }
+    Invoke-DiscoveryFixture -Path $file -ErrorVariable capturedErrors
+    @($capturedErrors).Count | Should -BeGreaterThan 0
+    if ($Blocked) {
+      { Assert-MaesterAssessmentRequests -TestsPath $testRoot -InvocationErrors $capturedErrors } |
+        Should -Throw $Expected
+    }
+    else {
+      { Assert-MaesterAssessmentRequests -TestsPath $testRoot -InvocationErrors $capturedErrors } |
+        Should -Not -Throw
+    }
   }
 
   It 'accepts a completed clean assessment and its NUnit evidence' {
@@ -157,6 +195,51 @@ Describe 'Maester assessment outcome boundary' {
     Set-Content -LiteralPath $path -Value '<test-results failures="1" errors="0" />'
     { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path } |
       Should -Throw '*execution error in an assessment row*'
+  }
+
+  It 'checks completion detail for <Id> with <Detail>' -ForEach @(
+    @{ Id = 'MT.1024.synthetic'; Detail = 'operational'; Blocked = $true }
+    @{ Id = 'MT.1070'; Detail = 'operational'; Blocked = $true }
+    @{ Id = 'MT.1106'; Detail = 'missing'; Blocked = $true }
+    @{ Id = 'MT.1107'; Detail = 'missing'; Blocked = $true }
+    @{ Id = 'MT.1108'; Detail = 'missing'; Blocked = $true }
+    @{ Id = 'MT.1109'; Detail = 'missing'; Blocked = $true }
+    @{ Id = 'MT.1110'; Detail = 'missing'; Blocked = $true }
+    @{ Id = 'MT.1070'; Detail = 'ordinary'; Blocked = $false }
+    @{ Id = 'MT.1024.synthetic'; Detail = 'ordinary'; Blocked = $false }
+    @{ Id = 'MT.10240.synthetic'; Detail = 'missing'; Blocked = $false }
+    @{ Id = 'MT.11060'; Detail = 'missing'; Blocked = $false }
+    @{ Id = 'MT.1005'; Detail = 'missing'; Blocked = $false }
+  ) {
+    $assertion = [Management.Automation.ErrorRecord]::new([Exception]::new('Synthetic assertion'), 'PesterAssertionFailed', 'InvalidResult', $null)
+    $assessment.Result = 'Failed'
+    $assessment.PassedCount = 0
+    $assessment.FailedCount = 1
+    $assessment.Tests[0] = [pscustomobject]@{
+      Id = $Id
+      Result = 'Failed'
+      ErrorRecord = @($assertion)
+      ResultDetail = switch -CaseSensitive ($Detail) {
+        'operational' { @{
+          TestSkipped = 'Error'
+          SkippedReason = 'An error occurred while running the test. Status: 401 (Unauthorized)'
+          TestResult = 'Error. An error occurred while running the test.'
+        } }
+        'ordinary' { @{
+          TestSkipped = ''
+          SkippedReason = $null
+          TestResult = 'Policy permits unauthorized devices and a catalog name contains Forbidden.'
+        } }
+      }
+    }
+    Set-Content -LiteralPath $path -Value '<testsuites failures="1" errors="0" />'
+    if ($Blocked) {
+      { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path } |
+        Should -Throw '*lacked completed policy evidence*'
+    }
+    else {
+      Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path | Should -Be 1
+    }
   }
 
   It 'reports only a bounded count when an otherwise clean result is accompanied by errors' {
