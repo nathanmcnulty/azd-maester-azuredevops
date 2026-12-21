@@ -175,7 +175,10 @@ Describe 'Actual setup and pipeline target control flow (offline)' {
   It 'does not queue a same-name definition after a <Mismatch> mismatch' -ForEach @(
     @{ Mismatch = 'repository' }
     @{ Mismatch = 'YAML path' }
+    @{ Mismatch = 'ordinal YAML path' }
+    @{ Mismatch = 'extra YAML separator' }
     @{ Mismatch = 'branch' }
+    @{ Mismatch = 'ordinal branch' }
     @{ Mismatch = 'revision' }
   ) {
     $project = '33333333-3333-4333-8333-333333333333'
@@ -186,10 +189,15 @@ Describe 'Actual setup and pipeline target control flow (offline)' {
       repository = [pscustomobject]@{ id = $repo; type = 'TfsGit'; defaultBranch = 'refs/heads/main' }
       process = [pscustomobject]@{ yamlFilename = 'azure-pipelines.yml' }
     }
-    if ($Mismatch -eq 'repository') { $global:AdoGuardFixture.Definition.repository.id = '55555555-5555-4555-8555-555555555555' }
-    elseif ($Mismatch -eq 'branch') { $global:AdoGuardFixture.Definition.repository.defaultBranch = 'refs/heads/Main' }
-    elseif ($Mismatch -eq 'revision') { $global:AdoGuardFixture.Definition.revision = 4 }
-    else { $global:AdoGuardFixture.Definition.process.yamlFilename = 'Azure-pipelines.yml' }
+    switch ($Mismatch) {
+      'repository' { $global:AdoGuardFixture.Definition.repository.id = '55555555-5555-4555-8555-555555555555' }
+      'YAML path' { $global:AdoGuardFixture.Definition.process.yamlFilename = 'Azure-pipelines.yml' }
+      'ordinal YAML path' { $global:AdoGuardFixture.Definition.process.yamlFilename = "azure-pipe$([char]0x00ad)lines.yml" }
+      'extra YAML separator' { $global:AdoGuardFixture.Definition.process.yamlFilename = '//azure-pipelines.yml' }
+      'branch' { $global:AdoGuardFixture.Definition.repository.defaultBranch = 'refs/heads/Main' }
+      'ordinal branch' { $global:AdoGuardFixture.Definition.repository.defaultBranch = "refs/heads/ma$([char]0x00ad)in" }
+      'revision' { $global:AdoGuardFixture.Definition.revision = 4 }
+    }
     $message = if ($Mismatch -eq 'revision') { '*revision changed before queueing*' } else { '*does not match the selected project, repository, YAML path, and branch*' }
     { & $script:pipelinePath -SubscriptionId $SubscriptionId -TenantId $TenantId -AdoOrganization org -AdoProject project -PipelineName offline -PipelineId 7 -PipelineRevision 3 -ProjectId $project -RepositoryId $repo -PipelineYamlPath '/azure-pipelines.yml' } |
       Should -Throw $message
