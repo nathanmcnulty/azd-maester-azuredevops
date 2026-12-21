@@ -30,12 +30,22 @@ Import-Module (Join-Path $PSScriptRoot 'Maester-PreDownCleanup.psm1') -ErrorActi
 $infraArgs = @{ProjectRoot=$ProjectRoot;EnvironmentName=$EnvironmentName;SolutionName=$SolutionName;TenantId=$TenantId;SubscriptionId=$SubscriptionId}
 if ($ResourceGroupName) { $infraArgs.ResourceGroupName=$ResourceGroupName }
 $infra = Resolve-MaesterInfrastructureBinding @infraArgs
+if ($infra.TerminalDown) {
+  if ($Phase -ne 'PostDown') { throw 'The generation is already completed down.' }
+  $null = Complete-MaesterInfrastructureDown @infraArgs -ExpectedOwnershipId $infra.OwnershipId -VerifyOnly
+  return @{Completed=$true;TerminalDown=$true}
+}
 $journalPath = Join-Path ([IO.Path]::GetFullPath($ProjectRoot)) ".azure/$EnvironmentName/maester-setup-ownership.json"
+$journalArgs = @{ProjectRoot=$ProjectRoot;EnvironmentName=$EnvironmentName;SolutionName=$SolutionName;TenantId=$TenantId;SubscriptionId=$SubscriptionId}
+if ($infra.InfrastructureOwnershipId) {
+  $journalArgs.InfrastructureOwnershipId = [guid]$infra.InfrastructureOwnershipId
+  $journalPath += ".$($journalArgs.InfrastructureOwnershipId.ToString('N'))"
+}
 $hasJournal = Test-Path -LiteralPath $journalPath
 if ($hasJournal -and -not (Test-Path -LiteralPath $journalPath -PathType Leaf)) { throw 'The external ownership journal path is not a regular file.' }
 if (-not $hasJournal -and $infra.ExternalSetupStarted) { throw 'External setup previously started but its ownership journal is missing. Automatic down is blocked; recover the original receipt first.' }
 $binding = if ($hasJournal) {
-  Resolve-MaesterCleanupBinding -ProjectRoot $ProjectRoot -EnvironmentName $EnvironmentName -SolutionName $SolutionName -TenantId $TenantId -SubscriptionId $SubscriptionId
+  Resolve-MaesterCleanupBinding @journalArgs
 } else {
   @{environmentName=$EnvironmentName;solutionName=$SolutionName;tenantId=$infra.TenantId;subscriptionId=$infra.SubscriptionId;resourceGroupId=$infra.ResourceGroupId}
 }
@@ -78,6 +88,10 @@ if ($Phase -eq 'PreDown') {
 # A direct postdown invocation is not authority: prove exact Azure absence first.
 $null = Test-MaesterCleanupAzureAbsent -Binding $binding
 if (-not $hasJournal) {
+  if (-not $PlanOnly) {
+    $terminal = Complete-MaesterInfrastructureDown @infraArgs -ExpectedOwnershipId $infra.OwnershipId
+    if ($terminal.Status -ceq 'ExternalEvidenceRequired') { throw 'External setup was recorded during postdown. Preserve the journal and rerun cleanup against the exact generation.' }
+  }
   Write-Host 'The exact owned Azure resource group is absent; no external setup was started. Infrastructure receipt retained.'
   return @{Completed=$true;ExternalSetupStarted=$false;ResourceGroupId=$binding.resourceGroupId}
 }
@@ -96,4 +110,9 @@ if ($InteractiveConsent -and -not $AllowInteractiveGraphLogin -and $scopes.Count
 }
 $cleanup = @{ProjectRoot=$ProjectRoot;Binding=$binding;AllowInteractiveGraphLogin=$AllowInteractiveGraphLogin;AllowGraphContextReplacement=$AllowGraphContextReplacement}
 if ($PlanOnly) { return Get-MaesterOwnedCleanupPlan @cleanup }
-return Invoke-MaesterOwnedCleanupPostDown @cleanup -ApprovedPlanHash $ApprovedPlanHash -InteractiveConsent:$InteractiveConsent
+$result = Invoke-MaesterOwnedCleanupPostDown @cleanup -ApprovedPlanHash $ApprovedPlanHash -InteractiveConsent:$InteractiveConsent
+if ($result.Completed -and $infra.InfrastructureOwnershipId) {
+  $terminal = Complete-MaesterInfrastructureDown @infraArgs -ExpectedOwnershipId $infra.OwnershipId -JournalBinding $binding
+  $result.GenerationResetStatus = $terminal.Status
+}
+return $result

@@ -358,7 +358,8 @@ function Invoke-GraphRestRequest {
     [Parameter(Mandatory)][string]$Uri,
     $Body,
     [string]$ContentType = 'application/json',
-    [string]$TenantId
+    [string]$TenantId,
+    [switch]$PreserveDateStrings
   )
 
   if ($null -eq $script:MaesterGraphSession) {
@@ -381,6 +382,12 @@ function Invoke-GraphRestRequest {
   if ($PSBoundParameters.ContainsKey('Body') -and $null -ne $Body) {
     $invokeParams.Body = if ($Body -is [string]) { $Body } else { $Body | ConvertTo-Json -Depth 20 }
     $invokeParams.ContentType = $ContentType
+  }
+  if ($PreserveDateStrings) {
+    # Keep the offset as sent by Graph until the caller validates the timestamp.
+    $invokeParams.OutputType = 'Json'
+    $jsonResponse = Invoke-MgGraphRequest @invokeParams
+    return ConvertFrom-Json -InputObject $jsonResponse -DateKind String -ErrorAction Stop
   }
   return Invoke-MgGraphRequest @invokeParams
 }
