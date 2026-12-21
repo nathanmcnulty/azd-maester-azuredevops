@@ -1,3 +1,17 @@
+parameters:
+- name: enableCustomTests
+  displayName: Run an approved custom test package
+  type: boolean
+  default: false
+- name: approvedCheckout
+  displayName: Approved Azure Repos commit SHA
+  type: string
+  default: none
+- name: approvedManifest
+  displayName: Approved custom test manifest SHA-256
+  type: string
+  default: none
+
 trigger: none
 pr: none
 
@@ -10,7 +24,10 @@ schedules:
     - __DEFAULT_BRANCH__
 
 pool:
-  vmImage: windows-2022
+  ${{ if eq(parameters.enableCustomTests, true) }}:
+    vmImage: ubuntu-24.04
+  ${{ else }}:
+    vmImage: windows-2022
 
 variables:
   ServiceConnection: '__SERVICE_CONNECTION__'
@@ -25,10 +42,8 @@ variables:
   SubscriptionId: '__SUBSCRIPTION_ID__'
   ClientId: '__CLIENT_ID__'
   MailRecipient: '__MAIL_RECIPIENT__'
-  PermissionProfile: '__PERMISSION_PROFILE__'
-  IncludeMailSend: '__INCLUDE_MAIL_SEND__'
-  IncludeReportSettingsWrite: '__INCLUDE_REPORT_SETTINGS_WRITE__'
   FailOnTestFailures: '__FAIL_ON_TEST_FAILURES__'
+  MaesterDiagnosticOutputReady: 'false'
 
 jobs:
 - job: MaesterRun
@@ -49,8 +64,20 @@ jobs:
           throw 'PowerShell 7.6 or newer is required. Select an agent with a supported pwsh installation.'
         }
 
+  - ${{ if eq(parameters.enableCustomTests, true) }}:
+    - pwsh: |
+        if ($env:BUILD_REASON -cne 'Manual' -or $PSVersionTable.PSVersion -lt [version]'7.6') {
+          throw 'Approved custom tests require a manual run and PowerShell 7.6 or newer.'
+        }
+      displayName: Check the approved custom test runtime
+
   - task: AzureCLI@2
     displayName: Run Maester
+    ${{ if eq(parameters.enableCustomTests, true) }}:
+      env:
+        MAESTER_APPROVED_CHECKOUT: ${{ parameters.approvedCheckout }}
+        MAESTER_APPROVED_MANIFEST: ${{ parameters.approvedManifest }}
+        MAESTER_APPROVED_ARCHIVE_ID: '__STORAGE_ACCOUNT_RESOURCE_ID__'
     inputs:
       azureSubscription: '$(ServiceConnection)'
       scriptType: pscore
@@ -69,23 +96,22 @@ jobs:
         -SubscriptionId "$(SubscriptionId)"
         -ClientId "$(ClientId)"
         -MailRecipient "$(MailRecipient)"
-        -PermissionProfile "$(PermissionProfile)"
-        -IncludeMailSend $(IncludeMailSend)
-        -IncludeReportSettingsWrite $(IncludeReportSettingsWrite)
         -FailOnTestFailures $(FailOnTestFailures)
+        ${{ iif(parameters.enableCustomTests, '-EnableCustomTests', '') }}
 
-  - publish: $(System.DefaultWorkingDirectory)/test-results
-    displayName: Publish Maester Html Report
-    artifact: TestResults
-    condition: always()
+  - ${{ if eq(parameters.enableCustomTests, false) }}:
+    - publish: $(System.DefaultWorkingDirectory)/test-results
+      displayName: Publish Maester Html Report
+      artifact: TestResults
+      condition: and(always(), eq(variables['MaesterDiagnosticOutputReady'], 'true'))
 
-  - task: PublishTestResults@2
-    displayName: Publish Pester Test Results
-    condition: always()
-    inputs:
-      testResultsFormat: JUnit
-      searchFolder: '$(System.DefaultWorkingDirectory)/test-results'
-      testResultsFiles: 'test-results.xml'
-      failTaskOnFailedTests: false
-      failTaskOnFailureToPublishResults: true
-      failTaskOnMissingResultsFile: true
+    - task: PublishTestResults@2
+      displayName: Publish Pester Test Results
+      condition: and(always(), eq(variables['MaesterDiagnosticOutputReady'], 'true'))
+      inputs:
+        testResultsFormat: NUnit
+        searchFolder: '$(System.DefaultWorkingDirectory)/test-results'
+        testResultsFiles: 'test-results.xml'
+        failTaskOnFailedTests: false
+        failTaskOnFailureToPublishResults: true
+        failTaskOnMissingResultsFile: true

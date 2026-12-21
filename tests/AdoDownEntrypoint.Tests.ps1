@@ -71,6 +71,7 @@ BeforeAll {
     Mock Invoke-RestMethod {
       @{ value = @(@{ id = $global:AdoDownFixture.Repo; name = 'repo' }) }
     } -ParameterFilter { $Method -eq 'GET' -and "$Uri" -ceq 'https://dev.azure.com/org/project/_apis/git/repositories?api-version=7.1-preview.1' }
+    $f.Environment.PERMISSION_PROFILE = 'Extended'
     $f.Environment.AZDO_ORGANIZATION = 'org'
     $f.Environment.AZDO_PROJECT = 'project'
     $f.Environment.AZDO_REPOSITORY = 'repo'
@@ -200,7 +201,8 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
       if ($Path -like '*/Microsoft.Authorization/locks?*') {
         return @{ StatusCode = 200; Value = @{ value = @(if ($f.LockPresent) { @{ id = $f.LockId; properties = @{ level = 'CanNotDelete' } } }) } }
       }
-      @{ StatusCode = $(if ($f.ArmPresent) { 200 } else { 404 }); Value = $f.Group }
+      if ($f.ArmPresent) { return @{ StatusCode = 200; Value = $f.Group } }
+      @{ StatusCode = 404; Value = @{ error = @{ code = 'ResourceGroupNotFound' } } }
     }
     Mock Invoke-MaesterCleanupArmRequest -ModuleName Maester-PreDownCleanup {
       param($Binding, $Method, $ResourceId, $ApiVersion, $Query)

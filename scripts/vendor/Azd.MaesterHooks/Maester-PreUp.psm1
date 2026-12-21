@@ -14,7 +14,8 @@ function Invoke-MaesterPreUp {
     [switch]$RequireGit,
     [switch]$RequireAdopsModule,
     [scriptblock]$BeforeOwnership,
-    [switch]$PassThru
+    [switch]$PassThru,
+    [ValidateSet('2.2.0', '2.3.0')][string]$MaesterVersion
   )
   Invoke-MaesterPreProvision @PSBoundParameters -Configure
 }

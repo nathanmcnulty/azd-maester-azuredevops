@@ -77,7 +77,7 @@ function Get-MaesterSetupAccessPlan {
     [string]$SecurityGroupObjectId,
     [string]$SecurityGroupDisplayName,
     [Parameter(Mandatory)][hashtable]$ArmHeaders,
-    [ValidateSet('Minimal', 'Full', 'Extended')][string]$PermissionProfile = 'Full',
+    [ValidateSet('Minimal', 'Extended')][string]$PermissionProfile = 'Extended',
     [bool]$IncludeMailSend = $false,
     [bool]$IncludeReportSettingsWrite = $false,
     [switch]$IncludeExchange,
@@ -90,7 +90,7 @@ function Get-MaesterSetupAccessPlan {
   $grantTarget = $ado.grantTarget
   $grantScript = Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1'
   $graphPlan = & $grantScript -TenantId $TenantId -PrincipalObjectId $PrincipalObjectId `
-    -PermissionProfile $PermissionProfile -IncludeMailSend $IncludeMailSend -IncludeReportSettingsWrite $IncludeReportSettingsWrite @grantTarget
+    -MaesterVersion '2.2.0' -PermissionProfile $PermissionProfile -IncludeMailSend $IncludeMailSend -IncludeReportSettingsWrite $IncludeReportSettingsWrite @grantTarget
   if (-not $graphPlan -or $graphPlan.schemaVersion -cne '1.0' -or $graphPlan.planHash -notmatch '^[a-f0-9]{64}$') {
     throw 'The canonical Graph permission planner did not return a versioned plan.'
   }
@@ -489,7 +489,7 @@ function Invoke-MaesterSetupAccessPlan {
   $grantScript = Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1'
   $grantTarget = @{}; foreach ($key in $plan.details.grantTarget.Keys) { $grantTarget[$key] = $plan.details.grantTarget[$key] }
   $null = & $grantScript -TenantId $PlanParameters.TenantId -PrincipalObjectId $PlanParameters.PrincipalObjectId `
-    -PermissionProfile $PlanParameters.PermissionProfile -IncludeMailSend $PlanParameters.IncludeMailSend `
+    -MaesterVersion '2.2.0' -PermissionProfile $PlanParameters.PermissionProfile -IncludeMailSend $PlanParameters.IncludeMailSend `
     -IncludeReportSettingsWrite $PlanParameters.IncludeReportSettingsWrite -Apply -ApprovedPlanHash $graphPlan.planHash -OwnershipSession $OwnershipSession @grantTarget
   $receipts = @{ AZDO_BASE_ROLE_ASSIGNMENT_IDS = @(); EXO_APPROLE_ASSIGNMENT_IDS = @(); TEAMS_READER_ROLE_ASSIGNMENT_IDS = @(); AZURE_ROLE_ASSIGNMENT_IDS = @() }
   # Keep the reviewed, hashed plan immutable; resolved IDs are execution output.

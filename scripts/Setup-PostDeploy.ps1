@@ -20,8 +20,8 @@ param(
   [string]$SecurityGroupDisplayName,
 
   [Parameter(Mandatory = $false)]
-  [ValidateSet('Minimal', 'Full', 'Extended')]
-  [string]$PermissionProfile = 'Full',
+  [ValidateSet('Minimal', 'Extended')]
+  [string]$PermissionProfile = 'Extended',
 
   [Parameter(Mandatory = $false)]
   [switch]$IncludeExchange,
@@ -441,14 +441,14 @@ Set-Location $projectRoot
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-SetupHelpers.psm1') -Force
 Import-Module Az.Accounts -Force
 
-$envLines = @{}
-try {
-  $initialEnvArgs = @('env', 'get-values', '--output', 'json')
-  if ($EnvironmentName) { $initialEnvArgs += @('-e', $EnvironmentName) }
-  $envLines = (& azd @initialEnvArgs 2>$null | ConvertFrom-Json -AsHashtable)
-}
-catch {
-  $envLines = @{}
+$initialEnvArgs = @('env', 'get-values', '--output', 'json')
+if ($EnvironmentName) { $initialEnvArgs += @('-e', $EnvironmentName) }
+$rawValues = & azd @initialEnvArgs 2>$null
+if ($LASTEXITCODE -ne 0) { throw 'Could not read azd environment values for setup.' }
+$envLines = ConvertFrom-MaesterExactJsonObject ($rawValues -join "`n")
+if ($envLines['AZURE_ENV_NAME'] -isnot [string] -or
+    ($EnvironmentName -and -not [string]::Equals($EnvironmentName, $envLines['AZURE_ENV_NAME'], [StringComparison]::Ordinal))) {
+  throw 'Setup could not verify the selected azd environment identity.'
 }
 
 if (-not $SubscriptionId) {
@@ -469,12 +469,12 @@ if (-not $ResourceGroupName) {
     $ResourceGroupName = "rg-$EnvironmentName"
   }
 }
-if (-not $PSBoundParameters.ContainsKey('PermissionProfile')) {
-  $permissionProfileValue = if ($env:PERMISSION_PROFILE) { $env:PERMISSION_PROFILE } else { Get-EnvValue -Lines $envLines -Name 'PERMISSION_PROFILE' }
-  if (-not [string]::IsNullOrWhiteSpace($permissionProfileValue)) {
-    $PermissionProfile = $permissionProfileValue
-  }
+$savedPermissionProfile = Resolve-Maester22PermissionProfile $envLines['PERMISSION_PROFILE']
+if (($PSBoundParameters.ContainsKey('PermissionProfile') -and -not [string]::Equals($PermissionProfile, $savedPermissionProfile, [StringComparison]::Ordinal)) -or
+    ($env:PERMISSION_PROFILE -and -not [string]::Equals($env:PERMISSION_PROFILE, $savedPermissionProfile, [StringComparison]::Ordinal))) {
+  throw 'The requested permission profile differs from the selected azd environment.'
 }
+$PermissionProfile = $savedPermissionProfile
 
 if (-not $PSBoundParameters.ContainsKey('IncludeExchange')) {
   $includeExchangeValue = if ($env:INCLUDE_EXCHANGE) { $env:INCLUDE_EXCHANGE } else { Get-EnvValue -Lines $envLines -Name 'INCLUDE_EXCHANGE' }
@@ -680,7 +680,6 @@ foreach ($capability in @('IncludeMailSend', 'IncludeReportSettingsWrite')) {
     Set-Variable -Name $capability -Value ($value -eq 'true')
   }
 }
-if ($PermissionProfile -notin @('Minimal', 'Full', 'Extended')) { throw 'Unknown permission profile. Choose Minimal, Full, or legacy Extended.' }
 if ($ApplyBootstrap) { $Bootstrap = $true }
 if ($ApplyPipeline) { $PreparePipeline = $true }
 if (($Bootstrap -and ($PreparePipeline -or $ApprovedPipelinePlanHash)) -or ($PreparePipeline -and ($Apply -or $ApprovedPlanHash))) { throw 'Runtime bootstrap, pipeline preparation and setup access approval are separate stages.' }
@@ -782,9 +781,10 @@ $pipelineRepoPath = $pipelineRepoPath.TrimStart('/')
 
 $templateContent = Get-Content -Path $pipelineTemplatePath -Raw
 $runnerScriptContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Invoke-MaesterAzureDevOpsRun.ps1') -Raw
+$authorizationAssessmentContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Maester.AssessmentAuthorization.psm1') -Raw
+$customAssessmentContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Maester.CustomTests.psm1') -Raw
 $moduleInstallerContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Install-LockedModules.ps1') -Raw
 $driftInputsContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Maester.DriftInputs.psm1') -Raw
-$assessmentEvidenceContent = Get-Content -Path (Join-Path $PSScriptRoot 'Maester.AssessmentEvidence.psm1') -Raw
 $driftRunContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Maester.DriftRun.psm1') -Raw
 $moduleLockContent = Get-Content -Path (Join-Path -Path $projectRoot -ChildPath 'runtime-packages.lock.json') -Raw
 
@@ -792,14 +792,12 @@ $replacementMap = @{
   '__SERVICE_CONNECTION__' = $AdoServiceConnectionName
   '__DEFAULT_BRANCH__' = $DefaultBranch
   '__SCHEDULE_CRON__' = $ScheduleCron
-  '__PERMISSION_PROFILE__' = $PermissionProfile
-  '__INCLUDE_MAIL_SEND__' = ([bool]$IncludeMailSend).ToString().ToLower()
-  '__INCLUDE_REPORT_SETTINGS_WRITE__' = ([bool]$IncludeReportSettingsWrite).ToString().ToLower()
   '__INCLUDE_EXCHANGE__' = ([bool]$IncludeExchange).ToString().ToLower()
   '__INCLUDE_TEAMS__' = ([bool]$IncludeTeams).ToString().ToLower()
   '__INCLUDE_AZURE__' = ([bool]$IncludeAzure).ToString().ToLower()
   '__INCLUDE_WEB_APP__' = ([bool]$includeWebApp).ToString().ToLower()
   '__STORAGE_ACCOUNT_NAME__' = $storageResource.name
+  '__STORAGE_ACCOUNT_RESOURCE_ID__' = $storageResource.id
   '__WEB_APP_NAME__' = $(if ($webAppResource) { $webAppResource.name } else { '' })
   '__WEB_APP_RESOURCE_GROUP__' = $(if ($webAppResource) { $ResourceGroupName } else { '' })
   '__TENANT_ID__' = $TenantId
@@ -831,6 +829,14 @@ $pipelineFiles = @(
     Content = $runnerScriptContent
   },
   [pscustomobject]@{
+    Path = 'scripts/Maester.AssessmentAuthorization.psm1'
+    Content = $authorizationAssessmentContent
+  },
+  [pscustomobject]@{
+    Path = 'scripts/Maester.CustomTests.psm1'
+    Content = $customAssessmentContent
+  },
+  [pscustomobject]@{
     Path = 'scripts/Install-LockedModules.ps1'
     Content = $moduleInstallerContent
   },
@@ -842,7 +848,6 @@ $pipelineFiles = @(
     Path = 'scripts/Maester.DriftRun.psm1'
     Content = $driftRunContent
   },
-  [pscustomobject]@{ Path = 'scripts/Maester.AssessmentEvidence.psm1'; Content = $assessmentEvidenceContent },
   [pscustomobject]@{
     Path = 'runtime-packages.lock.json'
     Content = $moduleLockContent

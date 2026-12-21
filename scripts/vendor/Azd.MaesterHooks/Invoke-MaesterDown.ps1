@@ -114,5 +114,6 @@ $result = Invoke-MaesterOwnedCleanupPostDown @cleanup -ApprovedPlanHash $Approve
 if ($result.Completed -and $infra.InfrastructureOwnershipId) {
   $terminal = Complete-MaesterInfrastructureDown @infraArgs -ExpectedOwnershipId $infra.OwnershipId -JournalBinding $binding
   $result.GenerationResetStatus = $terminal.Status
+  if ($terminal.PSObject.Properties.Name -contains 'Reason') { $result.GenerationResetReason = $terminal.Reason }
 }
 return $result

@@ -4,56 +4,43 @@ Describe 'Maester assessment profile selection' {
   }
   AfterAll { Remove-Module Maester-UpWizard -Force -ErrorAction SilentlyContinue }
 
-  It 'maps an interactive Full choice <answer> to <profile> without including report writes' -ForEach @(
-    @{ answer = ''; profile = 'Full' }, @{ answer = 'n'; profile = 'Minimal' }
+  It 'keeps the locked 2.2 profile <stored> as <expected> with interactive=<interactive>' -ForEach @(
+    @{ stored = ''; expected = 'Extended'; interactive = $false }
+    @{ stored = 'Minimal'; expected = 'Minimal'; interactive = $false }
+    @{ stored = 'Extended'; expected = 'Extended'; interactive = $false }
+    @{ stored = 'Minimal'; expected = 'Minimal'; interactive = $true }
+    @{ stored = 'Extended'; expected = 'Extended'; interactive = $true }
   ) {
-    InModuleScope Maester-UpWizard -Parameters @{ answer = $answer; profile = $profile } {
-      Mock Test-InteractiveWizard { $true }
+    InModuleScope Maester-UpWizard -Parameters @{ stored = $stored; expected = $expected; interactive = $interactive } {
+      Mock Test-InteractiveWizard { $interactive }
       Mock Get-AzdEnvironmentValues { @{
+        AZURE_ENV_NAME = 'offline'; PERMISSION_PROFILE = $stored
         INCLUDE_WEB_APP = 'false'; INCLUDE_EXCHANGE = 'false'; INCLUDE_TEAMS = 'false'; INCLUDE_AZURE = 'false'
-        AZDO_ORGANIZATION = 'org'; AZDO_PROJECT = 'project'; AZDO_REPOSITORY = 'repo'; MAESTER_SETUP_CLIENT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; MAESTER_SETUP_ACCOUNT = 'admin@example.com'
-      } }
-      Mock Read-Host { if ($Prompt -like 'Grant the permissions needed for the full assessment?*') { return $answer }; return 'n' }
-      Mock Set-AzdEnvValueStrict {}
-      Invoke-MaesterUpWizard -SolutionName azure-devops -SubscriptionId '11111111-1111-4111-8111-111111111111'
-      Should -Invoke Read-Host -Times 1 -ParameterFilter { $Prompt -ceq 'Grant the permissions needed for the full assessment? [Y/n]' }
-      Should -Invoke Set-AzdEnvValueStrict -Times 1 -ParameterFilter { $Name -ceq 'PERMISSION_PROFILE' -and $Value -ceq $profile }
-      Should -Invoke Set-AzdEnvValueStrict -Times 1 -ParameterFilter { $Name -ceq 'INCLUDE_REPORT_SETTINGS_WRITE' -and $Value -ceq 'false' }
-      Should -Invoke Set-AzdEnvValueStrict -Times 1 -ParameterFilter { $Name -ceq 'INCLUDE_MAIL_SEND' -and $Value -ceq 'false' }
-    }
-  }
-
-  It 'keeps noninteractive <stored> as <expected> without permission expansion' -ForEach @(
-    @{ stored = ''; expected = 'Minimal' }, @{ stored = 'Minimal'; expected = 'Minimal' },
-    @{ stored = 'Extended'; expected = 'Extended' }, @{ stored = 'Full'; expected = 'Full' }
-  ) {
-    InModuleScope Maester-UpWizard -Parameters @{ stored = $stored; expected = $expected } {
-      Mock Test-InteractiveWizard { $false }
-      Mock Get-AzdEnvironmentValues { @{
-        PERMISSION_PROFILE = $stored
-        AZDO_ORGANIZATION = 'org'; AZDO_PROJECT = 'project'; AZDO_REPOSITORY = 'repo'; MAESTER_SETUP_CLIENT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; MAESTER_SETUP_ACCOUNT = 'admin@example.com'
-      } }
-      Mock Read-Host { throw 'No unattended prompts.' }
-      Mock Set-AzdEnvValueStrict {}
-      Invoke-MaesterUpWizard -SolutionName azure-devops -SubscriptionId '11111111-1111-4111-8111-111111111111'
-      Should -Invoke Set-AzdEnvValueStrict -Times 1 -ParameterFilter { $Name -ceq 'PERMISSION_PROFILE' -and $Value -ceq $expected }
-      Should -Invoke Read-Host -Times 0
-    }
-  }
-
-  It 'does not call the legacy Extended profile Full' {
-    InModuleScope Maester-UpWizard {
-      Mock Test-InteractiveWizard { $true }
-      Mock Get-AzdEnvironmentValues { @{
-        PERMISSION_PROFILE = 'Extended'; INCLUDE_WEB_APP = 'false'; INCLUDE_EXCHANGE = 'false'; INCLUDE_TEAMS = 'false'; INCLUDE_AZURE = 'false'
-        AZDO_ORGANIZATION = 'org'; AZDO_PROJECT = 'project'; AZDO_REPOSITORY = 'repo'; MAESTER_SETUP_CLIENT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; MAESTER_SETUP_ACCOUNT = 'admin@example.com'
+        AZDO_ORGANIZATION = 'org'; AZDO_PROJECT = 'project'; AZDO_REPOSITORY = 'repo'
+        MAESTER_SETUP_CLIENT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; MAESTER_SETUP_ACCOUNT = 'admin@example.com'
       } }
       Mock Read-Host { 'n' }
       Mock Set-AzdEnvValueStrict {}
-      Mock Write-Host {}
-      Invoke-MaesterUpWizard -SolutionName azure-devops -SubscriptionId '11111111-1111-4111-8111-111111111111'
-      Should -Invoke Write-Host -Times 1 -ParameterFilter { $Object -like 'Extended is the legacy permission set.*' }
-      Should -Invoke Set-AzdEnvValueStrict -Times 1 -ParameterFilter { $Name -ceq 'PERMISSION_PROFILE' -and $Value -ceq 'Minimal' }
+      Invoke-MaesterUpWizard -SolutionName azure-devops -EnvironmentName offline -MaesterVersion '2.2.0' -SubscriptionId '11111111-1111-4111-8111-111111111111'
+      Should -Invoke Get-AzdEnvironmentValues -Times 2 -Exactly -ParameterFilter { $EnvironmentName -ceq 'offline' -and $RequireExactJson }
+      Should -Invoke Read-Host -Times 0 -Exactly -ParameterFilter { $Prompt -like '*full assessment*' }
+      Should -Invoke Set-AzdEnvValueStrict -Times 1 -Exactly -ParameterFilter { $Name -ceq 'PERMISSION_PROFILE' -and $Value -ceq $expected }
+      Should -Invoke Set-AzdEnvValueStrict -Times 1 -Exactly -ParameterFilter { $Name -ceq 'INCLUDE_REPORT_SETTINGS_WRITE' -and $Value -ceq 'false' }
+      Should -Invoke Set-AzdEnvValueStrict -Times 1 -Exactly -ParameterFilter { $Name -ceq 'INCLUDE_MAIL_SEND' -and $Value -ceq 'false' }
+    }
+  }
+
+  It 'rejects <name> before writing the selected configuration' -ForEach @(
+    @{ name = 'Full'; value = 'Full' }
+    @{ name = 'an array'; value = @('Minimal') }
+    @{ name = 'a case variant'; value = 'minimal' }
+  ) {
+    InModuleScope Maester-UpWizard -Parameters @{ value = $value } {
+      Mock Test-InteractiveWizard { $false }
+      Mock Get-AzdEnvironmentValues { @{ AZURE_ENV_NAME = 'offline'; PERMISSION_PROFILE = $value } }
+      Mock Set-AzdEnvValueStrict {}
+      { Invoke-MaesterUpWizard -SolutionName azure-devops -EnvironmentName offline -MaesterVersion '2.2.0' -SubscriptionId '11111111-1111-4111-8111-111111111111' } | Should -Throw '*requires permission profile Minimal or Extended*'
+      Should -Invoke Set-AzdEnvValueStrict -Times 0 -Exactly
     }
   }
 

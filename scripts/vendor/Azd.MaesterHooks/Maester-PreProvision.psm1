@@ -45,7 +45,10 @@ function Invoke-MaesterPreProvision {
     [switch]$RequireAdopsModule,
 
     [scriptblock]$BeforeOwnership,
-    [switch]$PassThru
+    [switch]$PassThru,
+
+    [ValidateSet('2.2.0', '2.3.0')]
+    [string]$MaesterVersion = '2.3.0'
   )
 
   # Resolve from the named environment, never ambient azd selection or a cached account.
@@ -53,6 +56,10 @@ function Invoke-MaesterPreProvision {
     -SolutionName $SolutionName -SubscriptionId $SubscriptionId -TenantId $TenantId
   $SubscriptionId = $target.binding.subscriptionId
   $TenantId = $target.binding.tenantId
+  $permissionOptions = @{ MaesterVersion = $MaesterVersion }
+  if ($MaesterVersion -ceq '2.2.0') {
+    $permissionOptions.ExpectedPermissionProfile = Resolve-Maester22PermissionProfile $target.values['PERMISSION_PROFILE']
+  }
   if ($Location -and $Location -ine $target.values['AZURE_LOCATION']) {
     throw 'Explicit location differs from the selected azd environment.'
   }
@@ -100,11 +107,16 @@ function Invoke-MaesterPreProvision {
   Push-Location -LiteralPath $target.root
   try {
     Invoke-MaesterUpWizard -SolutionName $SolutionName -SubscriptionId $SubscriptionId `
-      -Location $Location -TenantId $TenantId -EnvironmentName $EnvironmentName -UseSavedConfiguration:(-not $Configure -or $preserveAccess)
+      -Location $Location -TenantId $TenantId -EnvironmentName $EnvironmentName -UseSavedConfiguration:(-not $Configure -or $preserveAccess) @permissionOptions
   } finally { Pop-Location }
 
   $prepared = Resolve-MaesterInfrastructureContext -ProjectRoot $ProjectRoot -EnvironmentName $EnvironmentName `
     -SolutionName $SolutionName -SubscriptionId $SubscriptionId -TenantId $TenantId -ResourceGroupName $target.resourceGroupName
+  $ownershipOptions = @{}
+  if ($MaesterVersion -ceq '2.2.0') {
+    Assert-Maester22PermissionProfile $prepared.values['PERMISSION_PROFILE'] $permissionOptions.ExpectedPermissionProfile
+    $ownershipOptions.ExpectedMaester22PermissionProfile = $permissionOptions.ExpectedPermissionProfile
+  }
   if ($prepared.values['AZURE_LOCATION'] -ine $Location) { throw 'The wizard changed the selected deployment location.' }
   if ($BeforeOwnership) {
     $selectedTarget = [pscustomobject]@{
@@ -124,7 +136,7 @@ function Invoke-MaesterPreProvision {
   # The initializer rereads the exact target before opening the receipt.
   $ownership = Initialize-MaesterInfrastructureOwnership -ProjectRoot $prepared.root -EnvironmentName $EnvironmentName `
     -SolutionName $SolutionName -SubscriptionId $SubscriptionId -TenantId $TenantId `
-    -ResourceGroupName $prepared.resourceGroupName -ExpectedLocation $Location -RequireExisting:$preserveAccess
+    -ResourceGroupName $prepared.resourceGroupName -ExpectedLocation $Location -RequireExisting:$preserveAccess @ownershipOptions
   Write-Host 'Maester selected-target prerequisites and infrastructure ownership preflight passed.'
   if ($PassThru) { return $ownership }
 }

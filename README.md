@@ -7,6 +7,7 @@ Deploys a production-style Maester monitoring solution using Azure DevOps Pipeli
 - Entra workload identity app + federated credential automation
 - Federated application permissions (Graph app roles + optional Exchange/Teams/Azure)
 - Storage-backed report history (`archive`) and latest pointer (`latest/latest.html`)
+- [Approved custom tests](docs/approved-custom-tests.md) as an explicit, separately qualified manual run.
 - Optional App Service + Easy Auth portal in WebApp mode
 
 Local setup and pipeline execution require **PowerShell 7.6 or newer**. See
@@ -19,6 +20,7 @@ After `azd init -t nathanmcnulty/azd-maester-azuredevops`, run from the template
 `azd up`
 
 For offline repository checks, see [the development validation guide](docs/development.md).
+For pipeline failures and report readback, see [assessment diagnostics](docs/assessment-diagnostics.md).
 
 Before setup, an administrator must prepare the dedicated setup public client.
 Postprovision is read-only by default. Fresh runtime identity creation uses
@@ -79,7 +81,7 @@ failing step and status, keeping access tokens and account details private.
 
 ## Versioning and shared components
 
-This template uses the stable Maester module `2.3.0`. Shared azd hooks,
+This template uses the stable Maester module `2.2.0`. Shared azd hooks,
 permission setup, and the optional report web app are vendored from
 `nathanmcnulty/azd-reference` and recorded in `azd-components.lock.json`.
 
@@ -93,12 +95,12 @@ During interactive `azd up`, the preprovision wizard prompts for:
 - Security group object ID (required when Web App is enabled)
 - Azure RBAC scopes (when Azure is enabled)
 - Azure DevOps organization/project (required)
-- Full assessment [Y/n], with separate default-off mail and report-write choices
+- Separate default-off mail and report-write choices
 - Dedicated setup client/account and optional mail recipient
 
 Storage and App Service reports do not require the Microsoft Graph application
 role `Mail.Send`. Leave mail disabled when you only use those report destinations.
-Approved drift rejects a configured mail recipient.
+The locked 2.2 pipeline has no email delivery step. Approved drift rejects a configured mail recipient.
 
 For fresh environments, `preprovision` creates the selected absent dedicated resource group and records its exact creation outcome. Existing groups are never silently adopted for cleanup.
 
@@ -108,7 +110,7 @@ For fresh environments, `preprovision` creates the selected absent dedicated res
 - Prints read-only bootstrap or access plans before setup writes
 - Preserves federated runtime identity and exact repository/endpoint ownership
 - Separately approves runtime app/SP creation, resolved FIC trust and endpoint binding
-- Separately approves Full27, Minimal8 or explicit legacy Extended19 Graph reads
+- Separately approves Graph reads using the selected azd environment’s Minimal (8 roles) or Extended (19 roles) profile. Blank defaults to Extended.
 - Keeps mail, report-setting writes, Exchange, Teams, Azure and Easy Auth optional
 - Revalidates the aggregate delta and rendered source hashes before applying
 - Activates the chosen schedule only after separately approved exact-pipeline
@@ -122,7 +124,7 @@ Setup reuses an existing repository only when it matches the selected project
 and repository name. Teardown preserves an adopted repository and its files.
 Only repositories recorded as created by the current environment are eligible
 for removal. Read [the staged setup workflow](docs/setup-consent.md) and
-[Maester 2.3.0 runtime evidence](docs/runtime-maester-230.md) before applying.
+[locked Maester runtime packages](docs/runtime-package-pins.md) before applying.
 
 Setup verifies the pipeline definition's project, repository, YAML path,
 branch and revision before granting access or starting a run. It grants

@@ -7,6 +7,7 @@ BeforeAll {
   $invokeEnd = $script:runner.IndexOf("Write-Host 'Maester execution completed.'", $invokeStart)
   if ($invokeStart -lt 0 -or $invokeEnd -lt $invokeStart) { throw 'Production Invoke-Maester isolation block was not found.' }
   $script:invokeBlock = [scriptblock]::Create($script:runner.Substring($invokeStart, $invokeEnd - $invokeStart))
+  Import-Module (Join-Path $PSScriptRoot '../scripts/Maester.AssessmentAuthorization.psm1') -Force
   $parameterStart = $script:runner.IndexOf('$maesterInvokeParameters = @{')
   $script:invocationWithParameters = [scriptblock]::Create($script:runner.Substring($parameterStart, $invokeEnd - $parameterStart))
   $script:originalDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
@@ -20,7 +21,6 @@ BeforeAll {
       $OutputFolder,
       $OutputFolderFileName,
       [switch]$DisableTelemetry,
-      [switch]$SkipVersionCheck,
       [switch]$NonInteractive,
       [switch]$PassThru
     )
@@ -71,7 +71,6 @@ Describe 'Default-disabled drift isolation' {
     @{ Approved = $true }
   ) {
     $EnableApprovedDrift = $Approved
-    $includeReportSettingsWriteBool = $false
     $testsRoot = 'fixture-tests'
     $pesterConfiguration = New-PesterConfiguration
     $outputFolder = 'fixture-output'
@@ -81,7 +80,7 @@ Describe 'Default-disabled drift isolation' {
     $script:observedDisableTelemetry = $false
     function Invoke-MaesterApprovedDrift {
       param($Receipt, $RunRoot, $OutputParent, $TestsPath, $SuitePath, $MaesterInvokeParameters)
-      Invoke-Maester @MaesterInvokeParameters
+      Invoke-Maester @MaesterInvokeParameters -PassThru
     }
 
     & $script:invocationWithParameters | Out-Null

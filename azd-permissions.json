@@ -8,132 +8,22 @@
     {
       "resource": "https://graph.microsoft.com",
       "kind": "application",
-      "permission": "AuditLog.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "DeviceManagementConfiguration.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "DeviceManagementManagedDevices.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "DeviceManagementRBAC.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "DeviceManagementServiceConfig.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
       "permission": "Directory.Read.All",
       "principal": "workload",
       "phase": "runtime",
       "feature": "minimal",
       "defaultEnabled": true,
       "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Minimal, Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
+      "rationale": "Roles in the Minimal profile, also included by Extended.",
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
         },
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
         }
       ]
     },
@@ -146,38 +36,16 @@
       "feature": "minimal",
       "defaultEnabled": true,
       "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Minimal, Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
+      "rationale": "Roles in the Minimal profile, also included by Extended.",
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "EntitlementManagement.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
           "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
         }
       ]
     },
@@ -190,104 +58,16 @@
       "feature": "minimal",
       "defaultEnabled": true,
       "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Minimal, Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
+      "rationale": "Roles in the Minimal profile, also included by Extended.",
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "NetworkAccess.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
           "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "OnPremDirectorySynchronization.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "OrgSettings-AppsAndServices.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "OrgSettings-Forms.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
         }
       ]
     },
@@ -300,16 +80,16 @@
       "feature": "minimal",
       "defaultEnabled": true,
       "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Minimal, Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
+      "rationale": "Roles in the Minimal profile, also included by Extended.",
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
         },
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
         }
       ]
     },
@@ -322,126 +102,16 @@
       "feature": "minimal",
       "defaultEnabled": true,
       "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Minimal, Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
+      "rationale": "Roles in the Minimal profile, also included by Extended.",
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "Policy.Read.DeviceConfiguration",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
           "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "PrivilegedAccess.Read.AzureAD",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "legacy-extended",
-      "defaultEnabled": false,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "ReportSettings.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "Reports.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "minimal",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Minimal, Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "RoleEligibilitySchedule.Read.Directory",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
         }
       ]
     },
@@ -454,148 +124,38 @@
       "feature": "minimal",
       "defaultEnabled": true,
       "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Minimal, Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
+      "rationale": "Roles in the Minimal profile, also included by Extended.",
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
         },
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
         }
       ]
     },
     {
       "resource": "https://graph.microsoft.com",
       "kind": "application",
-      "permission": "RoleManagementAlert.Read.Directory",
+      "permission": "Reports.Read.All",
       "principal": "workload",
       "phase": "runtime",
-      "feature": "full",
+      "feature": "minimal",
       "defaultEnabled": true,
       "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
+      "rationale": "Roles in the Minimal profile, also included by Extended.",
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "SecurityIdentitiesHealth.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
           "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "SecurityIdentitiesSensors.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "SharePointTenantSettings.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "Sites.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
-        }
-      ]
-    },
-    {
-      "resource": "https://graph.microsoft.com",
-      "kind": "application",
-      "permission": "ThreatHunting.Read.All",
-      "principal": "workload",
-      "phase": "runtime",
-      "feature": "full",
-      "defaultEnabled": true,
-      "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
-      "evidenceState": "code",
-      "evidence": [
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
-        },
-        {
-          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
         }
       ]
     },
@@ -608,16 +168,258 @@
       "feature": "minimal",
       "defaultEnabled": true,
       "scope": "tenant",
-      "rationale": "Maester 2.3.0 reviewed assessment application role in Minimal, Full, Extended. Full is the new interactive setup default; legacy Extended remains distinct. Only a freshly reviewed missing grant is applied to the selected federated Application service principal; existing grants are preserved.",
+      "rationale": "Roles in the Minimal profile, also included by Extended.",
       "evidenceState": "code",
       "evidence": [
         {
-          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
-          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
         },
         {
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "application",
+      "permission": "DeviceManagementConfiguration.Read.All",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "extended",
+      "defaultEnabled": true,
+      "scope": "tenant",
+      "rationale": "Additional roles in the default Extended helper profile; exclude extended to inspect Minimal.",
+      "evidenceState": "code",
+      "evidence": [
+        {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "application",
+      "permission": "DeviceManagementServiceConfig.Read.All",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "extended",
+      "defaultEnabled": true,
+      "scope": "tenant",
+      "rationale": "Additional roles in the default Extended helper profile; exclude extended to inspect Minimal.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "application",
+      "permission": "DeviceManagementManagedDevices.Read.All",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "extended",
+      "defaultEnabled": true,
+      "scope": "tenant",
+      "rationale": "Additional roles in the default Extended helper profile; exclude extended to inspect Minimal.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "application",
+      "permission": "DeviceManagementRBAC.Read.All",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "extended",
+      "defaultEnabled": true,
+      "scope": "tenant",
+      "rationale": "Additional roles in the default Extended helper profile; exclude extended to inspect Minimal.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "application",
+      "permission": "PrivilegedAccess.Read.AzureAD",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "extended",
+      "defaultEnabled": true,
+      "scope": "tenant",
+      "rationale": "Additional roles in the default Extended helper profile; exclude extended to inspect Minimal.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "application",
+      "permission": "ReportSettings.Read.All",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "extended",
+      "defaultEnabled": true,
+      "scope": "tenant",
+      "rationale": "Additional roles in the default Extended helper profile; exclude extended to inspect Minimal.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "application",
+      "permission": "RoleEligibilitySchedule.Read.Directory",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "extended",
+      "defaultEnabled": true,
+      "scope": "tenant",
+      "rationale": "Additional roles in the default Extended helper profile; exclude extended to inspect Minimal.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "application",
+      "permission": "SecurityIdentitiesHealth.Read.All",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "extended",
+      "defaultEnabled": true,
+      "scope": "tenant",
+      "rationale": "Additional roles in the default Extended helper profile; exclude extended to inspect Minimal.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "application",
+      "permission": "SecurityIdentitiesSensors.Read.All",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "extended",
+      "defaultEnabled": true,
+      "scope": "tenant",
+      "rationale": "Additional roles in the default Extended helper profile; exclude extended to inspect Minimal.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "application",
+      "permission": "SharePointTenantSettings.Read.All",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "extended",
+      "defaultEnabled": true,
+      "scope": "tenant",
+      "rationale": "Additional roles in the default Extended helper profile; exclude extended to inspect Minimal.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
+        }
+      ]
+    },
+    {
+      "resource": "https://graph.microsoft.com",
+      "kind": "application",
+      "permission": "ThreatHunting.Read.All",
+      "principal": "workload",
+      "phase": "runtime",
+      "feature": "extended",
+      "defaultEnabled": true,
+      "scope": "tenant",
+      "rationale": "Additional roles in the default Extended helper profile; exclude extended to inspect Minimal.",
+      "evidenceState": "code",
+      "evidence": [
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+        },
+        {
+          "path": "scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json",
+          "sha256": "fa091cc488a1b147b73de707b539146c0c1f6720156a2b5cd77922ffe5de0b76"
         }
       ]
     },
@@ -639,11 +441,11 @@
         },
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "10f30fddc16a219941224c17be1ac761afda37a8117fdadf5d9544b8e40e47bd"
+          "sha256": "33d145428d5443d85a56b96546b60aca267c8efbc84c7f182470e338396469df"
         }
       ]
     },
@@ -656,7 +458,7 @@
       "feature": "report-settings-write",
       "defaultEnabled": false,
       "scope": "tenant",
-      "rationale": "ReportSettings.ReadWrite.All requires separate IncludeReportSettingsWrite or INCLUDE_REPORT_SETTINGS_WRITE=true capability selection and exact consent-plan approval. It is excluded from Full, Minimal, and legacy Extended. Existing assignments are preserved.",
+      "rationale": "ReportSettings.ReadWrite.All requires separate IncludeReportSettingsWrite or INCLUDE_REPORT_SETTINGS_WRITE=true capability selection and exact consent-plan approval. It is excluded from Minimal and Extended. Existing assignments are preserved.",
       "evidenceState": "code",
       "evidence": [
         {
@@ -665,11 +467,11 @@
         },
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "cea2adf613e7c290f7414874b9407e3f7f6f441d49a636728e09392712d30c9d"
+          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "10f30fddc16a219941224c17be1ac761afda37a8117fdadf5d9544b8e40e47bd"
+          "sha256": "33d145428d5443d85a56b96546b60aca267c8efbc84c7f182470e338396469df"
         }
       ]
     },
@@ -687,15 +489,15 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "9f1354dbe67a932f5be4496b2af10874c69f5c20a7aab66261a95f6321cb43b9"
+          "sha256": "6ecf924a09617bd3e183e59f033ebc96ae3f3ae6df65a1896f9aa8ee35b4e185"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "10f30fddc16a219941224c17be1ac761afda37a8117fdadf5d9544b8e40e47bd"
+          "sha256": "33d145428d5443d85a56b96546b60aca267c8efbc84c7f182470e338396469df"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "90b481cb98b3544cbaefed7014c32309d7588d15d973fcd00a000b72aeb01930"
+          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
@@ -717,15 +519,15 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "9f1354dbe67a932f5be4496b2af10874c69f5c20a7aab66261a95f6321cb43b9"
+          "sha256": "6ecf924a09617bd3e183e59f033ebc96ae3f3ae6df65a1896f9aa8ee35b4e185"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "10f30fddc16a219941224c17be1ac761afda37a8117fdadf5d9544b8e40e47bd"
+          "sha256": "33d145428d5443d85a56b96546b60aca267c8efbc84c7f182470e338396469df"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "90b481cb98b3544cbaefed7014c32309d7588d15d973fcd00a000b72aeb01930"
+          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
@@ -747,15 +549,15 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "9f1354dbe67a932f5be4496b2af10874c69f5c20a7aab66261a95f6321cb43b9"
+          "sha256": "6ecf924a09617bd3e183e59f033ebc96ae3f3ae6df65a1896f9aa8ee35b4e185"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "10f30fddc16a219941224c17be1ac761afda37a8117fdadf5d9544b8e40e47bd"
+          "sha256": "33d145428d5443d85a56b96546b60aca267c8efbc84c7f182470e338396469df"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "90b481cb98b3544cbaefed7014c32309d7588d15d973fcd00a000b72aeb01930"
+          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
@@ -777,15 +579,15 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "9f1354dbe67a932f5be4496b2af10874c69f5c20a7aab66261a95f6321cb43b9"
+          "sha256": "6ecf924a09617bd3e183e59f033ebc96ae3f3ae6df65a1896f9aa8ee35b4e185"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "10f30fddc16a219941224c17be1ac761afda37a8117fdadf5d9544b8e40e47bd"
+          "sha256": "33d145428d5443d85a56b96546b60aca267c8efbc84c7f182470e338396469df"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "90b481cb98b3544cbaefed7014c32309d7588d15d973fcd00a000b72aeb01930"
+          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
@@ -807,15 +609,15 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "9f1354dbe67a932f5be4496b2af10874c69f5c20a7aab66261a95f6321cb43b9"
+          "sha256": "6ecf924a09617bd3e183e59f033ebc96ae3f3ae6df65a1896f9aa8ee35b4e185"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "10f30fddc16a219941224c17be1ac761afda37a8117fdadf5d9544b8e40e47bd"
+          "sha256": "33d145428d5443d85a56b96546b60aca267c8efbc84c7f182470e338396469df"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "90b481cb98b3544cbaefed7014c32309d7588d15d973fcd00a000b72aeb01930"
+          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
@@ -837,15 +639,15 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "9f1354dbe67a932f5be4496b2af10874c69f5c20a7aab66261a95f6321cb43b9"
+          "sha256": "6ecf924a09617bd3e183e59f033ebc96ae3f3ae6df65a1896f9aa8ee35b4e185"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "10f30fddc16a219941224c17be1ac761afda37a8117fdadf5d9544b8e40e47bd"
+          "sha256": "33d145428d5443d85a56b96546b60aca267c8efbc84c7f182470e338396469df"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "90b481cb98b3544cbaefed7014c32309d7588d15d973fcd00a000b72aeb01930"
+          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
@@ -867,15 +669,15 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "9f1354dbe67a932f5be4496b2af10874c69f5c20a7aab66261a95f6321cb43b9"
+          "sha256": "6ecf924a09617bd3e183e59f033ebc96ae3f3ae6df65a1896f9aa8ee35b4e185"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "10f30fddc16a219941224c17be1ac761afda37a8117fdadf5d9544b8e40e47bd"
+          "sha256": "33d145428d5443d85a56b96546b60aca267c8efbc84c7f182470e338396469df"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "90b481cb98b3544cbaefed7014c32309d7588d15d973fcd00a000b72aeb01930"
+          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
@@ -1023,7 +825,7 @@
     "Optional Exchange application Exchange.ManageAsApp, Exchange service principal mapping and View-Only Configuration RBAC, selected built-in Teams Reader role and selected Azure Reader scopes are separately inventoried in the aggregate plan; workload-specific operator and cleanup authorities are not fully represented as requirements here. Teams Administrator fallback is removed.",
     "Optional Easy Auth tenant-wide openid/profile/email/User.Read grant and Azure authsettings are in the aggregate plan; selected operator Graph scopes are represented. Existing delegated scopes and redirect URIs are preserved, and all missing identity/group/consent inventories fail closed.",
     "Approved drift remains explicit default-off and introduces no collector, credentials or grants. Its private output, input provenance, native input provisioning, private Blob reader permissions/retention and live publication require separate acceptance evidence.",
-    "This manifest is desired-permission/source evidence, not authorization, complete effective-access inventory, runtime self-grant, or permission revocation. Full27 and Minimal8 do not prove all licenses, app-only APIs, workload connections, upstream defaults or assessment coverage. No live permission grant, bootstrap, pipeline run or mail was used to qualify this source.",
+    "This manifest is desired-permission/source evidence, not authorization, complete effective-access inventory, runtime self-grant, or permission revocation. Extended and Minimal do not prove all licenses, app-only APIs, workload connections, upstream defaults or assessment coverage. No live permission grant, bootstrap, pipeline run or mail was used to qualify this source.",
     "Ownership-aware cleanup is source-qualified for a fresh dedicated environment only; native before/after inventories remain unverified. Existing groups, uncertain writes, lost receipts, same-environment reset and concurrency-safe restoration of shared configuration/publication require explicit recovery. The separate administrator setup client and access group are preserved.",
     "Cleanup ARM role/lock delete authority, Exchange removal authority and Azure DevOps object/definition deletion authority remain a partial inventory. Exact receipts, fresh provider checks and action-specific approval restrict targets; delegated scopes alone do not establish the operator role or authorize any live removal."
   ]

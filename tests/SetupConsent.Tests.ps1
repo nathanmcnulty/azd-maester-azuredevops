@@ -49,7 +49,7 @@ Describe 'Reviewed deployment setup access (offline)' {
         PrincipalObjectId = $script:testState.principal
         ResourceId = '/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-test/providers/Microsoft.App/jobs/job-test'
         StorageAccount = [pscustomobject]@{ id = '/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-test/providers/Microsoft.Storage/storageAccounts/storage'; name = 'storage' }
-        ArmHeaders = @{ Authorization = 'offline-only' }; PermissionProfile = 'Full'; AdoParameters = @{}
+        ArmHeaders = @{ Authorization = 'offline-only' }; PermissionProfile = 'Extended'; AdoParameters = @{}
         PipelineConfiguration = @{ pipelineName = 'maester'; yamlPath = 'azure-pipelines.yml'; branch = 'main'; pushFiles = $false; validateRun = $false }
         IncludeMailSend = $false; IncludeReportSettingsWrite = $false
       }
@@ -214,7 +214,7 @@ else { $plan }
   It 'requires new approval for each changed option or target' -ForEach @('IncludeReportSettingsWrite', 'IncludeTeams', 'PermissionProfile', 'ResourceId') {
     InModuleScope Maester-SetupConsent -Parameters @{ changed = $_ } {
       $plan = Get-MaesterSetupAccessPlan @parameters
-      if ($changed -eq 'PermissionProfile') { $parameters[$changed] = 'Extended' }
+      if ($changed -eq 'PermissionProfile') { $parameters[$changed] = 'Minimal' }
       elseif ($changed -eq 'ResourceId') { $parameters[$changed] += '-other' }
       else { $parameters[$changed] = $true }
       { Invoke-MaesterSetupAccessPlan -OwnershipSession $global:MaesterAccessTestSession -PlanParameters $parameters -ApprovedPlanHash $plan.planHash } | Should -Throw '*changed after review*'
@@ -573,9 +573,9 @@ Describe 'Consumer setup entrypoint contract' {
     $setup | Should -Match '-ClientId \$env:MAESTER_SETUP_CLIENT_ID -ExpectedAccount \$env:MAESTER_SETUP_ACCOUNT'
     $setup | Should -Match 'AllowContextReplacement:\$AllowGraphContextReplacement'
   }
-  It 'supports Full Minimal and legacy Extended without remapping legacy values' {
-    $setup | Should -Match "ValidateSet\('Minimal', 'Full', 'Extended'\)"
-    $wrapper | Should -Match "ValidateSet\('Minimal', 'Full', 'Extended'\)"
+  It 'offers only the locked Minimal and Extended profiles' {
+    $setup | Should -Match "ValidateSet\('Minimal', 'Extended'\)"
+    $wrapper | Should -Match "ValidateSet\('Minimal', 'Extended'\)"
     $setup | Should -Not -Match "if.*PermissionProfile.*-eq.*Extended.*\$PermissionProfile\s*=\s*'Full'"
   }
   It 'keeps mail and report-setting write capabilities explicitly separate' {

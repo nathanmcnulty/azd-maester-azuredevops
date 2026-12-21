@@ -47,7 +47,8 @@ function Get-MaesterInfrastructureEnvironment {
   try { $json = & azd env get-values -e $EnvironmentName --output json; $exitCode = $LASTEXITCODE }
   finally { Pop-Location }
   if ($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace(($json -join ''))) { throw 'Could not read the explicitly selected azd environment.' }
-  $values = ($json -join "`n") | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+  try { $values = ConvertFrom-MaesterExactJsonObject ($json -join "`n") }
+  catch { throw 'The selected azd environment response is malformed.' }
   if ($values -isnot [Collections.IDictionary] -or -not $values.Contains('AZURE_ENV_NAME') -or
       $values['AZURE_ENV_NAME'] -isnot [string] -or
       -not [string]::Equals($values['AZURE_ENV_NAME'], $EnvironmentName, [StringComparison]::Ordinal)) {
@@ -72,16 +73,19 @@ function Resolve-MaesterInfrastructureContext {
   Assert-MaesterInfrastructurePath $root
   if (-not (Test-Path -LiteralPath $root -PathType Container)) { throw 'The project root does not exist.' }
   $values = Get-MaesterInfrastructureEnvironment $EnvironmentName $root
+  foreach ($field in @('AZURE_LOCATION','AZURE_RESOURCE_GROUP')) {
+    if ($values.Contains($field) -and $values[$field] -isnot [string]) { throw "The selected environment requires a scalar $field." }
+  }
   if ($PSBoundParameters.ContainsKey('ExpectedLocation') -and
-      -not [string]::Equals($ExpectedLocation, [string]$values['AZURE_LOCATION'], [StringComparison]::OrdinalIgnoreCase)) {
+      -not [string]::Equals($ExpectedLocation, $values['AZURE_LOCATION'], [StringComparison]::OrdinalIgnoreCase)) {
     throw 'The infrastructure location differs from the validated azd environment.'
   }
   foreach ($field in @('AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID')) {
     $guid = [guid]::Empty
-    if (-not [guid]::TryParse([string]$values[$field], [ref]$guid) -or $guid -eq [guid]::Empty) { throw "The selected environment requires $field." }
+    if ($values[$field] -isnot [string] -or -not [guid]::TryParse($values[$field], [ref]$guid) -or $guid -eq [guid]::Empty) { throw "The selected environment requires $field." }
     $values[$field] = $guid.ToString()
   }
-  $selectedGroup = [string]$values['AZURE_RESOURCE_GROUP']
+  $selectedGroup = $values['AZURE_RESOURCE_GROUP']
   if ([string]::IsNullOrWhiteSpace($selectedGroup)) { $selectedGroup = "rg-$EnvironmentName" }
   if ($selectedGroup -cnotmatch '^[A-Za-z0-9_().-]{1,90}$' -or $selectedGroup.EndsWith('.')) { throw 'The selected resource-group name is invalid.' }
   foreach ($pair in @(
@@ -93,9 +97,9 @@ function Resolve-MaesterInfrastructureContext {
     $ambient = [Environment]::GetEnvironmentVariable($pair[0])
     if ($ambient -and -not [string]::Equals($ambient, [string]$pair[1], $pair[2])) { throw "The process $($pair[0]) differs from the selected azd environment." }
   }
-  if (($TenantId -and $TenantId -ine $values['AZURE_TENANT_ID']) -or
-      ($SubscriptionId -and $SubscriptionId -ine $values['AZURE_SUBSCRIPTION_ID']) -or
-      ($ResourceGroupName -and $ResourceGroupName -ine $selectedGroup)) { throw 'Explicit infrastructure target differs from the selected azd environment.' }
+  if (($TenantId -and -not [string]::Equals($TenantId, $values['AZURE_TENANT_ID'], [StringComparison]::OrdinalIgnoreCase)) -or
+      ($SubscriptionId -and -not [string]::Equals($SubscriptionId, $values['AZURE_SUBSCRIPTION_ID'], [StringComparison]::OrdinalIgnoreCase)) -or
+      ($ResourceGroupName -and -not [string]::Equals($ResourceGroupName, $selectedGroup, [StringComparison]::OrdinalIgnoreCase))) { throw 'Explicit infrastructure target differs from the selected azd environment.' }
   Get-AzCliSubscriptionContext -SubscriptionId $values['AZURE_SUBSCRIPTION_ID'] -TenantId $values['AZURE_TENANT_ID'] | Out-Null
   return @{ root = $root; values = $values; binding = [ordered]@{
     environmentName = $EnvironmentName; solutionName = $SolutionName; tenantId = $values['AZURE_TENANT_ID'];
@@ -128,7 +132,7 @@ function Resolve-MaesterInfrastructureGeneration {
   Assert-MaesterInfrastructurePath $session.generationPath
   if ([IO.Directory]::Exists($session.generationPath)) { throw 'The infrastructure generation checkpoint path is occupied.' }
   while ([IO.File]::Exists($session.generationPath)) {
-    $generation = ConvertFrom-MaesterInfrastructureJson (Read-MaesterInfrastructureSnapshot $session.generationPath 4096).Json
+    $generation = ConvertFrom-MaesterExactJsonObject (Read-MaesterInfrastructureSnapshot $session.generationPath 4096).Json -Depth 12
     $fields = @('schemaVersion','generationId','predecessorSha256','planHash','operatorId','expiresUtc')
     if ([object]::Equals($generation.schemaVersion, 2L)) { $fields += 'terminalSha256' }
     Assert-MaesterInfrastructureFields $generation $fields
@@ -152,6 +156,7 @@ function Resolve-MaesterInfrastructureGeneration {
     $session.generation = $generation
     $session.lastPlanHash = $generation.planHash
     $session.predecessorSourceHash = $predecessor.Receipt.sourceHash
+    $session.predecessorArmTargets = $predecessor.ArmTargets
     $session.path = "$path.$($generation.generationId)"
     Assert-MaesterInfrastructurePath $session.path
     $session.predecessorPath = $session.path
@@ -321,28 +326,10 @@ function Test-MaesterInfrastructureGroupAbsent {
     [object]::Equals($Response.Value['error']['code'], 'ResourceGroupNotFound'))
 }
 
-function ConvertFrom-MaesterInfrastructureJson {
-  param([string]$json)
-  $document = [Text.Json.JsonDocument]::Parse($json)
-  try {
-    if ($document.RootElement.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'Infrastructure receipt must be a JSON object.' }
-    function Assert-UniqueKeys($Element) {
-      if ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
-        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($property in $Element.EnumerateObject()) {
-          if (-not $names.Add($property.Name)) { throw 'Infrastructure receipt has duplicate JSON keys.' }
-          Assert-UniqueKeys $property.Value
-        }
-      } elseif ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Array) { foreach ($elementValue in $Element.EnumerateArray()) { Assert-UniqueKeys $elementValue } }
-    }
-    Assert-UniqueKeys $document.RootElement
-  } finally { $document.Dispose() }
-  return ConvertFrom-Json -InputObject $json -AsHashtable -NoEnumerate -DateKind String -Depth 12 -ErrorAction Stop
-}
-
 function ConvertFrom-MaesterInfrastructureReceipt {
   param([string]$json, $Context)
-  $receipt = ConvertFrom-MaesterInfrastructureJson $json
+  try { $receipt = ConvertFrom-MaesterExactJsonObject $json -Depth 12 }
+  catch { throw 'The infrastructure receipt must be a JSON object with unique keys.' }
   Assert-MaesterInfrastructureReceipt $receipt $Context
   return $receipt
 }
@@ -423,7 +410,7 @@ function Read-MaesterTerminalSetupJournal {
   if (-not $Session.generation) { throw 'A terminal setup journal requires an explicit infrastructure generation.' }
   $path = Get-MaesterGenerationJournalPath $Session
   $snapshot = Read-MaesterInfrastructureSnapshot $path 2MB
-  $untrusted = ConvertFrom-MaesterInfrastructureJson $snapshot.Json
+  $untrusted = ConvertFrom-MaesterExactJsonObject $snapshot.Json -Depth 12
   $binding = $untrusted['binding']
   if ($binding -isnot [Collections.IDictionary] -or
       -not [object]::Equals($binding['infrastructureOwnershipId'], $Receipt.ownershipId)) { throw 'Completed-down journal binds a different generation.' }
@@ -433,7 +420,54 @@ function Read-MaesterTerminalSetupJournal {
   if ($null -eq $ExpectedBinding) { $ExpectedBinding = $binding }
   $module = Import-Module (Join-Path $PSScriptRoot 'Maester-OwnershipJournal.psm1') -PassThru -ErrorAction Stop
   $journal = & $module { param($Json,$Expected) ConvertFrom-MaesterJournalSnapshot $Json $Expected } $snapshot.Json $ExpectedBinding
-  return @{ Sha256 = $snapshot.Sha256; HasRecords = ($journal.records.Count -gt 0) }
+  return @{ Sha256 = $snapshot.Sha256; Records = $journal.records }
+}
+
+function Get-MaesterTerminalArmTargets {
+  param($Receipt, $Journal)
+  $targets = [Collections.Generic.List[object]]::new()
+  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $scopes = [Collections.Generic.HashSet[string]]::new([string[]]$Receipt.resourceIds, [StringComparer]::OrdinalIgnoreCase)
+  $null = $scopes.Add($Receipt.binding.resourceGroupId)
+  foreach ($record in $Journal.Records) {
+    $scope = $record.expected['scope']
+    $isRole = [object]::Equals($record.kind, 'AzureRoleAssignment')
+    if (-not [object]::Equals($record.state, 'deleted') -or -not [object]::Equals($record.ownership, 'Created') -or
+        (-not $isRole -and -not [object]::Equals($record.kind, 'ResourceLock')) -or
+        $scope -isnot [string] -or -not $scopes.Contains($scope)) {
+      throw 'The setup journal contains operations outside the supported terminal ARM proof.'
+    }
+    if ($isRole) {
+      $id = $record.exactIds.roleAssignmentId
+      $suffix = '/providers/Microsoft\.Authorization/roleAssignments/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+      $api = '2022-04-01'
+      $notFound = 'RoleAssignmentNotFound'
+    } else {
+      $id = $record.exactIds.lockId
+      $suffix = '/providers/Microsoft\.Authorization/locks/[A-Za-z0-9_().-]+'
+      $api = '2016-09-01'
+      $notFound = 'LockNotFound'
+    }
+    if ($id -isnot [string] -or $id -inotmatch ('\A' + [regex]::Escape($scope) + $suffix + '\z') -or
+        -not $seen.Add($id)) { throw 'The setup journal has an invalid or duplicate terminal ARM target.' }
+    $targets.Add(@{ Path = "${id}?api-version=$api"; NotFound = $notFound })
+  }
+  return ,$targets.ToArray()
+}
+
+function Assert-MaesterTerminalArmAbsence {
+  param($Context, $Targets)
+  if (-not $Targets.Count) { return }
+  Get-AzCliSubscriptionContext -SubscriptionId $Context.binding.subscriptionId -TenantId $Context.binding.tenantId | Out-Null
+  foreach ($target in $Targets) {
+    $response = Invoke-MaesterInfrastructureArm $Context GET $target.Path
+    if ($response.StatusCode -ne 404 -or $response.Value -isnot [Collections.IDictionary] -or
+        $response.Value['error'] -isnot [Collections.IDictionary] -or
+        (-not [object]::Equals($response.Value['error']['code'], $target.NotFound) -and
+          -not [object]::Equals($response.Value['error']['code'], 'ResourceGroupNotFound'))) {
+      throw 'The exact terminal ARM target could not be verified absent.'
+    }
+  }
 }
 
 function Get-MaesterGenerationPredecessor {
@@ -441,17 +475,24 @@ function Get-MaesterGenerationPredecessor {
   $snapshot = Read-MaesterInfrastructureSnapshot $Session.predecessorPath 256KB
   $receipt = ConvertFrom-MaesterInfrastructureReceipt $snapshot.Json $Session.context
   $terminalHash = $null
+  $armTargets = @()
   $journalPath = Get-MaesterGenerationJournalPath $Session
   if ($receipt.state -ceq 'Ready') {
     if (-not [IO.File]::Exists("$($Session.predecessorPath).terminal")) { throw 'The ready predecessor requires completed-down terminal evidence.' }
     $terminal = Read-MaesterInfrastructureSnapshot "$($Session.predecessorPath).terminal" 4096
-    $proof = ConvertFrom-MaesterInfrastructureJson $terminal.Json
-    Assert-MaesterInfrastructureFields $proof @('receiptSha256','journalSha256')
+    $proof = ConvertFrom-MaesterExactJsonObject $terminal.Json -Depth 12
+    $fields = @('receiptSha256','journalSha256')
+    if ($proof.Contains('externalProof')) { $fields += 'externalProof' }
+    Assert-MaesterInfrastructureFields $proof $fields
     if ($proof.receiptSha256 -cne $snapshot.Sha256) { throw 'The completed-down infrastructure receipt changed.' }
     if ($receipt.externalSetupStarted) {
       $journal = Read-MaesterTerminalSetupJournal $Session $receipt
-      if ($journal.HasRecords -or -not [object]::Equals($proof.journalSha256, $journal.Sha256)) { throw 'The completed-down journal evidence changed or contains external operations.' }
-    } elseif ($null -ne $proof.journalSha256 -or (Test-Path -LiteralPath $journalPath)) { throw 'Unexpected journal evidence for the infrastructure-only completed down.' }
+      if (-not [object]::Equals($proof.journalSha256, $journal.Sha256)) { throw 'The completed-down journal evidence changed.' }
+      if ($journal.Records.Count) {
+        if (-not [object]::Equals($proof['externalProof'], 'ScopedArmAbsenceV1')) { throw 'The completed-down journal contains external operations without supported proof.' }
+        $armTargets = Get-MaesterTerminalArmTargets $receipt $journal
+      } elseif ($proof.Contains('externalProof')) { throw 'Unexpected external proof for an empty journal.' }
+    } elseif ($null -ne $proof.journalSha256 -or $proof.Contains('externalProof') -or (Test-Path -LiteralPath $journalPath)) { throw 'Unexpected journal evidence for the infrastructure-only completed down.' }
     $terminalHash = $terminal.Sha256
   } elseif (Test-Path -LiteralPath $journalPath) { throw 'An external setup journal requires separate generation reconciliation.' }
   elseif ($receipt.state -cne 'Created' -or $receipt.externalSetupStarted) {
@@ -459,7 +500,7 @@ function Get-MaesterGenerationPredecessor {
   }
   if ($Session.generation -and ($receipt.ownershipId -cne [guid]::ParseExact($Session.generation.generationId, 'N').ToString() -or
       $receipt.sourceHash -cne $Session.predecessorSourceHash)) { throw 'The predecessor identity or sources differ from the approved generation.' }
-  return @{ Receipt = $receipt; Sha256 = $snapshot.Sha256; TerminalSha256 = $terminalHash }
+  return @{ Receipt = $receipt; Sha256 = $snapshot.Sha256; TerminalSha256 = $terminalHash; ArmTargets = $armTargets }
 }
 
 function Assert-MaesterGenerationOperator {
@@ -538,6 +579,7 @@ function Invoke-MaesterInfrastructureGenerationSwitch {
       Get-AzCliSubscriptionContext -SubscriptionId $context.binding.subscriptionId -TenantId $context.binding.tenantId | Out-Null
       $group = Invoke-MaesterInfrastructureArm $context GET "$($context.binding.resourceGroupId)?api-version=2021-04-01"
       if (-not (Test-MaesterInfrastructureGroupAbsent $group)) { throw 'The exact predecessor resource group must be authoritatively absent.' }
+      Assert-MaesterTerminalArmAbsence $context $predecessor.ArmTargets
       if (-not $ApprovedPlanHash) { return [pscustomobject]@{ Status = 'ApprovalRequired'; PlanHash = $planHash; GenerationId = $plan.generationId } }
       Assert-MaesterGenerationOperator $context $OperatorId
       if ($ExpiresAt -le [datetimeoffset]::UtcNow) { throw 'Generation approval expired during verification.' }
@@ -572,9 +614,8 @@ function Invoke-MaesterInfrastructureArm {
     catch { throw 'ARM infrastructure request outcome is unknown; ownership remains unresolved. Inspect the exact target before retrying.' }
     $value = $null
     if (-not [string]::IsNullOrWhiteSpace($response.Content)) {
-      try { $value = ConvertFrom-Json -InputObject $response.Content -AsHashtable -NoEnumerate -ErrorAction Stop }
+      try { $value = ConvertFrom-MaesterExactJsonObject $response.Content }
       catch { throw 'ARM infrastructure response is malformed; ownership remains unresolved.' }
-      if ($value -isnot [Collections.IDictionary]) { throw 'ARM infrastructure response must be a JSON object; ownership remains unresolved.' }
     }
     return @{ StatusCode = [int]$response.StatusCode; Value = $value }
   } finally { $token = $null }
@@ -607,10 +648,15 @@ function Initialize-MaesterInfrastructureOwnership {
   [CmdletBinding()]
   param([Parameter(Mandatory)][string]$ProjectRoot, [Parameter(Mandatory)][string]$EnvironmentName,
     [Parameter(Mandatory)][string]$SolutionName, [string]$TenantId, [string]$SubscriptionId, [string]$ResourceGroupName,
-    [ValidateNotNullOrEmpty()][string]$ExpectedLocation, [switch]$RequireExisting)
+    [ValidateNotNullOrEmpty()][string]$ExpectedLocation, [switch]$RequireExisting,
+    [ValidateSet('Minimal', 'Extended')][string]$ExpectedMaester22PermissionProfile)
   $targetParameters = @{} + $PSBoundParameters
   $targetParameters.Remove('RequireExisting')
+  $targetParameters.Remove('ExpectedMaester22PermissionProfile')
   $context = Resolve-MaesterInfrastructureContext @targetParameters
+  if ($PSBoundParameters.ContainsKey('ExpectedMaester22PermissionProfile')) {
+    Assert-Maester22PermissionProfile $context.values['PERMISSION_PROFILE'] $ExpectedMaester22PermissionProfile
+  }
   $session = Open-MaesterInfrastructureReceipt $context
   $journalLock = $null
   try {
@@ -634,7 +680,7 @@ function Initialize-MaesterInfrastructureOwnership {
       Write-Warning 'This resource group already exists. Provisioning may continue, but automatic down is blocked because it was not created with an ownership receipt.'
       return [pscustomobject]@{ Owned = $false; State = 'Existing'; ResourceGroupId = $context.binding.resourceGroupId }
     }
-    if ($group.StatusCode -ne 404) { throw 'Could not prove the exact resource group was absent. No create was attempted.' }
+    if (-not (Test-MaesterInfrastructureGroupAbsent $group)) { throw 'Could not prove the exact resource group was absent. No create was attempted.' }
     if ($RequireExisting) { throw 'The access-preserving upgrade requires an existing resource group; no create was attempted.' }
     $location = [string]$context.values['AZURE_LOCATION']
     if ($location -cnotmatch '^[a-zA-Z0-9]+$') { throw 'An explicit Azure location is required before resource-group creation.' }
@@ -643,6 +689,7 @@ function Initialize-MaesterInfrastructureOwnership {
     if ($session.generation -and $sourceHash -cne $session.predecessorSourceHash) {
       throw 'Infrastructure sources changed while pinning the approved successor.'
     }
+    if ($session.generation) { Assert-MaesterTerminalArmAbsence $context $session.predecessorArmTargets }
     $newOwnershipId = if ($session.generation) { [guid]::ParseExact($session.generation.generationId, 'N').ToString() } else { [guid]::NewGuid().ToString() }
     $receipt = [ordered]@{
       schemaVersion = 1; binding = $context.binding; state = 'Pending'; ownershipId = $newOwnershipId;
@@ -860,21 +907,28 @@ function Complete-MaesterInfrastructureDown {
       if (-not (Test-MaesterInfrastructureGroupAbsent $group)) { throw 'The completed-down resource group must be authoritatively absent.' }
       $path = "$($session.path).terminal"
       if (Test-Path -LiteralPath $path) {
-        $null = Get-MaesterGenerationPredecessor $session
+        $predecessor = Get-MaesterGenerationPredecessor $session
+        Assert-MaesterTerminalArmAbsence $context $predecessor.ArmTargets
         return [pscustomobject]@{ Status = 'AlreadyCompleted' }
       }
       if ($VerifyOnly) { throw 'The verified terminal checkpoint is missing.' }
       $journalPath = Get-MaesterGenerationJournalPath $session
-      $journalHash = $null
+      $proof = [ordered]@{ receiptSha256 = $snapshot.Sha256; journalSha256 = $null }
       if ($receipt.externalSetupStarted) {
         if (-not $session.generation -or -not $JournalBinding -or $JournalBinding['infrastructureOwnershipId'] -cne $receipt.ownershipId) {
           return [pscustomobject]@{ Status = 'ExternalEvidenceRequired' }
         }
         $journal = Read-MaesterTerminalSetupJournal $session $receipt $JournalBinding
-        if ($journal.HasRecords) { return [pscustomobject]@{ Status = 'ExternalEvidenceRequired' } }
-        $journalHash = $journal.Sha256
+        if ($journal.Records.Count) {
+          try { $targets = Get-MaesterTerminalArmTargets $receipt $journal }
+          catch { return [pscustomobject]@{ Status = 'ExternalEvidenceRequired'; Reason = 'UnsupportedTerminalJournal' } }
+          try { Assert-MaesterTerminalArmAbsence $context $targets }
+          catch { return [pscustomobject]@{ Status = 'ExternalEvidenceRequired'; Reason = 'ScopedArmAbsenceUnverified' } }
+          $proof.externalProof = 'ScopedArmAbsenceV1'
+        }
+        $proof.journalSha256 = $journal.Sha256
       } elseif (Test-Path -LiteralPath $journalPath) { throw 'An unexpected setup journal prevents terminal infrastructure evidence.' }
-      Write-MaesterInfrastructureJson $path ([ordered]@{ receiptSha256 = $snapshot.Sha256; journalSha256 = $journalHash })
+      Write-MaesterInfrastructureJson $path $proof
       return [pscustomobject]@{ Status = 'Completed' }
     } finally { $journalLock.Dispose() }
   } finally { $session.lock.Dispose() }

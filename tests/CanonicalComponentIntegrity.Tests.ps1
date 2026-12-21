@@ -5,9 +5,9 @@ Describe 'Reviewed canonical component and permission evidence' {
     $hooks = @($lock.components | Where-Object id -eq 'maester-azd-hooks')[0]
   }
   It 'pins the reviewed consent components and validates every vendored hash' {
-    $hooks.version | Should -Be '4.3.3'
+    $hooks.version | Should -Be '4.4.2'
     $hooks.sourceRepository | Should -Be 'https://github.com/nathanmcnulty/azd-reference'
-    $hooks.sourceRevision | Should -Be '2379aad1aaa62213756279a271f48a3c197df475'
+    $hooks.sourceRevision | Should -Be 'dbb0e9fa97ef2c7937a5c6bd170cf41ee520e11d'
     $hooks.files.Count | Should -Be 13
     $coordinator = @($lock.components | Where-Object id -eq 'graph-delegated-authentication')[0]
     $coordinator.version | Should -Be '1.1.0'
@@ -26,19 +26,19 @@ Describe 'Reviewed canonical component and permission evidence' {
   }
 }
 
-Describe 'Maester 2.3 permission evidence semantics' {
+Describe 'Locked Maester 2.2 permission evidence semantics' {
   BeforeAll {
     $root = Split-Path $PSScriptRoot -Parent
     $evidence = Get-Content (Join-Path $root 'azd-permissions.json') -Raw | ConvertFrom-Json
     $manifest = Get-Content (Join-Path $root 'scripts/vendor/Azd.MaesterHooks/Maester-GraphPermissions.json') -Raw | ConvertFrom-Json
   }
-  It 'preserves the exact reviewed Full27 Minimal8 and legacy Extended19 contracts' {
+  It 'preserves the exact reviewed Minimal8 and Extended19 contracts' {
     $manifest.maesterVersion | Should -BeExactly '2.3.0'
-    $manifest.profiles.Full.Count | Should -Be 27
     $manifest.profiles.Minimal.Count | Should -Be 8
     $manifest.profiles.Extended.Count | Should -Be 19
     $declared = @($evidence.requirements | Where-Object { $_.phase -eq 'runtime' -and $_.kind -eq 'application' } | ForEach-Object permission)
-    foreach ($name in @($manifest.profiles.Full + $manifest.profiles.Minimal + $manifest.profiles.Extended + @('Mail.Send','ReportSettings.ReadWrite.All') | Sort-Object -Unique)) { $declared | Should -Contain $name }
+    $declared.Count | Should -Be 21
+    foreach ($name in @($manifest.profiles.Minimal + $manifest.profiles.Extended + @('Mail.Send','ReportSettings.ReadWrite.All') | Sort-Object -Unique)) { $declared | Should -Contain $name }
   }
   It 'never declares runtime permission management or delegated full-user access' {
     $evidence.requirements.permission | Should -Not -Contain 'Directory.AccessAsUser.All'

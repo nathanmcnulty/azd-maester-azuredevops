@@ -81,7 +81,7 @@ Describe 'Maester explicit target boundaries (offline)' {
       if ($Path -cne "${id}?api-version=2021-04-01" -or $Context.binding.tenantId -cne $f.Tenant) { throw 'Unexpected infrastructure target.' }
       $f.GroupCalls.Add($Method)
       if ($Method -ceq 'GET') {
-        return @{ StatusCode = $f.GroupStatus; Value = $(if ($f.GroupStatus -eq 200) { @{ id = $id } }) }
+        return @{ StatusCode = $f.GroupStatus; Value = $(if ($f.GroupStatus -eq 200) { @{ id = $id } } else { @{ error = @{ code = 'ResourceGroupNotFound' } } }) }
       }
       if ($Method -cne 'PUT' -or $Body.location -cne 'westus' -or $Body.tags['azd-env-name'] -cne 'selected' -or
           $Body.tags['maester-ownership-id'] -notmatch '^[a-f0-9-]{36}$') { throw 'Invalid infrastructure creation request.' }

@@ -155,10 +155,10 @@ Describe 'Azure DevOps setup entrypoint and reviewed planner integration (offlin
     InModuleScope Maester-SetupConsent { function script:Invoke-GraphRestRequest { param($Method, $Uri, $Body, $ContentType) } }
     $script:grantFixture = Join-Path $TestDrive 'Grant-EntrypointFixture.ps1'
     Set-Content $script:grantFixture @'
-param($TenantId, $PrincipalObjectId, $PermissionProfile, $IncludeMailSend, $IncludeReportSettingsWrite,
+param($TenantId, $PrincipalObjectId, $MaesterVersion, $PermissionProfile, $IncludeMailSend, $IncludeReportSettingsWrite,
   $TargetType, $ExpectedApplicationId, $ExpectedApplicationObjectId, $ExpectedFederatedCredentialIssuer,
   $ExpectedFederatedCredentialSubject, [switch]$Apply, $ApprovedPlanHash, $OwnershipSession)
-$details = @{ profile = $PermissionProfile; mail = $IncludeMailSend; reportSettingsWrite = $IncludeReportSettingsWrite
+$details = @{ maesterVersion = $MaesterVersion; profile = $PermissionProfile; mail = $IncludeMailSend; reportSettingsWrite = $IncludeReportSettingsWrite
   targetType = $TargetType; applicationId = $ExpectedApplicationId; applicationObjectId = $ExpectedApplicationObjectId
   issuer = $ExpectedFederatedCredentialIssuer; subject = $ExpectedFederatedCredentialSubject }
 $missing = @(); if (-not $global:AdoEntrypointFixture.FullyGranted) { $missing = @('Directory.Read.All') }
@@ -472,19 +472,34 @@ if ($Apply) {
     $plan = Invoke-OfflineAdoEntrypoint
     $plan.details.includeMailSend | Should -BeFalse
     $plan.details.includeReportSettingsWrite | Should -BeFalse
+    $plan.details.graphPlan.details.maesterVersion | Should -BeExactly '2.2.0'
+    $plan.details.graphPlan.details.profile | Should -BeExactly 'Extended'
     $plan.details.graphPlan.details.mail | Should -BeFalse
     $plan.details.graphPlan.details.reportSettingsWrite | Should -BeFalse
     Assert-NoAdoEntrypointWrites
   }
-  It 'binds explicit optional capabilities and preserves the requested permission profile: <_>' -ForEach @('Minimal', 'Full', 'Extended') {
+  It 'binds explicit optional capabilities and preserves the requested permission profile: <_>' -ForEach @('Minimal', 'Extended') {
     $selectedProfile = $_
+    $global:AdoEntrypointFixture.Environment.PERMISSION_PROFILE = $selectedProfile
     $plan = Invoke-OfflineAdoEntrypoint @{ PermissionProfile = $selectedProfile; IncludeMailSend = $true; IncludeReportSettingsWrite = $true }
+    $plan.details.graphPlan.details.maesterVersion | Should -BeExactly '2.2.0'
     $plan.details.graphPlan.details.profile | Should -BeExactly $selectedProfile
     $plan.details.graphPlan.details.mail | Should -BeTrue
     $plan.details.graphPlan.details.reportSettingsWrite | Should -BeTrue
     $plan.details.graphPlan.details.targetType | Should -BeExactly 'FederatedApplication'
     $plan.details.graphPlan.details.applicationObjectId | Should -BeExactly $global:AdoEntrypointFixture.Application.id
     $plan.details.graphPlan.details.issuer | Should -BeExactly $global:AdoEntrypointFixture.NewFederation.issuer
+    Assert-NoAdoEntrypointWrites
+  }
+  It 'rejects an unqualified saved permission profile before setup authorization: <case>' -ForEach @(
+    @{ case = 'Full'; value = 'Full' }
+    @{ case = 'array'; value = @('Minimal') }
+    @{ case = 'case variant'; value = 'minimal' }
+  ) {
+    $f = $global:AdoEntrypointFixture
+    $f.Environment.PERMISSION_PROFILE = $value
+    { Invoke-OfflineAdoEntrypoint -ActualFile } | Should -Throw '*requires permission profile Minimal or Extended*'
+    $f.GraphSessions.Count | Should -Be 0
     Assert-NoAdoEntrypointWrites
   }
   It 'honors explicit false capabilities over true environment defaults' {
@@ -605,7 +620,7 @@ if ($Apply) {
     switch ($change) {
       mail { $parameters.IncludeMailSend = $true }
       report { $parameters.IncludeReportSettingsWrite = $true }
-      profile { $parameters.PermissionProfile = 'Minimal' }
+      profile { $global:AdoEntrypointFixture.Environment.PERMISSION_PROFILE = 'Minimal'; $parameters.PermissionProfile = 'Minimal' }
       schedule { $parameters.ScheduleCron = '15 6 * * 1' }
       run { $parameters.ValidatePipelineRun = $true }
       push { $parameters.PushPipelineFiles = $false }
@@ -786,10 +801,10 @@ if ($Apply) {
   }
   It 'rejects approval after a runtime evidence source file changes' {
     $plan = Invoke-OfflineAdoEntrypoint
-    $source = Get-Content (Join-Path $script:entryScripts 'Maester.AssessmentEvidence.psm1') -Raw
+    $source = Get-Content (Join-Path $script:entryScripts 'Maester.AssessmentAuthorization.psm1') -Raw
     $global:AdoEntrypointFixture.ChangedEvidence = $source + "`n# changed after review"
-    Mock Get-Content { [IO.File]::ReadAllText($Path) }
-    Mock Get-Content { $global:AdoEntrypointFixture.ChangedEvidence } -ParameterFilter { $Path -like '*/Maester.AssessmentEvidence.psm1' }
+    Mock Get-Content { [IO.File]::ReadAllText($(if ($LiteralPath) { [string]$LiteralPath } else { [string]$Path })) }
+    Mock Get-Content { $global:AdoEntrypointFixture.ChangedEvidence } -ParameterFilter { $LiteralPath -like '*/Maester.AssessmentAuthorization.psm1' }
     { Invoke-OfflineAdoEntrypoint @{ Apply = $true; ApprovedPlanHash = $plan.planHash } } | Should -Throw '*changed after review*'
     Assert-NoAdoEntrypointWrites
   }
@@ -973,16 +988,18 @@ if ($Apply) {
   }
   It 'publishes only reviewed rendered runtime files, including evidence, with exact file hashes and branch guard' {
     $env:MAIL_RECIPIENT = 'reports@example.test'
+    $global:AdoEntrypointFixture.Environment.PERMISSION_PROFILE = 'Minimal'
     $parameters = @{ IncludeMailSend = $true; IncludeReportSettingsWrite = $true; ValidatePipelineRun = $false; PermissionProfile = 'Minimal'; ScheduleCron = '15 6 * * 1' }
     $plan = Invoke-OfflineAdoEntrypoint $parameters
     $parameters.Apply = $true; $parameters.ApprovedPlanHash = $plan.planHash
     $null = Invoke-OfflineAdoEntrypoint $parameters
     $f = $global:AdoEntrypointFixture
     $f.GraphApplied.Count | Should -Be 1
+    $f.GraphApplied[0].MaesterVersion | Should -BeExactly '2.2.0'
     $f.GraphApplied[0].ApprovedPlanHash | Should -BeExactly $plan.details.graphPlanHash
     $files = @($f.PushedFiles)
-    $files.Count | Should -Be 7
-    @($files.Path) | Should -Contain 'scripts/Maester.AssessmentEvidence.psm1'
+    $files.Count | Should -Be 8
+    @($files.Path) | Should -Contain 'scripts/Maester.AssessmentAuthorization.psm1'
     @($files.Path | Where-Object { $_ -match 'Setup|Grant|Bootstrap|vendor' }).Count | Should -Be 0
     foreach ($file in $files) {
       $evidence = @($plan.details.pipelineConfiguration.files | Where-Object path -eq $file.Path)
@@ -990,10 +1007,10 @@ if ($Apply) {
       $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($file.Content))).ToLowerInvariant()
       $hash | Should -BeExactly $evidence[0].sha256
     }
-    ($files | Where-Object Path -eq 'scripts/Maester.AssessmentEvidence.psm1').Content | Should -BeExactly (Get-Content (Join-Path $script:entryScripts 'Maester.AssessmentEvidence.psm1') -Raw)
+    ($files | Where-Object Path -eq 'scripts/Maester.AssessmentAuthorization.psm1').Content | Should -BeExactly (Get-Content (Join-Path $script:entryScripts 'Maester.AssessmentAuthorization.psm1') -Raw)
     $yaml = ($files | Where-Object Path -eq 'azure-pipelines.yml').Content
     $yaml | Should -Not -Match '__[A-Z_]+__'
-    foreach ($text in @("ServiceConnection: 'connection'", "PermissionProfile: 'Minimal'", "IncludeMailSend: 'true'", "IncludeReportSettingsWrite: 'true'", "MailRecipient: 'reports@example.test'", "TenantId: '$($f.Tenant)'", "SubscriptionId: '$($f.Subscription)'", "ClientId: '$($f.Application.appId)'", "StorageAccountName: 'offlineaccount'", '15 6 * * 1')) { $yaml | Should -Match ([regex]::Escape($text)) }
+    foreach ($text in @("ServiceConnection: 'connection'", "MailRecipient: 'reports@example.test'", "TenantId: '$($f.Tenant)'", "SubscriptionId: '$($f.Subscription)'", "ClientId: '$($f.Application.appId)'", "StorageAccountName: 'offlineaccount'", '15 6 * * 1')) { $yaml | Should -Match ([regex]::Escape($text)) }
     Should -Invoke Push-RepositoryFiles -Times 1 -Exactly -ParameterFilter { $ExpectedBranchObjectId -ceq ('a' * 40) -and $Branch -ceq 'main' }
     Should -Invoke Start-ADOPSPipeline -Times 0 -Exactly
     @($f.Writes | Where-Object provider -eq ARM).Count | Should -Be 3
@@ -1078,7 +1095,7 @@ if ($Apply) {
     $f.GraphApplied.Count | Should -Be 0
     @($f.Writes | Where-Object { $_.provider -in @('ADO', 'ARM', 'Graph', 'Run') }).Count | Should -Be 0
     $yaml = ($f.PushedFiles | Where-Object Path -eq 'azure-pipelines.yml').Content
-    $yaml | Should -Match '^trigger: none'
+    $yaml | Should -Match '(?m)^trigger: none'
     $yaml | Should -Match '(?m)^pr: none'
     $yaml | Should -Not -Match '(?m)^schedules:'
     Should -Invoke Invoke-MaesterAdoRequest -ModuleName Maester-AdoBootstrap -Times 1 -Exactly -ParameterFilter { $Method -eq 'POST' -and $Uri -like '*/_apis/pipelines?api-version=*' }
@@ -1228,7 +1245,7 @@ if ($Apply) {
     $f = $global:AdoEntrypointFixture; $f.Pipeline = $null
     $template = Get-Content (Join-Path $script:entryRoot 'pipelines/template-maester.yml') -Raw
     $f.ChangedTemplate = $template + $(if ($_ -eq 'schedule') { "`nschedules:`n- cron: '0 * * * *'`n" } else { "`ntrigger:`n- main`n" })
-    Mock Get-Content { [IO.File]::ReadAllText($Path) }
+    Mock Get-Content { [IO.File]::ReadAllText($(if ($LiteralPath) { [string]$LiteralPath } else { [string]$Path })) }
     Mock Get-Content { $global:AdoEntrypointFixture.ChangedTemplate } -ParameterFilter { $Path -like '*/pipelines/template-maester.yml' }
     { Invoke-OfflineAdoEntrypoint -ActualFile } | Should -Throw '*schedule-free template*'
     Assert-NoAdoEntrypointWrites

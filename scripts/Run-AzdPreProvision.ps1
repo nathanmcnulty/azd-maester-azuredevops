@@ -18,10 +18,9 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-PreProvision.psm1') -Force
 
 function Get-AzdEnvironmentValues {
-  param([string]$ProjectRoot, [string]$EnvironmentName, [string]$SubscriptionId, [string]$TenantId, [switch]$UseCurrent)
+  param([string]$ProjectRoot, [string]$EnvironmentName, [string]$SubscriptionId, [string]$TenantId)
 
-  $arguments = @('env', 'get-values', '--output', 'json')
-  if (-not $UseCurrent) { $arguments += @('-e', $EnvironmentName) }
+  $arguments = @('env', 'get-values', '--output', 'json', '-e', $EnvironmentName)
   Push-Location -LiteralPath $ProjectRoot
   try {
     $json = (& azd @arguments 2>$null)
@@ -151,34 +150,7 @@ $prerequisites = @{
   RequireGit = $true
   RequireAdopsModule = $true
 }
-$preProvision = Get-Command Invoke-MaesterPreProvision -Module Maester-PreProvision -ErrorAction Stop
-if ($preProvision.Parameters.ContainsKey('BeforeOwnership')) {
-  Invoke-MaesterPreProvision @prerequisites -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -Configure:$Configure -BeforeOwnership {
-    param($Target)
-    Invoke-AzureDevOpsPreflight -ProjectRoot $Target.ProjectRoot -EnvironmentName $Target.EnvironmentName -SubscriptionId $Target.SubscriptionId -TenantId $Target.TenantId
-  }
-  return
+Invoke-MaesterPreProvision @prerequisites -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -Configure:$Configure -MaesterVersion '2.2.0' -BeforeOwnership {
+  param($Target)
+  Invoke-AzureDevOpsPreflight -ProjectRoot $Target.ProjectRoot -EnvironmentName $Target.EnvironmentName -SubscriptionId $Target.SubscriptionId -TenantId $Target.TenantId
 }
-if ($Configure) { throw 'Named preup configuration requires the ownership-aware Maester hook component.' }
-
-# The 3.1.1 wizard writes the current azd environment, then ownership runs
-# separately. Verify the wizard's destination before allowing it to write.
-$effectiveSubscriptionId = if ($SubscriptionId) { $SubscriptionId } else { $env:AZURE_SUBSCRIPTION_ID }
-$null = Get-AzdEnvironmentValues -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -SubscriptionId $effectiveSubscriptionId -TenantId $TenantId -UseCurrent
-$previousEnvironmentName = [Environment]::GetEnvironmentVariable('AZURE_ENV_NAME')
-Push-Location -LiteralPath $projectRoot
-try {
-  $env:AZURE_ENV_NAME = $EnvironmentName
-  Invoke-MaesterPreProvision @prerequisites
-} finally {
-  [Environment]::SetEnvironmentVariable('AZURE_ENV_NAME', $previousEnvironmentName)
-  Pop-Location
-}
-Invoke-AzureDevOpsPreflight -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -SubscriptionId $effectiveSubscriptionId -TenantId $TenantId
-
-# Capture infrastructure separately from optional Graph/setup. Only this hook's
-# exact HTTP 201 response can establish fresh dedicated resource-group ownership.
-Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-InfrastructureOwnership.psm1') -Force
-Initialize-MaesterInfrastructureOwnership -ProjectRoot $projectRoot `
-  -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' `
-  -TenantId $TenantId -SubscriptionId $SubscriptionId | Out-Null

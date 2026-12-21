@@ -101,11 +101,15 @@ Describe 'Actual Azure DevOps preprovision entrypoint target binding' {
       if ($EnvironmentName -cne 'preflight-test' -and $env:AZURE_ENV_NAME -cne 'preflight-test') {
         throw 'Wizard did not receive the selected environment.'
       }
+      if ($MaesterVersion -cne '2.2.0') { throw 'Wizard did not receive the locked runtime contract.' }
+      $f.Values.PERMISSION_PROFILE = $ExpectedPermissionProfile
       $f.Events.Add('wizard')
     }
     Mock Invoke-MaesterUpWizard -ModuleName Maester-PreProvision {
       $f = $global:AdoPreProvisionFixture
       if ((Get-Location).Path -cne $f.Root -or $EnvironmentName -cne 'preflight-test') { throw 'Configuration wizard received a different target.' }
+      if ($MaesterVersion -cne '2.2.0') { throw 'Configuration did not receive the locked runtime contract.' }
+      $f.Values.PERMISSION_PROFILE = $ExpectedPermissionProfile
       $f.Events.Add('configure-wizard')
     } -ParameterFilter { -not $UseSavedConfiguration }
     if ($script:sharedOwnership) {
@@ -123,7 +127,7 @@ Describe 'Actual Azure DevOps preprovision entrypoint target binding' {
       $f = $global:AdoPreProvisionFixture
       if ($Path -cne "$($f.GroupId)?api-version=2021-04-01") { throw 'Unexpected ARM target.' }
       $f.Events.Add("arm-$Method")
-      if ($Method -ceq 'GET') { return @{ StatusCode = 404; Value = $null } }
+      if ($Method -ceq 'GET') { return @{ StatusCode = 404; Value = @{ error = @{ code = 'ResourceGroupNotFound' } } } }
       if ($Method -cne 'PUT' -or $Body.location -cne 'westeurope') { throw 'Unexpected ARM request.' }
       @{ StatusCode = 201; Value = @{ id = $f.GroupId; tags = $Body.tags } }
     }
@@ -175,6 +179,14 @@ Describe 'Actual Azure DevOps preprovision entrypoint target binding' {
     $f.DenyProject = $true
     { Invoke-AdoPreProvisionFixture -PreUp } | Should -Throw '*Synthetic ADO project denial*'
     $f.Events | Should -Be @('configure-wizard','ado-token','ado-project')
+    Test-Path (Join-Path $f.Root '.azure/preflight-test/maester-infrastructure-ownership.json') | Should -BeFalse
+  }
+
+  It 'rejects saved Full before the wizard preflight or ownership' {
+    $f = $global:AdoPreProvisionFixture
+    $f.Values.PERMISSION_PROFILE = 'Full'
+    { Invoke-AdoPreProvisionFixture } | Should -Throw '*requires permission profile Minimal or Extended*'
+    $f.Events.Count | Should -Be 0
     Test-Path (Join-Path $f.Root '.azure/preflight-test/maester-infrastructure-ownership.json') | Should -BeFalse
   }
 

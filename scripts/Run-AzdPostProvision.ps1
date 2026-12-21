@@ -20,8 +20,8 @@ param(
   [string]$SecurityGroupDisplayName,
 
   [Parameter(Mandatory = $false)]
-  [ValidateSet('Minimal', 'Full', 'Extended')]
-  [string]$PermissionProfile = 'Full',
+  [ValidateSet('Minimal', 'Extended')]
+  [string]$PermissionProfile = 'Extended',
   [switch]$Bootstrap,
   [switch]$IncludeRuntimeApplicationBootstrap,
   [switch]$ApplyBootstrap,
@@ -66,6 +66,8 @@ function Get-EnvValue {
   return $null
 }
 
+Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1') -Force
+
 $ownershipRoot = Split-Path $PSScriptRoot -Parent
 if (-not $EnvironmentName) { $EnvironmentName = $env:AZURE_ENV_NAME }
 if ($EnvironmentName -and $EnvironmentName -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$') {
@@ -80,7 +82,7 @@ Push-Location -LiteralPath $ownershipRoot
 try {
   $rawValues = & azd @environmentArgs
   if ($LASTEXITCODE -ne 0) { throw 'Could not read the selected azd environment for postprovision.' }
-  $envLines = ($rawValues -join "`n") | ConvertFrom-Json -AsHashtable
+  $envLines = ConvertFrom-MaesterExactJsonObject ($rawValues -join "`n")
 } finally {
   Pop-Location
 }
@@ -91,18 +93,24 @@ if ($envLines -isnot [System.Collections.IDictionary] -or $envLines['AZURE_ENV_N
 }
 $EnvironmentName = $envLines['AZURE_ENV_NAME']
 
-if (-not $SubscriptionId) {
-  $SubscriptionId = if ($env:AZURE_SUBSCRIPTION_ID) { $env:AZURE_SUBSCRIPTION_ID } else { Get-EnvValue -Lines $envLines -Name 'AZURE_SUBSCRIPTION_ID' }
-}
-if (-not $TenantId) {
-  $TenantId = if ($env:AZURE_TENANT_ID) { $env:AZURE_TENANT_ID } else { Get-EnvValue -Lines $envLines -Name 'AZURE_TENANT_ID' }
-}
-if (-not $ResourceGroupName) {
-  $ResourceGroupName = if ($env:AZURE_RESOURCE_GROUP) { $env:AZURE_RESOURCE_GROUP } else { Get-EnvValue -Lines $envLines -Name 'AZURE_RESOURCE_GROUP' }
-  if ([string]::IsNullOrWhiteSpace($ResourceGroupName)) {
-    $ResourceGroupName = "rg-$EnvironmentName"
+if (-not $SubscriptionId) { $SubscriptionId = $env:AZURE_SUBSCRIPTION_ID }
+if (-not $TenantId) { $TenantId = $env:AZURE_TENANT_ID }
+if (-not $ResourceGroupName) { $ResourceGroupName = $env:AZURE_RESOURCE_GROUP }
+foreach ($field in @(
+  @{ Name = 'AZURE_SUBSCRIPTION_ID'; Selected = $SubscriptionId }
+  @{ Name = 'AZURE_TENANT_ID'; Selected = $TenantId }
+  @{ Name = 'AZURE_RESOURCE_GROUP'; Selected = $ResourceGroupName }
+)) {
+  $value = $envLines[$field.Name]
+  if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value) -or
+      ($field.Selected -and -not [string]::Equals($field.Selected, $value, [StringComparison]::OrdinalIgnoreCase))) {
+    throw "Postprovision could not verify the selected azd target field $($field.Name)."
   }
 }
+$SubscriptionId = $envLines['AZURE_SUBSCRIPTION_ID']
+$TenantId = $envLines['AZURE_TENANT_ID']
+$ResourceGroupName = $envLines['AZURE_RESOURCE_GROUP']
+
 if (-not $SecurityGroupObjectId) {
   if ($env:SECURITY_GROUP_OBJECT_ID) {
     $SecurityGroupObjectId = $env:SECURITY_GROUP_OBJECT_ID
@@ -125,9 +133,12 @@ if (-not $SecurityGroupDisplayName) {
     $SecurityGroupDisplayName = Get-EnvValue -Lines $envLines -Name 'SECURITY_GROUP_DISPLAY_NAME'
   }
 }
-if (-not $PSBoundParameters.ContainsKey('PermissionProfile') -and $env:PERMISSION_PROFILE) {
-  $PermissionProfile = $env:PERMISSION_PROFILE
+$savedPermissionProfile = Resolve-Maester22PermissionProfile $envLines['PERMISSION_PROFILE']
+if (($PSBoundParameters.ContainsKey('PermissionProfile') -and -not [string]::Equals($PermissionProfile, $savedPermissionProfile, [StringComparison]::Ordinal)) -or
+    ($env:PERMISSION_PROFILE -and -not [string]::Equals($env:PERMISSION_PROFILE, $savedPermissionProfile, [StringComparison]::Ordinal))) {
+  throw 'The requested permission profile differs from the selected azd environment.'
 }
+$PermissionProfile = $savedPermissionProfile
 
 # Capture infrastructure ownership before optional setup can be declined or fail.
 $infrastructureReceipt = Join-Path $ownershipRoot ".azure/$EnvironmentName/maester-infrastructure-ownership.json"

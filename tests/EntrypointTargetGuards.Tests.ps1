@@ -32,7 +32,7 @@ Describe 'Actual setup and pipeline target control flow (offline)' {
       throw "Unexpected CLI call: $($args -join ' ')"
     }
     function global:azd {
-      if (($args -join ' ') -like 'env get-values --output json*') { $global:LASTEXITCODE = 0; return '{}' }
+      if (($args -join ' ') -like 'env get-values --output json*') { $global:LASTEXITCODE = 0; return '{"AZURE_ENV_NAME":"offline"}' }
       throw 'Unexpected azd write tripwire.'
     }
     function Invoke-OfflineSetup {

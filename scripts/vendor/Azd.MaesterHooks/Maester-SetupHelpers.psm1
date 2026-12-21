@@ -3,6 +3,31 @@
 
 # ── Utilities ────────────────────────────────────────────────────────────────
 
+function Resolve-Maester22PermissionProfile {
+  param($Value)
+
+  if ($null -eq $Value -or ($Value -is [string] -and [string]::IsNullOrWhiteSpace($Value))) {
+    return 'Extended'
+  }
+  if ($Value -is [string] -and
+      ([string]::Equals($Value, 'Minimal', [StringComparison]::Ordinal) -or
+       [string]::Equals($Value, 'Extended', [StringComparison]::Ordinal))) {
+    return $Value
+  }
+  throw 'Maester 2.2.0 requires permission profile Minimal or Extended.'
+}
+
+function Assert-Maester22PermissionProfile {
+  param($Value, [string]$ExpectedProfile)
+
+  $canonical = Resolve-Maester22PermissionProfile $ExpectedProfile
+  if ($Value -isnot [string] -or
+      -not [string]::Equals($canonical, $ExpectedProfile, [StringComparison]::Ordinal) -or
+      -not [string]::Equals($Value, $ExpectedProfile, [StringComparison]::Ordinal)) {
+    throw 'Maester 2.2.0 permission profile changed before infrastructure ownership.'
+  }
+}
+
 function Test-CanPrompt {
   try {
     $null = $Host.UI.RawUI
@@ -142,6 +167,27 @@ function Set-AzdEnvJsonArray {
 
 # ── Authentication helpers ────────────────────────────────────────────────────
 
+function ConvertFrom-MaesterExactJsonObject {
+  param([string]$Json, [int]$Depth = 64)
+  $document = [Text.Json.JsonDocument]::Parse($Json)
+  try {
+    if ($document.RootElement.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'Expected a JSON object.' }
+    function Assert-UniqueKeys($Element) {
+      if ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($property in $Element.EnumerateObject()) {
+          if (-not $names.Add($property.Name)) { throw 'The JSON object has duplicate keys.' }
+          Assert-UniqueKeys $property.Value
+        }
+      } elseif ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
+        foreach ($value in $Element.EnumerateArray()) { Assert-UniqueKeys $value }
+      }
+    }
+    Assert-UniqueKeys $document.RootElement
+  } finally { $document.Dispose() }
+  return ConvertFrom-Json -InputObject $Json -AsHashtable -NoEnumerate -DateKind String -Depth $Depth -ErrorAction Stop
+}
+
 function Get-AzCliSubscriptionContext {
   param(
     [Parameter(Mandatory = $true)]
@@ -167,25 +213,27 @@ function Get-AzCliSubscriptionContext {
     throw "Unable to read current ARM metadata for subscription '$SubscriptionId'. Sign in with az login --tenant <tenant-id> using normal broker/browser authentication."
   }
   try {
-    $metadata = $metadataJson | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    $metadata = ConvertFrom-MaesterExactJsonObject ($metadataJson -join "`n")
   }
   catch {
     throw "Invalid ARM metadata for subscription '$SubscriptionId'."
   }
   $actualTenant = [guid]::Empty
   if ($metadata -isnot [System.Collections.IDictionary] -or
-      [string]$metadata.subscriptionId -ine $SubscriptionId -or
-      [string]$metadata.id -ine "/subscriptions/$SubscriptionId" -or
-      -not [guid]::TryParse([string]$metadata.tenantId, [ref]$actualTenant) -or
+      $metadata['subscriptionId'] -isnot [string] -or
+      -not [string]::Equals($metadata['subscriptionId'], $SubscriptionId, [StringComparison]::OrdinalIgnoreCase) -or
+      $metadata['id'] -isnot [string] -or
+      -not [string]::Equals($metadata['id'], "/subscriptions/$SubscriptionId", [StringComparison]::OrdinalIgnoreCase) -or
+      $metadata['tenantId'] -isnot [string] -or -not [guid]::TryParse($metadata['tenantId'], [ref]$actualTenant) -or
       $actualTenant -eq [guid]::Empty -or
-      [string]::IsNullOrWhiteSpace([string]$metadata.displayName)) {
+      $metadata['displayName'] -isnot [string] -or [string]::IsNullOrWhiteSpace($metadata['displayName'])) {
     throw "Missing or invalid ARM subscription identity/tenant metadata for '$SubscriptionId'."
   }
   if ($tenantGuid -ne [guid]::Empty -and $actualTenant -ne $tenantGuid) {
     throw "Subscription '$SubscriptionId' belongs to tenant '$actualTenant', not selected tenant '$TenantId'."
   }
-  if ([string]$metadata.state -cne 'Enabled') {
-    throw "Subscription '$SubscriptionId' must currently be Enabled; ARM returned '$($metadata.state)'."
+  if (-not [object]::Equals($metadata['state'], 'Enabled')) {
+    throw "Subscription '$SubscriptionId' must currently be Enabled."
   }
 
   # Preserve the account-shaped fields consumed by hooks (ARM id is a resource path).

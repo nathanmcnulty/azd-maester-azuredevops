@@ -40,6 +40,7 @@ Describe 'Explicit federated Maester Graph grant targets (offline): <targetName>
           TenantId = $tenant; PrincipalObjectId = $principal; TargetType = 'FederatedApplication'
           ExpectedApplicationId = $applicationId; ExpectedApplicationObjectId = $applicationObjectId
           ExpectedFederatedCredentialIssuer = $issuer; ExpectedFederatedCredentialSubject = $subject
+          MaesterVersion = '2.2.0'; PermissionProfile = 'Minimal'
           AppRoleValues = @('Directory.Read.All')
         }
         ServicePrincipal = [pscustomobject]@{
@@ -147,6 +148,14 @@ Describe 'Explicit federated Maester Graph grant targets (offline): <targetName>
       @($state.Requests | Where-Object Uri -like '*/federatedIdentityCredentials*').Count | Should -Be 1
       Should -Invoke Assert-GraphAccess -Times 0 -Exactly
     }
+  }
+
+  It 'rejects roles outside the locked permission profile before opening a provider session' {
+    $f = $global:MaesterFederatedGrantState
+    $parameters = @{} + $f.Params
+    $parameters.AppRoleValues = @('Policy.Read.DeviceConfiguration')
+    { & $global:MaesterFederatedGrantPath @parameters } | Should -Throw '*outside the selected Maester 2.2.0 permission profile*'
+    $f.Requests.Count | Should -Be 0
   }
 
   It 'applies only the approved grant tuple, verifies readback and preserves idempotence' {

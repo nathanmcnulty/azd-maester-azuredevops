@@ -9,7 +9,7 @@ param(
   [string]$PrincipalObjectId,
 
   [Parameter(Mandatory = $false)]
-  [ValidateSet('Minimal', 'Full', 'Extended')]
+  [AllowEmptyString()]
   [string]$PermissionProfile = 'Full',
 
   [Parameter(Mandatory = $false)]
@@ -34,11 +34,21 @@ param(
 
   # Optional for independent direct use; azd setup callers must supply their
   # lifetime-locked journal so each successful grant survives later failures.
-  $OwnershipSession
+  $OwnershipSession,
+
+  [ValidateSet('2.2.0', '2.3.0')]
+  [string]$MaesterVersion = '2.3.0'
 )
 
 $TargetType = if ($TargetType -ieq 'FederatedApplication') { 'FederatedApplication' } else { 'ManagedIdentity' }
 
+if ($MaesterVersion -ceq '2.2.0') {
+  Import-Module (Join-Path $PSScriptRoot 'Maester-SetupHelpers.psm1')
+  $requestedProfile = if ($PSBoundParameters.ContainsKey('PermissionProfile')) { $PermissionProfile } else { $null }
+  $PermissionProfile = Resolve-Maester22PermissionProfile $requestedProfile
+} elseif ($PermissionProfile -notin @('Minimal', 'Full', 'Extended')) {
+  throw 'Unsupported Maester permission profile. Choose Minimal, Full, or Extended.'
+}
 $manifestPath = Join-Path $PSScriptRoot 'Maester-GraphPermissions.json'
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -AsHashtable
 if ($manifest.schemaVersion -cne '1.0' -or $manifest.maesterVersion -cne '2.3.0' -or
@@ -52,7 +62,16 @@ if (-not $PSBoundParameters.ContainsKey('AppRoleValues')) {
 }
 $allowedRoles = @($manifest.profiles.Values | ForEach-Object { $_ }) +
   @($manifest.optionalCapabilities.Values | ForEach-Object { $_ })
+if ($MaesterVersion -ceq '2.2.0') {
+  # The reviewed 2.3 manifest retains the exact legacy Minimal/Extended sets and IDs.
+  $allowedRoles = @($manifest.profiles[$PermissionProfile])
+  if ($IncludeMailSend) { $allowedRoles += @($manifest.optionalCapabilities.MailSend) }
+  if ($IncludeReportSettingsWrite) { $allowedRoles += @($manifest.optionalCapabilities.ReportSettingsWrite) }
+}
 foreach ($roleValue in $AppRoleValues) {
+  if ($MaesterVersion -ceq '2.2.0' -and [Array]::IndexOf($allowedRoles, $roleValue) -lt 0) {
+    throw "Role '$roleValue' is outside the selected Maester 2.2.0 permission profile and enabled capabilities."
+  }
   if ($roleValue -match '(?i)(ReadWrite|AccessAsUser|(^|\.)(Write|Create|Delete|Manage)(\.|$))' -and
       $roleValue -ne 'ReportSettings.ReadWrite.All') {
     throw "Runtime permission '$roleValue' is write-capable or permission-managing and is not an approved assessment capability."
@@ -357,7 +376,7 @@ $plan = New-MaesterConsentPlan -TenantId $TenantId -PrincipalObjectId $Principal
   -ManifestSha256 (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant() `
   -Desired @($requestedRoles | ForEach-Object { "$($resourceServicePrincipal.id)/$($_.id)/$($_.value)" }) `
   -Missing @($missingRoles | ForEach-Object { "$($resourceServicePrincipal.id)/$($_.id)/$($_.value)" }) `
-  -Details @{ targetProvenance = $targetProvenance; maesterVersion = $manifest.maesterVersion; profile = $PermissionProfile; includeMailSend = $IncludeMailSend; includeReportSettingsWrite = $IncludeReportSettingsWrite; consequences = $consequences; preservedExistingGraphRoles = @($existingGraphRoles); preservedExistingOptionalCapabilities = @($existingOptionalCapabilities); existingAccessNotice = 'Existing grants are preserved. A disabled desired capability does not revoke existing access; existing report-setting write authority can still permit tenant privacy changes during assessment. Existing Mail.Send authority alone does not configure or trigger report delivery.' }
+  -Details @{ targetProvenance = $targetProvenance; maesterVersion = $MaesterVersion; profile = $PermissionProfile; includeMailSend = $IncludeMailSend; includeReportSettingsWrite = $IncludeReportSettingsWrite; consequences = $consequences; preservedExistingGraphRoles = @($existingGraphRoles); preservedExistingOptionalCapabilities = @($existingOptionalCapabilities); existingAccessNotice = 'Existing grants are preserved. A disabled desired capability does not revoke existing access; existing report-setting write authority can still permit tenant privacy changes during assessment. Existing Mail.Send authority alone does not configure or trigger report delivery.' }
 if (-not $Apply) { return $plan }
 Assert-MaesterConsentPlanApproval -Plan $plan -ApprovedPlanHash $ApprovedPlanHash
 
