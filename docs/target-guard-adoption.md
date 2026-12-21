@@ -10,8 +10,8 @@ cannot attest current subscription state. No earlier branch is restored or rewri
 
 ## Provenance and target selection
 
-The eight `maester-azd-hooks` files are vendored byte-for-byte from Reference #111,
-`fd26f7351f36c569067ae37edcb35d6b6cc40f29`, component version **1.0.0**, status
+The eight `maester-azd-hooks` files are vendored byte-for-byte from merged Reference #161,
+`c30bb99fbb89a0fa7b03c314fc52660579acf7cc`, component version **1.0.0**, status
 **pilot**. `azd-components.lock.json` records that immutable revision and exact
 SHA-256 hashes. No reference checkout is needed at runtime.
 

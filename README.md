@@ -10,8 +10,7 @@ Deploys a production-style Maester monitoring solution using Azure DevOps Pipeli
 - Optional App Service + Easy Auth portal in WebApp mode
 
 Local setup and pipeline execution require **PowerShell 7.6 or newer**. See
-[development validation](docs/development.md) for the matching Pester baseline
-and the pipeline agent requirement.
+[development validation](docs/development.md) for the test and agent requirements.
 
 ## Quickstart (existing Azure DevOps project)
 
@@ -19,13 +18,64 @@ After `azd init -t nathanmcnulty/azd-maester-azuredevops`, run from the template
 
 `azd up`
 
+For offline repository checks, see [the development validation guide](docs/development.md).
+
 Before setup, an administrator must prepare the dedicated setup public client.
 Postprovision is read-only by default. Fresh runtime identity creation uses
 separately reviewed bootstrap stages, followed by an approved unrun-pipeline
 preparation stage. Access changes then require a fresh aggregate plan hash
-bound to that exact pipeline ID. Follow [setup and consent](docs/setup-consent.md) for the complete
-scope union, bootstrap and apply commands. Existing runtime identities keep
-workload federation and do not receive permission-management authority.
+bound to that exact pipeline ID. Follow [setup and consent](docs/setup-consent.md)
+for the complete scope union, bootstrap and apply commands. Existing runtime
+identities keep workload federation and do not receive permission-management
+authority.
+
+## Troubleshoot sign-in before provisioning
+
+The Azure Developer CLI (`azd`) and Azure CLI (`az`) keep separate sign-in sessions.
+`azd` runs provisioning; the preprovision hook uses `az` to request an Azure
+DevOps token for the selected subscription. Signing into one CLI does not
+refresh the other session.
+
+Check both from the shell where you will run `azd up`. Set `$environmentName`
+to the existing azd environment and `$tenantId` to its intended tenant ID.
+
+```powershell
+$subscriptionId = azd env get-value AZURE_SUBSCRIPTION_ID --environment $environmentName
+azd auth login --check-status
+az account show --subscription $subscriptionId --query '{subscription:id,tenant:tenantId,state:state}' --output json
+```
+
+Confirm the subscription ID, tenant ID and `Enabled` state before retrying.
+If a session expired or used another tenant, refresh the affected CLI with its
+normal interactive sign-in and complete your organization's MFA prompts.
+
+```powershell
+azd auth login --tenant-id $tenantId
+az login --tenant $tenantId
+```
+
+If you prefer one sign-in for this deployment, configure `azd` to use the
+Azure CLI session. Run this in a shell with `AZD_CONFIG_DIR` set to the
+configuration directory you want to use for this lab, then check the account
+and tenant before provisioning.
+
+```powershell
+az login --tenant $tenantId
+az account show --subscription $subscriptionId --query '{account:user.name,tenant:tenantId,state:state}' --output json
+azd config set auth.useAzCliAuth true
+azd auth status
+```
+
+This setting applies to every environment that uses that `azd` configuration.
+Run `azd config unset auth.useAzCliAuth` in the same shell to return to the
+built-in sign-in. Azure DevOps project access must still pass the template's
+preprovision check.
+
+If Azure sign-in succeeds but the project preflight still returns `TF400813`,
+`401` or `403`, verify that the signed-in operator can open the selected Azure
+DevOps organization and project. Project membership and permission to create
+or push to a repository are separate from Azure subscription access. Share the
+failing step and status, keeping access tokens and account details private.
 
 ## Versioning and shared components
 
@@ -46,6 +96,10 @@ During interactive `azd up`, the preprovision wizard prompts for:
 - Full assessment [Y/n], with separate default-off mail and report-write choices
 - Dedicated setup client/account and optional mail recipient
 
+Storage and App Service reports do not require the Microsoft Graph application
+role `Mail.Send`. Leave mail disabled when you only use those report destinations.
+Approved drift rejects a configured mail recipient.
+
 For fresh environments, `preprovision` creates the selected absent dedicated resource group and records its exact creation outcome. Existing groups are never silently adopted for cleanup.
 
 ## What setup does
@@ -64,9 +118,22 @@ For fresh environments, `preprovision` creates the selected absent dedicated res
   pipeline access is rejected
 - Preserves existing private reports and default-off isolated approved drift
 
-Existing repositories are preserved by teardown; only repositories created by
-this environment are marked for removal. Read [the staged setup workflow](docs/setup-consent.md)
-and [Maester 2.3.0 runtime evidence](docs/runtime-maester-230.md) before applying.
+Setup reuses an existing repository only when it matches the selected project
+and repository name. Teardown preserves an adopted repository and its files.
+Only repositories recorded as created by the current environment are eligible
+for removal. Read [the staged setup workflow](docs/setup-consent.md) and
+[Maester 2.3.0 runtime evidence](docs/runtime-maester-230.md) before applying.
+
+Setup verifies the pipeline definition's project, repository, YAML path,
+branch and revision before granting access or starting a run. It grants
+access only to the owned pipeline definition and preserves existing grants.
+An adopted pipeline uses its existing authorization.
+
+Keep the original azd environment through teardown. Predown checks the saved
+pipeline creation receipt against the current definition. Postdown checks
+Azure resource absence before deleting external objects. If an owned pipeline
+DELETE has no recorded acknowledgement, reconcile the exact target before
+retrying. Keep the environment's deletion checkpoint for later cleanup retries.
 
 ## Permission lifecycle
 

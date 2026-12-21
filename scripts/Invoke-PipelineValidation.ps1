@@ -10,6 +10,18 @@ param(
   [Parameter(Mandatory = $true)]
   [string]$PipelineName,
 
+  [ValidateRange(1, [int]::MaxValue)]
+  [int]$PipelineId,
+
+  [ValidateRange(1, [int]::MaxValue)]
+  [int]$PipelineRevision,
+
+  [guid]$ProjectId,
+
+  [guid]$RepositoryId,
+
+  [string]$PipelineYamlPath,
+
   [Parameter(Mandatory = $false)]
   [string]$Branch = 'main',
 
@@ -117,6 +129,9 @@ function Get-OptionalPropertyValue {
   if ($null -eq $InputObject) {
     return $null
   }
+  if ($InputObject -is [System.Collections.IDictionary]) {
+    return $InputObject[$PropertyName]
+  }
 
   $property = $InputObject.PSObject.Properties | Where-Object { $_.Name -ieq $PropertyName } | Select-Object -First 1
   if ($property) {
@@ -167,38 +182,80 @@ if ($SubscriptionId -and [string]::IsNullOrWhiteSpace($devOpsToken)) {
 $devOpsToken = Get-AzureDevOpsAccessToken -SubscriptionId $SubscriptionId -TenantId $TenantId
 Connect-ADOPS -Organization $AdoOrganization -OAuthToken $devOpsToken -SkipVerification | Out-Null
 
-if ($ExpectedPipelineBinding) {
+$hasDefinitionTarget = $PSBoundParameters.ContainsKey('PipelineId') -or $PSBoundParameters.ContainsKey('PipelineRevision') -or
+  $PSBoundParameters.ContainsKey('ProjectId') -or $PSBoundParameters.ContainsKey('RepositoryId') -or
+  $PSBoundParameters.ContainsKey('PipelineYamlPath')
+$refName = if ($Branch.StartsWith('refs/heads/', [StringComparison]::Ordinal)) { $Branch } else { "refs/heads/$Branch" }
+$ordinal = [StringComparison]::Ordinal
+if ($PSBoundParameters.ContainsKey('ExpectedPipelineBinding')) {
+  if ($hasDefinitionTarget) { throw 'Use one exact pipeline binding form.' }
   $binding = $ExpectedPipelineBinding
-  if ([string]$binding.id -cnotmatch '^[1-9][0-9]*$' -or [string]$binding.revision -cnotmatch '^[1-9][0-9]*$' -or
-      $binding.name -cne $PipelineName -or $binding.branch -cne "refs/heads/$Branch" -or
-      $ExpectedSourceVersion -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid approved pipeline validation binding.' }
-  $root = "https://dev.azure.com/$([uri]::EscapeDataString($AdoOrganization))/$([uri]::EscapeDataString($AdoProject))/_apis"
-  $definition = Invoke-ADOPSRestMethod -Method GET -Uri "$root/build/definitions/$($binding.id)?api-version=7.1"
-  if ([string]$definition.id -cne [string]$binding.id -or [string]$definition.revision -cne [string]$binding.revision -or
-      $definition.name -cne $PipelineName -or $definition.project.id -ine $binding.projectId -or
-      $definition.repository.id -ine $binding.repositoryId -or $definition.repository.defaultBranch -cne $binding.branch -or
-      $definition.process.yamlFilename.TrimStart('/') -cne $binding.yamlPath.TrimStart('/')) {
-    throw 'Pipeline definition changed after setup approval; validation was not queued.'
+  $boundProjectId = [guid]::Empty
+  $boundRepositoryId = [guid]::Empty
+  if (-not $binding -or [string]$binding.id -cnotmatch '^[1-9][0-9]*$' -or [string]$binding.revision -cnotmatch '^[1-9][0-9]*$' -or
+      -not [string]::Equals([string]$binding.name, $PipelineName, $ordinal) -or
+      -not [string]::Equals([string]$binding.branch, $refName, $ordinal) -or
+      $ExpectedSourceVersion -cnotmatch '^[a-f0-9]{40}$' -or
+      -not [int]::TryParse([string]$binding.id, [ref]$PipelineId) -or
+      -not [int]::TryParse([string]$binding.revision, [ref]$PipelineRevision) -or
+      -not [guid]::TryParseExact([string]$binding.projectId, 'D', [ref]$boundProjectId) -or
+      -not [guid]::TryParseExact([string]$binding.repositoryId, 'D', [ref]$boundRepositoryId)) {
+    throw 'Invalid approved pipeline validation binding.'
   }
-  # ADOPS Start-ADOPSPipeline resolves by name internally. Queue directly by the
-  # verified ID and revision, pinning the repository commit as well as its ref.
-  $body = @{ resources = @{ repositories = @{ self = @{ refName = $binding.branch; version = $ExpectedSourceVersion } } } } | ConvertTo-Json -Depth 10 -Compress
-  $run = Invoke-ADOPSRestMethod -Method POST -Uri "$root/pipelines/$($binding.id)/runs?pipelineVersion=$($binding.revision)&api-version=7.1" -Body $body
-  $pipelineId = [string]$binding.id
-  if (-not $run.pipeline -or [string]$run.pipeline.id -cne $pipelineId -or [string]$run.pipeline.revision -cne [string]$binding.revision) {
-    throw 'Pipeline was queued but its response did not match the exact approved definition.'
+  $ProjectId = $boundProjectId
+  $RepositoryId = $boundRepositoryId
+  $PipelineYamlPath = [string]$binding.yamlPath
+  if ($PipelineYamlPath -and -not $PipelineYamlPath.StartsWith('/', $ordinal)) {
+    $PipelineYamlPath = '/' + $PipelineYamlPath
   }
-  $runRepositories = Get-OptionalPropertyValue -InputObject (Get-OptionalPropertyValue -InputObject $run -PropertyName 'resources') -PropertyName 'repositories'
-  $runSource = Get-OptionalPropertyValue -InputObject $runRepositories -PropertyName 'self'
-  if ([string](Get-OptionalPropertyValue -InputObject $runSource -PropertyName 'refName') -cne $binding.branch -or
-      [string](Get-OptionalPropertyValue -InputObject $runSource -PropertyName 'version') -cne $ExpectedSourceVersion) {
-    throw 'Pipeline was queued but its response did not verify the exact requested repository ref and source commit.'
+  $hasDefinitionTarget = $true
+}
+
+$runProject = [uri]::EscapeDataString($AdoProject)
+if ($PSBoundParameters.ContainsKey('ExpectedSourceVersion') -and
+    (-not $hasDefinitionTarget -or $ExpectedSourceVersion -cnotmatch '^[a-f0-9]{40}$')) {
+  throw 'An exact pipeline binding and immutable source commit are required together.'
+}
+if ($hasDefinitionTarget) {
+  if ($PipelineId -le 0 -or $PipelineRevision -le 0 -or -not $ProjectId -or -not $RepositoryId -or $ProjectId -eq [guid]::Empty -or $RepositoryId -eq [guid]::Empty -or
+      [string]::IsNullOrWhiteSpace($PipelineYamlPath)) {
+    throw 'PipelineId, PipelineRevision, ProjectId, RepositoryId, and PipelineYamlPath are all required for exact validation.'
   }
-} else {
+  $runProject = [string]$ProjectId
+  $base = "https://dev.azure.com/$([uri]::EscapeDataString($AdoOrganization))/$runProject/_apis"
+  $definition = Invoke-ADOPSRestMethod -Method GET -Uri "$base/build/definitions/$($PipelineId)?api-version=7.1"
+  Assert-MaesterPipelineDefinition -Definition $definition -PipelineId $PipelineId -PipelineName $PipelineName -ProjectId $ProjectId -RepositoryId $RepositoryId -YamlPath $PipelineYamlPath -Branch $refName
+  if ($definition.revision -ne $PipelineRevision) {
+    throw "Pipeline $PipelineId revision changed before queueing."
+  }
+  $self = @{ refName = $refName }
+  if ($ExpectedSourceVersion) {
+    if (-not [string]::Equals([string]$definition.name, $PipelineName, $ordinal)) {
+      throw 'Pipeline name changed after setup approval; validation was not queued.'
+    }
+    $self.version = $ExpectedSourceVersion
+  }
+  $runBody = @{ resources = @{ repositories = @{ self = $self } } } | ConvertTo-Json -Depth 6
+  $run = Invoke-ADOPSRestMethod -Method POST -Uri "$base/pipelines/$PipelineId/runs?pipelineVersion=$PipelineRevision&api-version=7.1" -Body $runBody
+  if ($ExpectedSourceVersion) {
+    $returnedDefinition = Get-OptionalPropertyValue -InputObject $run -PropertyName 'pipeline'
+    if ([string](Get-OptionalPropertyValue -InputObject $returnedDefinition -PropertyName 'id') -cne [string]$PipelineId -or
+        [string](Get-OptionalPropertyValue -InputObject $returnedDefinition -PropertyName 'revision') -cne [string]$PipelineRevision) {
+      throw 'Pipeline was queued but its response did not match the exact approved definition.'
+    }
+    $runRepositories = Get-OptionalPropertyValue -InputObject (Get-OptionalPropertyValue -InputObject $run -PropertyName 'resources') -PropertyName 'repositories'
+    $runSource = Get-OptionalPropertyValue -InputObject $runRepositories -PropertyName 'self'
+    if (-not [string]::Equals([string](Get-OptionalPropertyValue -InputObject $runSource -PropertyName 'refName'), $refName, $ordinal) -or
+        -not [string]::Equals([string](Get-OptionalPropertyValue -InputObject $runSource -PropertyName 'version'), $ExpectedSourceVersion, $ordinal)) {
+      throw 'Pipeline was queued but its response did not verify the exact requested repository ref and source commit.'
+    }
+  }
+}
+else {
   $pipeline = @(Get-ADOPSPipeline -Project $AdoProject -Name $PipelineName -Organization $AdoOrganization)
   if ($pipeline.Count -ne 1) { throw "Pipeline '$PipelineName' was not found uniquely in project '$AdoProject'." }
   $run = Start-ADOPSPipeline -Project $AdoProject -Name $PipelineName -Branch $Branch -Organization $AdoOrganization
-  $pipelineId = [string](Get-OptionalPropertyValue -InputObject $pipeline[0] -PropertyName 'id')
+  $pipelineId = [int](Get-OptionalPropertyValue -InputObject $pipeline[0] -PropertyName 'id')
 }
 $runId = [string](Get-OptionalPropertyValue -InputObject $run -PropertyName 'id')
 if (-not $runId) {
@@ -217,7 +274,7 @@ $runUrl = $null
 $lastStatusMessage = $null
 $notStartedSince = $null
 
-$runDetailsUri = "https://dev.azure.com/$AdoOrganization/$AdoProject/_apis/pipelines/$pipelineId/runs/$($runId)?api-version=7.1-preview.1"
+$runDetailsUri = "https://dev.azure.com/$([uri]::EscapeDataString($AdoOrganization))/$runProject/_apis/pipelines/$pipelineId/runs/$($runId)?api-version=7.1-preview.1"
 while ((Get-Date) -lt $deadline) {
   $runDetails = Invoke-ADOPSRestMethod -Method GET -Uri $runDetailsUri
   $detailsState = [string](Get-OptionalPropertyValue -InputObject $runDetails -PropertyName 'state')

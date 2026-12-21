@@ -484,6 +484,7 @@ function Invoke-MaesterSetupAccessPlan {
   $plan = Get-MaesterSetupAccessPlan @PlanParameters
   if ($ApprovedPlanHash -cne $plan.planHash) { throw 'Setup access changed after review. Generate and approve the new plan before applying.' }
   Assert-MaesterConsentPlanApproval -Plan $plan -ApprovedPlanHash $ApprovedPlanHash
+  $null = Get-MaesterOwnedAdoAccessParents -Delta $plan.details.adoAccess -OwnershipSession $OwnershipSession
   $graphPlan = $plan.details.graphPlan
   $grantScript = Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1'
   $grantTarget = @{}; foreach ($key in $plan.details.grantTarget.Keys) { $grantTarget[$key] = $plan.details.grantTarget[$key] }

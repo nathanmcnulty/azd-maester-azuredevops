@@ -514,6 +514,12 @@ function Invoke-MaesterAdoBootstrapPlan {
   $plan = Get-MaesterAdoBootstrapPlan -Parameters $Parameters
   if ($plan.planHash -cne $ApprovedPlanHash) { throw 'Bootstrap inventory changed. Review and approve a fresh bootstrap plan.' }
   Assert-MaesterConsentPlanApproval -Plan $plan -ApprovedPlanHash $ApprovedPlanHash
+  if (@($plan.details.operations | Where-Object kind -CEQ 'EndpointBinding').Count) {
+    $endpointId = [string]$plan.details.inventory.endpoint.id
+    if (-not (Find-MaesterOwnedOperationId -Session $OwnershipSession -Kind AdoServiceConnection -IdField serviceConnectionId -Id $endpointId)) {
+      throw 'The selected service endpoint is adopted. Binding updates are blocked because shared restoration is unqualified.'
+    }
+  }
   $receipts = [Collections.Generic.List[object]]::new()
   foreach ($op in $plan.details.operations) {
     $operationId = Start-MaesterAdoBootstrapOwnership -Session $OwnershipSession -Plan $plan -Operation $op
@@ -532,6 +538,15 @@ function Invoke-MaesterAdoBootstrapPlan {
     # Checkpoint the exact response BEFORE subsequent writes or readback. A
     # failing readback must not erase evidence of an already-created object.
     Complete-MaesterOwnedOperation -Session $OwnershipSession -OperationId $operationId -ExactIds $ids | Out-Null
+    if ($op.kind -eq 'Repository') {
+      $responseName = Get-MaesterAdoProperty $response 'name'
+      $responseProject = Get-MaesterAdoProperty (Get-MaesterAdoProperty $response 'project') 'id'
+      if (($null -ne $responseName -and -not [string]::Equals($responseName, $op.body.name, [StringComparison]::Ordinal)) -or
+          ($null -ne $responseProject -and -not [string]::Equals($responseProject, $op.body.project.id, [StringComparison]::OrdinalIgnoreCase))) {
+        Set-MaesterOwnedOperationState -Session $OwnershipSession -OperationId $operationId -State conflict | Out-Null
+        throw 'Repository creation returned a name or project outside the approved target. Its exact response ID is retained for reconciliation.'
+      }
+    }
     if ($op.kind -eq 'Application') {
       try {
         $baseline = Get-MaesterApplicationCreationBaseline $op.body
@@ -602,21 +617,32 @@ function Get-MaesterAdoPipelineInventory {
   $definitions = @(Get-MaesterAdoCollection -Uri "$($s.root)/build/definitions?name=$([uri]::EscapeDataString($Configuration.pipelineName))&api-version=7.1" -TenantId $Parameters.TenantId)
   if ($definitions.Count -gt 1) { throw 'Pipeline name is ambiguous.' }
   $pipeline = $null
+  $ordinal = [StringComparison]::Ordinal
+  $ordinalIgnoreCase = [StringComparison]::OrdinalIgnoreCase
+  $expectedBranch = "refs/heads/$($Configuration.branch)"
   if ($definitions.Count -eq 1) {
     $id = [string]$definitions[0].id
     if ($id -notmatch '^[1-9][0-9]*$') { throw 'Pipeline inventory returned an invalid exact definition ID.' }
     $definition = Invoke-MaesterAdoRequest -Uri "$($s.root)/build/definitions/${id}?api-version=7.1" -TenantId $Parameters.TenantId
     if ([string]$definition.revision -cnotmatch '^[1-9][0-9]*$') { throw 'Pipeline inventory returned no valid definition revision.' }
-    if ([string]$definition.id -cne $id -or $definition.name -cne $Configuration.pipelineName -or
-        $definition.project.id -ine $s.project.id -or $definition.repository.id -ine $s.repository.id -or
-        $definition.process.yamlFilename.TrimStart('/') -cne $Configuration.yamlPath -or
-        $definition.repository.defaultBranch -cne "refs/heads/$($Configuration.branch)") { throw 'Existing pipeline does not match the exact selected project, repository, YAML path and branch.' }
+    $actualYaml = $definition.process.yamlFilename
+    if ($actualYaml -is [string] -and $actualYaml.StartsWith('/', $ordinal)) { $actualYaml = $actualYaml.Substring(1) }
+    if (-not [string]::Equals([string]$definition.id, $id, $ordinal) -or
+        -not [string]::Equals($definition.name, $Configuration.pipelineName, $ordinal) -or
+        -not [string]::Equals($definition.project.id, $s.project.id, $ordinalIgnoreCase) -or
+        -not [string]::Equals($definition.repository.id, $s.repository.id, $ordinalIgnoreCase) -or
+        -not [string]::Equals((Get-MaesterAdoProperty $definition.repository 'type'), 'TfsGit', $ordinalIgnoreCase) -or
+        $actualYaml -isnot [string] -or -not [string]::Equals($actualYaml, $Configuration.yamlPath, $ordinal) -or
+        -not [string]::Equals($definition.repository.defaultBranch, $expectedBranch, $ordinal)) {
+      throw 'Existing pipeline does not match the exact selected project, repository, YAML path and branch.'
+    }
     $triggers = @()
     $rawTriggers = Get-MaesterAdoProperty $definition 'triggers'
     if ($null -ne $rawTriggers) { $triggers = @($rawTriggers) }
     $pipeline = [ordered]@{ id = $definition.id; name = $definition.name; revision = $definition.revision; projectId = $s.project.id; repositoryId = $definition.repository.id; yamlPath = $definition.process.yamlFilename; branch = $definition.repository.defaultBranch; queueStatus = [string](Get-MaesterAdoProperty $definition 'queueStatus' ''); triggers = $triggers }
   }
-  $refs = @(Get-MaesterAdoCollection -Uri "$($s.root)/git/repositories/$($s.repository.id)/refs?filter=$([uri]::EscapeDataString('heads/' + $Configuration.branch))&api-version=7.1" -TenantId $Parameters.TenantId | Where-Object { $_.name -ceq "refs/heads/$($Configuration.branch)" })
+  $refs = @(Get-MaesterAdoCollection -Uri "$($s.root)/git/repositories/$($s.repository.id)/refs?filter=$([uri]::EscapeDataString('heads/' + $Configuration.branch))&api-version=7.1" -TenantId $Parameters.TenantId |
+    Where-Object { [string]::Equals($_.name, $expectedBranch, $ordinal) })
   if ($refs.Count -gt 1 -or ($refs.Count -eq 1 -and $refs[0].objectId -cnotmatch '^[a-f0-9]{40}$')) { throw 'Selected branch inventory is ambiguous or malformed.' }
   if (-not $refs.Count -and (Get-MaesterAdoProperty $s.repository 'defaultBranch')) { throw 'The selected branch is absent from an existing non-empty repository. Create and review it separately before setup.' }
   [ordered]@{ pipeline = $pipeline; branchObjectId = $(if ($refs.Count) { $refs[0].objectId } else { '' }) }
@@ -702,11 +728,60 @@ function Get-MaesterAdoAccessDelta {
         consequence = "Authorize only pipeline $pipelineId to use this exact $($resource.type); preserve unrelated pipeline grants." }
     }
   }
-  [ordered]@{ pipelineId = $pipelineId; inventory = $inventory; resourceUris = $resourceUris; operations = $operations; consequence = 'Only the exact selected pipeline is authorized. Broad all-pipelines access is rejected and unrelated existing per-pipeline grants are preserved.' }
+  $definition = @{
+    revision = [string](Get-MaesterAdoProperty $Pipeline 'revision')
+    branch = Get-MaesterAdoProperty $Pipeline 'branch'
+    yamlPath = Get-MaesterAdoProperty $Pipeline 'yamlPath'
+  }
+  if ($definition.yamlPath -is [string] -and -not $definition.yamlPath.StartsWith('/', [StringComparison]::Ordinal)) {
+    $definition.yamlPath = '/' + $definition.yamlPath
+  }
+  [ordered]@{ pipelineId = $pipelineId; definition = $definition; inventory = $inventory; resourceUris = $resourceUris; operations = $operations; consequence = 'Only the exact selected pipeline is authorized. Broad all-pipelines access is rejected and unrelated existing per-pipeline grants are preserved.' }
 }
+function Get-MaesterOwnedAdoAccessParents {
+  param([Parameter(Mandatory)]$Delta, [Parameter(Mandatory)]$OwnershipSession)
+  $parents = @{}
+  foreach ($op in $Delta.operations) {
+    $parent = switch -CaseSensitive ($op.resourceType) {
+      endpoint { Find-MaesterOwnedOperationId -Session $OwnershipSession -Kind AdoServiceConnection -IdField serviceConnectionId -Id $op.resourceId }
+      repository { Find-MaesterOwnedOperationId -Session $OwnershipSession -Kind AdoRepository -IdField repositoryId -Id $op.repositoryId }
+      default { throw 'Unknown Azure DevOps pipeline-permission resource kind.' }
+    }
+    if (-not $parent) { throw 'The selected pipeline-permission resource is adopted. New grants are blocked because shared restoration is unqualified.' }
+    $parents[$op.uri] = $parent
+  }
+  if ($parents.Count) {
+    $journal = Get-MaesterOwnershipJournal -Session $OwnershipSession
+    $definitions = @($journal.records | Where-Object {
+      $_.kind -ceq 'AdoPipeline' -and $_.ownership -ceq 'Created' -and
+      $_.state -ceq 'applied' -and $_.exactIds.pipelineId -ceq $Delta.pipelineId
+    })
+    if ($definitions.Count -ne 1) { throw 'The selected pipeline definition is adopted or unresolved. New grants require an exact owned definition receipt.' }
+    $definition = $definitions[0]
+    $revision = Get-MaesterAdoProperty $definition.exactIds 'pipelineRevision' (Get-MaesterAdoProperty $definition.exactIds 'revision')
+    $ordinal = [StringComparison]::Ordinal
+    $expectedPath = $definition.expected.yamlPath
+    if ($expectedPath -is [string] -and -not $expectedPath.StartsWith('/', $ordinal)) { $expectedPath = '/' + $expectedPath }
+    if ($Delta.definition.revision -cnotmatch '^[1-9][0-9]*$' -or
+        -not [string]::Equals([string]$revision, $Delta.definition.revision, $ordinal) -or
+        -not [string]::Equals($definition.expected.branch, $Delta.definition.branch, $ordinal) -or
+        -not [string]::Equals($expectedPath, $Delta.definition.yamlPath, $ordinal)) {
+      throw 'The selected pipeline branch, YAML path or revision differs from the exact owned definition receipt.'
+    }
+    foreach ($op in $Delta.operations) {
+      if ($op.pipelineId -cne $Delta.pipelineId -or $op.organizationId -cne $definitions[0].expected.organizationId -or
+          $op.projectId -cne $definitions[0].expected.projectId -or $op.repositoryId -cne $definitions[0].expected.repositoryId) {
+        throw 'The selected pipeline permission request differs from the recorded owned definition.'
+      }
+    }
+  }
+  return $parents
+}
+
 function Invoke-MaesterAdoAccessDelta {
   param($Delta, [hashtable]$Parameters, $OwnershipSession, [string]$ApprovedPlanHash)
   if (-not $OwnershipSession) { throw 'An open ownership journal session is required before ADO authorization.' }
+  $parents = Get-MaesterOwnedAdoAccessParents -Delta $Delta -OwnershipSession $OwnershipSession
   # Recheck even already-authorized resources after Graph/ARM work. A no-op
   # grant does not permit later publication under newly broadened ADO access.
   foreach ($resourceType in $Delta.inventory.Keys) {
@@ -722,21 +797,19 @@ function Invoke-MaesterAdoAccessDelta {
     $args = @{ Session = $OwnershipSession; Key = "Authorization:$($op.resourceType):$($op.resourceId):$($op.pipelineId)"; Kind = 'AdoPipelineAuthorization'
       PlanHash = $ApprovedPlanHash; Ownership = 'Mutation'; Expected = @{ organizationId = $op.organizationId; projectId = $op.projectId; resourceType = $op.resourceType; resourceId = $op.resourceId; pipelineId = [string]$op.pipelineId }
       Before = @{ allPipelinesAuthorized = $false; pipelineIds = $beforeIds }; After = @{ allPipelinesAuthorized = $false; pipelineIds = $afterIds } }
-    $parent = if ($op.resourceType -eq 'endpoint') {
-      Find-MaesterOwnedOperationId -Session $OwnershipSession -Kind AdoServiceConnection -IdField serviceConnectionId -Id $op.resourceId
-    } else { Find-MaesterOwnedOperationId -Session $OwnershipSession -Kind AdoRepository -IdField repositoryId -Id $op.repositoryId }
-    if ($parent) { $args.CoveredByOperationId = $parent }
+    $args.CoveredByOperationId = $parents[$op.uri]
     $operationId = (Start-MaesterOwnedOperation @args).operationId
     $null = Invoke-MaesterAdoRequest -Uri $op.uri -TenantId $Parameters.TenantId -Method $op.method -Body $op.body
     Complete-MaesterOwnedOperation -Session $OwnershipSession -OperationId $operationId -ExactIds @{ resourceId = $op.resourceId } | Out-Null
     try {
       $readback = Get-MaesterAdoPermissionState (Invoke-MaesterAdoRequest -Uri $op.uri -TenantId $Parameters.TenantId)
-      $observedIds = @($readback.pipelines | Where-Object authorized | ForEach-Object { [string]$_.id } | Sort-Object -Unique)
-      if (($observedIds -join ',') -cne ($afterIds -join ',')) { throw 'Azure DevOps exact pipeline authorization could not be verified without changing unrelated grants.' }
+      $expectedEntries = @($old.pipelines | Where-Object id -CNE $op.pipelineId) + @(@{id=$op.pipelineId;authorized=$true})
+      $expected = @{pipelines=@($expectedEntries | Sort-Object { [long]$_.id })}
+      if (-not (Test-MaesterAdoPermissionStateEqual $readback $expected)) { throw 'Azure DevOps exact pipeline authorization could not be verified without changing unrelated grants.' }
     } catch {
       Set-MaesterOwnedOperationState -Session $OwnershipSession -OperationId $operationId -State conflict | Out-Null
       throw
     }
   }
 }
-Export-ModuleMember -Function Get-MaesterApplicationCreationBaseline, Assert-MaesterApplicationCreationState, Assert-MaesterOwnershipApplyReady, Get-MaesterOwnershipOperationKey, Get-MaesterAdoOwnershipBinding, Find-MaesterOwnedOperationId, Get-MaesterAdoBootstrapPlan, Invoke-MaesterAdoBootstrapPlan, Get-MaesterAdoIdentity, Get-MaesterAdoAccessDelta, Invoke-MaesterAdoAccessDelta, Get-MaesterAdoPipelineInventory, Assert-MaesterAdoPipelineBinding, Get-MaesterAdoPipelinePreparationPlan, Invoke-MaesterAdoPipelineCreation
+Export-ModuleMember -Function Get-MaesterApplicationCreationBaseline, Assert-MaesterApplicationCreationState, Assert-MaesterOwnershipApplyReady, Get-MaesterOwnershipOperationKey, Get-MaesterAdoOwnershipBinding, Find-MaesterOwnedOperationId, Get-MaesterAdoBootstrapPlan, Invoke-MaesterAdoBootstrapPlan, Get-MaesterAdoIdentity, Get-MaesterAdoAccessDelta, Get-MaesterOwnedAdoAccessParents, Invoke-MaesterAdoAccessDelta, Get-MaesterAdoPipelineInventory, Assert-MaesterAdoPipelineBinding, Get-MaesterAdoPipelinePreparationPlan, Invoke-MaesterAdoPipelineCreation

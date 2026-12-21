@@ -305,23 +305,73 @@ function Compress-FileToGzip {
   }
 }
 
-function Get-NUnitFailureCount {
-  param([Parameter(Mandatory = $true)][string]$Path)
+function Get-VerifiedMaesterFindingCount {
+  param([object[]]$Output, [int]$PesterExitCode, [string]$ResultPath)
 
-  if (-not (Test-Path -Path $Path)) {
-    throw "Required Maester NUnit result file was not generated: $Path"
+  if (-not (Test-Path -LiteralPath $ResultPath -PathType Leaf)) {
+    throw 'The required Maester test result file was not generated.'
+  }
+  if ($Output.Count -ne 1 -or $Output[0] -is [Management.Automation.ErrorRecord]) {
+    throw 'Maester did not return a single structured assessment.'
+  }
+  $assessment = $Output[0]
+  $tests = @($assessment.Tests)
+  if ($assessment.Result -notin 'Passed', 'Failed' -or $assessment.ErrorCount -ne 0 -or
+      $tests.Count -eq 0 -or $tests.Count -ne $assessment.TotalCount) {
+    throw 'Maester returned an incomplete assessment or execution errors.'
   }
 
-  [xml]$xml = Get-Content -Path $Path -Raw
-  if ($xml.'test-results' -and $xml.'test-results'.failures) {
-    return [int]$xml.'test-results'.failures
+  $assertionCount = 0
+  $findingCount = 0
+  $passedCount = 0
+  foreach ($test in $tests) {
+    $errors = @($test.ErrorRecord | Where-Object { $null -ne $_ })
+    if ($errors.Count -gt 0) {
+      $allowed = switch -CaseSensitive ($test.Result) {
+        'Failed' { 'PesterAssertionFailed' }
+        'Skipped' { 'PesterTestSkipped' }
+        'Investigate' { 'PesterAssertionFailed', 'PesterTestSkipped', 'PesterTestInconclusive' }
+      }
+      if (@($errors | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] -or $_.FullyQualifiedErrorId -cnotin $allowed }).Count -gt 0) {
+        throw 'Maester encountered a test execution error.'
+      }
+      if (@($errors | Where-Object FullyQualifiedErrorId -CEQ 'PesterAssertionFailed').Count) { $assertionCount++ }
+    }
+    switch ($test.Result) {
+      'Failed' {
+        if ($errors.Count -eq 0) { throw 'Maester reported a failed test without a policy assertion.' }
+        $findingCount++
+      }
+      'Passed' { $passedCount++ }
+      { $_ -in 'Investigate', 'Skipped', 'NotRun' } { }
+      default { throw 'Maester returned an unsupported test outcome.' }
+    }
   }
 
-  if ($xml.testRun -and $xml.testRun.ResultSummary -and $xml.testRun.ResultSummary.Counters -and $xml.testRun.ResultSummary.Counters.failed) {
-    return [int]$xml.testRun.ResultSummary.Counters.failed
+  if ($PesterExitCode -ne $assertionCount -or $findingCount -ne $assessment.FailedCount -or
+      $passedCount -ne $assessment.PassedCount -or ($passedCount + $assertionCount) -eq 0 -or
+      ($PesterExitCode -eq 0) -ne ($assessment.Result -eq 'Passed')) {
+    throw 'Maester assessment counts do not reconcile with the completed Pester run.'
   }
 
-  throw "Maester NUnit result file has no recognized failure count: $Path"
+  $settings = [Xml.XmlReaderSettings]::new()
+  $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+  $settings.XmlResolver = $null
+  $reader = [Xml.XmlReader]::Create($ResultPath, $settings)
+  try {
+    $xml = [Xml.XmlDocument]::new()
+    $xml.XmlResolver = $null
+    $xml.Load($reader)
+  }
+  finally { $reader.Dispose() }
+
+  $result = $xml.DocumentElement
+  if ($result.LocalName -notin 'test-results', 'testsuites' -or
+      $result.GetAttribute('errors') -cne '0' -or
+      $result.GetAttribute('failures') -cne [string]$assertionCount) {
+    throw 'Pester result file does not reconcile with the verified Maester assessment.'
+  }
+  return $findingCount
 }
 
 $includeExchangeBool = ConvertTo-Bool -Value $IncludeExchange
@@ -705,6 +755,7 @@ try {
   # Pipelines must stay non-interactive; never allow device-code/browser auth prompts.
   $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
   try {
+    $global:LASTEXITCODE = -1
     if ($EnableApprovedDrift) {
       [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $approvedDriftReceipt.StageRoot, 'Process')
       $approvedDriftRunResult = Invoke-MaesterApprovedDrift `
@@ -717,8 +768,9 @@ try {
     }
     else {
       [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
-      $maesterOutput = @(Invoke-Maester @maesterInvokeParameters)
+      $maesterOutput = @(Invoke-Maester @maesterInvokeParameters 2>&1)
     }
+    $assessmentExitCode = $global:LASTEXITCODE
   }
   catch {
     $invocationException = $_.Exception
@@ -743,20 +795,17 @@ try {
   if ($EnableApprovedDrift) {
     $latestHtmlPath = $approvedDriftRunResult.OutputHtmlPath
     $resultsXmlPath = $approvedDriftRunResult.JunitPath
-    if (-not (Test-Path -LiteralPath $latestHtmlPath -PathType Leaf) -or (Get-Item -LiteralPath $latestHtmlPath).Length -eq 0) {
-      throw 'No nonempty approved drift HTML report was generated.'
-    }
+    $maesterOutput = @($approvedDriftRunResult.Result)
+    $assessmentEvidence = Get-MaesterAssessmentEvidence -Output $maesterOutput -JunitPath $resultsXmlPath -TestsPath $testsRoot -ReportPath $latestHtmlPath
     Write-Host 'Selected approved drift HTML report.'
   }
   else {
     $reportPath = Join-Path $outputFolder 'assessment.html'
     $assessmentEvidence = Get-MaesterAssessmentEvidence -Output $maesterOutput -JunitPath $resultsXmlPath -TestsPath $testsRoot -ReportPath $reportPath
-    Copy-Item -LiteralPath $reportPath -Destination $latestHtmlPath -Force -ErrorAction Stop
   }
-  if ($EnableApprovedDrift) {
-    # Validate the entire result, including ordinary assessment errors; the
-    # drift adapter's exact-case contract alone is not a full-suite health gate.
-    $assessmentEvidence = Get-MaesterAssessmentEvidence -Output @($approvedDriftRunResult.Result) -JunitPath $resultsXmlPath -TestsPath $testsRoot -ReportPath $latestHtmlPath
+  $failureCount = Get-VerifiedMaesterFindingCount -Output $maesterOutput -PesterExitCode $assessmentExitCode -ResultPath $resultsXmlPath
+  if (-not $EnableApprovedDrift) {
+    Copy-Item -LiteralPath $reportPath -Destination $latestHtmlPath -Force -ErrorAction Stop
   }
   Write-Host ("Assessment counts: Total={0}; Passed={1}; Failed={2}; Error={3}; Investigate={4}; Skipped={5}; NotRun={6}" -f $assessmentEvidence.Counts.TotalCount, $assessmentEvidence.Counts.PassedCount, $assessmentEvidence.Counts.FailedCount, $assessmentEvidence.Counts.ErrorCount, $assessmentEvidence.Counts.InvestigateCount, $assessmentEvidence.Counts.SkippedCount, $assessmentEvidence.Counts.NotRunCount)
   $publication = [ordered]@{ Archive='Disabled'; Latest='Disabled'; WebApp='Disabled'; Mail='Disabled' }
@@ -822,7 +871,6 @@ try {
     Publication = $publication
   }
   $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $outputFolder 'assessment-evidence.json') -Encoding utf8 -ErrorAction Stop
-  $failureCount = $assessmentEvidence.Counts.FailedCount
   if ($failureCount -gt 0) {
     $failureMessage = "$failureCount Maester test(s) failed."
     if ($failOnTestFailuresBool) {
@@ -856,3 +904,5 @@ finally {
     }
   }
 }
+
+exit 0

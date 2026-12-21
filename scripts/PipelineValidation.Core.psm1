@@ -59,4 +59,27 @@ function Test-ExpectedMaesterFinding {
   return $runnerLog -match 'AZD_MAESTER_RESULT=FINDINGS;FAILED=[1-9][0-9]*'
 }
 
-Export-ModuleMember -Function Test-ExpectedMaesterFinding
+function Assert-MaesterPipelineDefinition {
+  param($Definition, [int]$PipelineId, [string]$PipelineName, [string]$ProjectId, [string]$RepositoryId, [string]$YamlPath, [string]$Branch)
+
+  $project = Get-RecordProperty $Definition 'project'
+  $repository = Get-RecordProperty $Definition 'repository'
+  $process = Get-RecordProperty $Definition 'process'
+  $actualPath = Get-RecordProperty $process 'yamlFilename'
+  $actualBranch = Get-RecordProperty $repository 'defaultBranch'
+  if ($actualPath -is [string] -and -not $actualPath.StartsWith('/', [StringComparison]::Ordinal)) {
+    $actualPath = '/' + $actualPath
+  }
+  if ($PipelineId -le 0 -or (Get-RecordProperty $Definition 'id') -ne $PipelineId -or
+      (Get-RecordProperty $Definition 'revision') -lt 1 -or
+      (Get-RecordProperty $Definition 'name') -ine $PipelineName -or
+      (Get-RecordProperty $project 'id') -ine $ProjectId -or
+      (Get-RecordProperty $repository 'id') -ine $RepositoryId -or
+      (Get-RecordProperty $repository 'type') -ine 'TfsGit' -or
+      $actualBranch -isnot [string] -or -not [string]::Equals($actualBranch, $Branch, [StringComparison]::Ordinal) -or
+      $actualPath -isnot [string] -or -not [string]::Equals($actualPath, $YamlPath, [StringComparison]::Ordinal)) {
+    throw "Pipeline $PipelineId does not match the selected project, repository, YAML path, and branch."
+  }
+}
+
+Export-ModuleMember -Function Test-ExpectedMaesterFinding, Assert-MaesterPipelineDefinition
