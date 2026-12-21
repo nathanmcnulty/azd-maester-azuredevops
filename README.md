@@ -84,7 +84,14 @@ During interactive `azd up`, the preprovision wizard prompts for:
 - Security group object ID (required when Web App is enabled)
 - Azure RBAC scopes (when Azure is enabled)
 - Azure DevOps organization/project (required)
-- Optional mail recipient
+- Optional mail recipient setting (`MAIL_RECIPIENT`)
+
+The standalone assessment publishes reports to Azure Storage and optionally to
+App Service. Its current pipeline has no email delivery step. A nonempty
+`MAIL_RECIPIENT` causes setup to request the Microsoft Graph application role
+`Mail.Send`. That role is unnecessary for storage and App Service reports.
+Leave the setting blank or unset if you only use these report destinations.
+Approved drift rejects a configured mail recipient.
 
 For non-interactive runs (`azd up --no-prompt`), if `AZURE_RESOURCE_GROUP` is set, `preup` creates it automatically when missing.
 
