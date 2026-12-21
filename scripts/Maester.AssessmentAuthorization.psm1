@@ -41,10 +41,10 @@ function Assert-MaesterAuthorizationSensitiveFinding {
   $testId = $test.PSObject.Properties['Id']?.Value
   if ($testId -is [string] -and $testId -cmatch '\AMT\.(?:1024(?:\.[A-Za-z0-9_.-]+)?|1070|110[6-9]|1110)\z') {
     $detail = $test.PSObject.Properties['ResultDetail']?.Value
-    if ($detail -isnot [Collections.IDictionary] -or $detail.TestResult -isnot [string] -or
-        [string]::IsNullOrWhiteSpace($detail.TestResult) -or
-        -not [string]::IsNullOrEmpty($detail.TestSkipped) -or
-        -not [string]::IsNullOrEmpty($detail.SkippedReason)) {
+    if ($detail -isnot [Collections.IDictionary] -or $detail['TestResult'] -isnot [string] -or
+        [string]::IsNullOrWhiteSpace($detail['TestResult']) -or
+        -not [string]::IsNullOrEmpty($detail['TestSkipped']) -or
+        -not [string]::IsNullOrEmpty($detail['SkippedReason'])) {
       throw 'A Maester Failed row lacked completed policy evidence for an authorization-sensitive control.'
     }
   }

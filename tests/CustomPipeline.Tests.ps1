@@ -10,6 +10,7 @@ Describe 'Approved Azure DevOps package selection' -Skip:(-not $IsLinux) {
     $testRepo = Join-Path $TestDrive 'checkout'
     $null = New-Item -ItemType Directory -Path (Join-Path $testRepo 'scripts') -Force
     Copy-Item -LiteralPath (Join-Path $root 'scripts/Maester.CustomTests.psm1') -Destination (Join-Path $testRepo 'scripts')
+    Copy-Item -LiteralPath (Join-Path $root 'scripts/Maester.AssessmentAuthorization.psm1') -Destination (Join-Path $testRepo 'scripts')
     Import-Module (Join-Path $testRepo 'scripts/Maester.CustomTests.psm1') -Force
     $fixtureSource = Join-Path $TestDrive 'reviewed-source'
     $null = New-Item -ItemType Directory -Path $fixtureSource
