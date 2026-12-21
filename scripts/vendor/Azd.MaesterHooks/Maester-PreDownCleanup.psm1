@@ -149,7 +149,14 @@ function Assert-MaesterCleanupPipelinePermissions {
 }
 
 function Assert-MaesterCleanupEqual {
-  param($Actual, $Expected, [string]$Label, [switch]$CaseSensitive)
+  param($Actual, $Expected, [string]$Label, [switch]$CaseSensitive, [switch]$Ordinal)
+  if ($Ordinal) {
+    $comparison = if ($CaseSensitive) { [StringComparison]::Ordinal } else { [StringComparison]::OrdinalIgnoreCase }
+    if ($Actual -isnot [string] -or -not [string]::Equals($Actual, $Expected, $comparison)) {
+      throw "Cleanup conflict: $Label no longer matches the recorded exact tuple."
+    }
+    return
+  }
   $equal = if ($CaseSensitive) { [string]$Actual -ceq [string]$Expected } else { [string]$Actual -ieq [string]$Expected }
   if ($null -eq $Actual -or -not $equal) { throw "Cleanup conflict: $Label no longer matches the recorded exact tuple." }
 }
@@ -167,6 +174,9 @@ function Assert-MaesterCleanupJournal {
   foreach ($record in $records) {
     if ($record.kind -cnotin $script:CleanupKinds) { throw "Unsupported cleanup operation kind '$($record.kind)'." }
     if ($record.state -in @('pending','conflict')) { throw "Cleanup blocked by $($record.state) operation '$($record.operationId)'; resolve its exact remote outcome first." }
+    if ($record.kind -ceq 'AdoPipeline' -and $record.state -ceq 'deleting' -and $null -eq (Get-MaesterCleanupField $record 'deleteStatusCode')) {
+      throw "Pipeline operation '$($record.operationId)' has deletion intent without durable DELETE acknowledgement. Reconcile its exact outcome before retrying."
+    }
     if ($record.state -eq 'deleted') { continue }
     if ($record.ownership -eq 'Mutation' -and $record.kind -ne 'WebAppAuthConfiguration') {
       $parentId = [string](Get-MaesterCleanupField $record 'coveredByOperationId')
@@ -392,12 +402,13 @@ function Assert-MaesterCleanupGraphParent {
 
 function Assert-MaesterCleanupAdoAuthority {
   param($Record, $Binding)
+  $useOrdinal = $Record.kind -ceq 'AdoPipeline'
   $connection = Invoke-MaesterCleanupAdoRequest $Binding GET '/_apis/connectionData?connectOptions=1&lastChangeId=-1&lastChangeId64=-1'
   if ($connection.StatusCode -ne 200) { throw 'The exact Azure DevOps organization could not be verified.' }
-  Assert-MaesterCleanupEqual (Get-MaesterCleanupField $connection.Value 'instanceId') $Record.expected.organizationId 'Azure DevOps organization ID'
+  Assert-MaesterCleanupEqual (Get-MaesterCleanupField $connection.Value 'instanceId') $Record.expected.organizationId 'Azure DevOps organization ID' -Ordinal:$useOrdinal
   $project = Invoke-MaesterCleanupAdoRequest $Binding GET "/_apis/projects/$($Record.expected.projectId)?api-version=7.1"
   if ($project.StatusCode -ne 200) { throw 'The exact Azure DevOps project could not be verified.' }
-  Assert-MaesterCleanupEqual (Get-MaesterCleanupField $project.Value 'id') $Record.expected.projectId 'Azure DevOps project ID'
+  Assert-MaesterCleanupEqual (Get-MaesterCleanupField $project.Value 'id') $Record.expected.projectId 'Azure DevOps project ID' -Ordinal:$useOrdinal
 }
 
 function Get-MaesterCleanupExchangeObject {
@@ -428,6 +439,7 @@ function Get-MaesterCleanupTarget {
   $kind = $Record.kind
   $expected = $Record.expected
   $ids = $Record.exactIds
+  $deleteStatus = Get-MaesterCleanupField $Record 'deleteStatusCode'
   $path = ''; $provider = ''; $response = $null
   if ($kind -ceq 'WebAppAuthConfiguration') {
     $id = $expected.webAppResourceId
@@ -479,8 +491,20 @@ function Get-MaesterCleanupTarget {
   }
   elseif ($provider -eq 'Arm') { $api=if ($kind -eq 'ResourceLock') {'2016-09-01'} else {'2022-04-01'}; $response=Invoke-MaesterCleanupArmRequest $binding GET $path $api }
   elseif ($provider -eq 'Ado') { $response=Invoke-MaesterCleanupAdoRequest $binding GET $path }
-  if ($response.StatusCode -eq 404) { return @{operationId=$Record.operationId;kind=$kind;action='AlreadyAbsent';provider=$provider;target=$path;snapshot=@{absent=$true}} }
+  if ($response.StatusCode -eq 404) {
+    $snapshot=@{absent=$true}
+    if ($kind -ceq 'AdoPipeline') {
+      if ($null -eq $deleteStatus) {
+        throw "Pipeline operation '$($Record.operationId)' returned HTTP 404 without durable DELETE acknowledgement. Reconcile its exact outcome before retrying."
+      }
+      $snapshot.deleteStatusCode=$deleteStatus
+    }
+    return @{operationId=$Record.operationId;kind=$kind;action='AlreadyAbsent';provider=$provider;target=$path;snapshot=$snapshot}
+  }
   if ($response.StatusCode -ne 200) { throw 'Exact provider target did not return HTTP 200.' }
+  if ($kind -ceq 'AdoPipeline' -and $null -ne $deleteStatus) {
+    throw "The acknowledged Azure DevOps pipeline DELETE for '$($Record.operationId)' is not yet verified absent. Reconcile its exact definition before continuing."
+  }
   $value=$response.Value
   switch ($kind) {
     GraphAppRoleAssignment {
@@ -541,16 +565,24 @@ function Get-MaesterCleanupTarget {
       if ($exact.Count -ne 1) { throw 'Cleanup conflict: exact Exchange role assignment is no longer bound to the recorded directory principal.' }
     }
     AdoPipeline {
-      Assert-MaesterCleanupEqual (Get-MaesterCleanupField $value 'id') $ids.pipelineId 'Azure DevOps pipeline ID'
-      if (Get-MaesterCleanupField $expected 'pipelineName') { Assert-MaesterCleanupEqual (Get-MaesterCleanupField $value 'name') $expected.pipelineName 'pipeline name' -CaseSensitive }
-      Assert-MaesterCleanupEqual (Get-MaesterCleanupField (Get-MaesterCleanupField $value 'project') 'id') $expected.projectId 'pipeline project'
+      $observedId=Get-MaesterCleanupField $value 'id'
+      if (($observedId -isnot [int] -and $observedId -isnot [long]) -or $observedId -ne [long]$ids.pipelineId) {
+        throw 'Cleanup conflict: Azure DevOps pipeline ID no longer matches the recorded exact tuple.'
+      }
+      if (Get-MaesterCleanupField $expected 'pipelineName') {
+        Assert-MaesterCleanupEqual (Get-MaesterCleanupField $value 'name') $expected.pipelineName 'pipeline name' -CaseSensitive -Ordinal
+      }
+      Assert-MaesterCleanupEqual (Get-MaesterCleanupField (Get-MaesterCleanupField $value 'project') 'id') $expected.projectId 'pipeline project' -Ordinal
       $repository=Get-MaesterCleanupField $value 'repository'
-      Assert-MaesterCleanupEqual (Get-MaesterCleanupField $repository 'id') $expected.repositoryId 'pipeline repository'
-      Assert-MaesterCleanupEqual (Get-MaesterCleanupField $repository 'defaultBranch') $expected.branch 'pipeline branch' -CaseSensitive
-      Assert-MaesterCleanupEqual (Get-MaesterCleanupField (Get-MaesterCleanupField $value 'process') 'yamlFilename') $expected.yamlPath 'pipeline YAML path' -CaseSensitive
+      Assert-MaesterCleanupEqual (Get-MaesterCleanupField $repository 'id') $expected.repositoryId 'pipeline repository' -Ordinal
+      Assert-MaesterCleanupEqual (Get-MaesterCleanupField $repository 'defaultBranch') $expected.branch 'pipeline branch' -CaseSensitive -Ordinal
+      Assert-MaesterCleanupEqual (Get-MaesterCleanupField (Get-MaesterCleanupField $value 'process') 'yamlFilename') $expected.yamlPath 'pipeline YAML path' -CaseSensitive -Ordinal
       $revision=Get-MaesterCleanupField $ids 'pipelineRevision' (Get-MaesterCleanupField $ids 'revision' (Get-MaesterCleanupField $Record.after 'revision'))
       if ($null -eq $revision) { throw 'Pipeline receipt has no exact revision; refusing deletion of potentially changed shared work.' }
-      Assert-MaesterCleanupEqual (Get-MaesterCleanupField $value 'revision') $revision 'pipeline revision'
+      $observedRevision=Get-MaesterCleanupField $value 'revision'
+      if (($observedRevision -isnot [int] -and $observedRevision -isnot [long]) -or $observedRevision -ne [long]$revision) {
+        throw 'Cleanup conflict: pipeline revision no longer matches the recorded exact tuple.'
+      }
     }
     AdoServiceConnection {
       Assert-MaesterCleanupEqual (Get-MaesterCleanupField $value 'id') $ids.serviceConnectionId 'Azure DevOps endpoint ID'
@@ -683,7 +715,13 @@ function Invoke-MaesterCleanupDelete {
     Ado {
       $path=$Entry.target
       if ($Record.kind -eq 'AdoServiceConnection') { $path=$path.Replace('?api-version=7.1', "?projectIds=$($Record.expected.projectId)&api-version=7.1") }
-      $null=Invoke-MaesterCleanupAdoRequest $Binding DELETE $path
+      $response=Invoke-MaesterCleanupAdoRequest $Binding DELETE $path
+      if ($Record.kind -ceq 'AdoPipeline') {
+        if ($response.StatusCode -notin @(200, 204)) {
+          throw "Exact Azure DevOps pipeline DELETE returned HTTP $($response.StatusCode) without acknowledgement. Reconcile its exact outcome before retrying."
+        }
+        return $response.StatusCode
+      }
     }
     Exchange {
       if ($Record.kind -eq 'ExchangeServicePrincipal') { Remove-ServicePrincipal -Identity $Record.exactIds.exchangeServicePrincipalId -Confirm:$false -ErrorAction Stop }
@@ -775,7 +813,10 @@ function Invoke-MaesterOwnedCleanupPostDown {
       if ($fresh.action -cne $entry.action -or (Get-MaesterCleanupHash $fresh) -cne (Get-MaesterCleanupHash $entry)) { throw 'The exact cleanup target changed after approval; review a fresh plan.' }
       $null=Set-MaesterOwnedOperationState -Session $session -OperationId $record.operationId -State deleting
       if ($entry.action -eq 'Delete') {
-        Invoke-MaesterCleanupDelete $entry $record $journal.binding
+        $deleteStatus=Invoke-MaesterCleanupDelete $entry $record $journal.binding
+        if ($record.kind -ceq 'AdoPipeline') {
+          $null=Set-MaesterOwnedOperationState -Session $session -OperationId $record.operationId -State deleting -DeleteStatusCode $deleteStatus
+        }
         $absent=$false
         for ($attempt=1; $attempt -le 6; $attempt++) {
           if (Test-MaesterCleanupExactAbsence $entry $record $journal.binding) { $absent=$true; break }

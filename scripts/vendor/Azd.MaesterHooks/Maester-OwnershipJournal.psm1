@@ -527,7 +527,7 @@ function Assert-MaesterJournalDocument {
   $activeKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   foreach ($record in $Journal.records) {
     $fields = @('operationId', 'key', 'kind', 'planHash', 'ownership', 'state', 'expected', 'exactIds', 'before', 'after', 'coveredByOperationId', 'createdUtc', 'updatedUtc')
-    Assert-MaesterJournalFields $record @($fields + 'supersedesOperationId') $fields 'record'
+    Assert-MaesterJournalFields $record @($fields + 'supersedesOperationId' + 'deleteStatusCode') $fields 'record'
     Assert-MaesterJournalGuid $record.operationId
     if ($operations.ContainsKey($record.operationId)) { throw 'Ownership journal contains duplicate operation IDs.' }
     $operations[$record.operationId] = $record
@@ -547,6 +547,15 @@ function Assert-MaesterJournalDocument {
     if ($record.kind -ceq 'AdoPipeline') { $allowedIds += @('revision', 'pipelineRevision') }
     if ($record.kind -ceq 'AdoRepositoryPublication') { $allowedIds += 'commitId' }
     Assert-MaesterJournalMetadata $record.exactIds $allowedIds $requiredIds $Binding 'exactIds' $record.kind
+    if ($record.Contains('deleteStatusCode')) {
+      $deleteStatus = $record.deleteStatusCode
+      if ($record.kind -cne 'AdoPipeline' -or $record.state -cnotin @('deleting', 'deleted', 'conflict') -or
+          ($deleteStatus -isnot [int] -and $deleteStatus -isnot [long]) -or $deleteStatus -notin @(200, 204) -or
+          -not $record.exactIds.Contains('pipelineId') -or
+          -not ($record.exactIds.Contains('pipelineRevision') -or $record.exactIds.Contains('revision'))) {
+        throw 'Ownership journal has an invalid Azure DevOps pipeline DELETE acknowledgement.'
+      }
+    }
     if ($record.state -ceq 'pending' -and $record.exactIds.Count) { throw 'Pending ownership journal operations cannot claim response IDs.' }
     foreach ($id in $record.exactIds.Keys) {
       if ($record.expected.Contains($id) -and $record.expected[$id] -cne $record.exactIds[$id]) { throw 'Ownership journal response identity differs from the expected identity.' }
@@ -849,7 +858,8 @@ function Set-MaesterOwnedOperationState {
     [Parameter(Mandatory)]$Session,
     [Parameter(Mandatory)][string]$OperationId,
     [Parameter(Mandatory)][ValidateSet('deleting', 'deleted', 'conflict')][string]$State,
-    [System.Collections.IDictionary]$ExactIds
+    [System.Collections.IDictionary]$ExactIds,
+    [ValidateSet(200, 204)][int]$DeleteStatusCode
   )
   $journal = Get-MaesterOwnershipJournal $Session
   $id = $OperationId.ToLowerInvariant()
@@ -857,6 +867,20 @@ function Set-MaesterOwnedOperationState {
   $matchingRecords = @($journal.records | Where-Object { $_.operationId -ceq $id })
   if ($matchingRecords.Count -ne 1) { throw 'Ownership operation was not found.' }
   $record = $matchingRecords[0]
+  if ($PSBoundParameters.ContainsKey('DeleteStatusCode')) {
+    if ($record.kind -cne 'AdoPipeline' -or $record.state -cne 'deleting' -or $State -cne 'deleting' -or
+        $PSBoundParameters.ContainsKey('ExactIds')) {
+      throw 'Pipeline DELETE acknowledgement requires the existing deleting receipt with unchanged response IDs.'
+    }
+    if ($record.Contains('deleteStatusCode')) {
+      if ($record.deleteStatusCode -ne $DeleteStatusCode) { throw 'The original pipeline DELETE acknowledgement cannot be replaced.' }
+    } else {
+      $record.deleteStatusCode = $DeleteStatusCode
+      $record.updatedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+      Write-MaesterJournalFile $Session $journal
+    }
+    return (Copy-MaesterJournalInput $record)
+  }
   if ($PSBoundParameters.ContainsKey('ExactIds')) {
     if ($record.state -cne 'pending' -or $State -cne 'conflict') {
       throw 'Response IDs can only be recorded when quarantining a pending operation.'
@@ -866,6 +890,9 @@ function Set-MaesterOwnedOperationState {
   if ($record.state -ceq $State) { return (Copy-MaesterJournalInput $record) }
   $allowed = @{ pending = @('conflict'); applied = @('deleting', 'conflict'); deleting = @('deleted', 'conflict'); deleted = @(); conflict = @() }
   if ($State -cnotin $allowed[$record.state]) { throw "Invalid ownership journal state transition from '$($record.state)' to '$State'." }
+  if ($State -ceq 'deleted' -and $record.kind -ceq 'AdoPipeline' -and -not $record.Contains('deleteStatusCode')) {
+    throw 'Azure DevOps pipeline deletion cannot be completed without durable DELETE acknowledgement.'
+  }
   if ($State -ceq 'deleting' -and @($journal.records | Where-Object { $_.coveredByOperationId -ceq $id -and $_.state -cin @('pending', 'conflict') }).Count) { throw 'An owned parent has an unresolved covered mutation; cleanup must stop.' }
   $record.state = $State
   $record.updatedUtc = [DateTimeOffset]::UtcNow.ToString('o')
