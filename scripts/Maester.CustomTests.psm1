@@ -391,7 +391,7 @@ function Get-MaesterCustomEvidence {
 }
 
 function Assert-AzureDevOpsCustomAssessment {
-  param([object[]]$Output, [string]$JunitPath, [string]$OutputFolder)
+  param([object[]]$Output, [int]$PesterExitCode, [string]$JunitPath, [string]$OutputFolder)
   $results = @($Output | Where-Object { $null -ne $_ -and $_.PSObject.Properties['Tests'] })
   if ($results.Count -ne 1) { throw 'custom.resultMissingOrAmbiguous' }
   $result = $results[0]
@@ -400,6 +400,7 @@ function Assert-AzureDevOpsCustomAssessment {
       $tests.Count -eq 0 -or $result.TotalCount -ne $tests.Count -or $result.ErrorCount -ne 0) {
     throw 'custom.assessmentInvalid'
   }
+  $assertions = 0
   foreach ($test in $tests) {
     if ($test.Result -cnotin @('Passed','Failed','Skipped','NotRun','Investigate')) { throw 'custom.assessmentInvalid' }
     $records = @($test.ErrorRecord | Where-Object { $null -ne $_ })
@@ -409,10 +410,15 @@ function Assert-AzureDevOpsCustomAssessment {
       'Investigate' { 'PesterAssertionFailed'; 'PesterTestSkipped'; 'PesterTestInconclusive' }
     }
     if (($test.Result -ceq 'Failed' -and -not $records.Count) -or
-        @($records | Where-Object { $_.FullyQualifiedErrorId -cnotin $allowed }).Count) {
+        @($records | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] -or $_.FullyQualifiedErrorId -cnotin $allowed }).Count) {
       throw 'custom.assessmentExecutionFailed'
     }
+    if (@($records | Where-Object FullyQualifiedErrorId -CEQ 'PesterAssertionFailed').Count) {
+      $assertions++
+    }
   }
+  if ($PesterExitCode -ne $assertions) { throw 'custom.assessmentExecutionFailed' }
+
   $settings = [Xml.XmlReaderSettings]::new()
   $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
   $settings.XmlResolver = $null
@@ -424,7 +430,8 @@ function Assert-AzureDevOpsCustomAssessment {
     $xml.Load($reader)
   } finally { $reader.Dispose() }
   if ($xml.DocumentElement.get_Name() -cne 'testsuites' -or $xml.DocumentElement.GetAttribute('errors') -cne '0' -or
-      $xml.DocumentElement.GetAttribute('tests') -cne [string]$tests.Count) { throw 'custom.assessmentInvalid' }
+      $xml.DocumentElement.GetAttribute('tests') -cne [string]$tests.Count -or
+      $xml.DocumentElement.GetAttribute('failures') -cne [string]$assertions) { throw 'custom.assessmentInvalid' }
 
   $report = Get-Item -LiteralPath $result.OutputFiles.OutputHtmlFile -ErrorAction Stop
   if ($report.PSIsContainer -or $report.Length -le 0 -or
@@ -464,11 +471,20 @@ function Invoke-MaesterAzureDevOpsCustomAssessment {
     $parameters.PesterConfiguration.TestResult.OutputFormat = 'JUnitXml'
     $parameters.PesterConfiguration.TestResult.OutputPath = $junit
     Assert-MaesterCustomComposite $testsPath $inventory
-    $output = @(Invoke-Maester @parameters -ErrorAction Stop 2>&1)
+    $savedExitCode = Get-Variable LASTEXITCODE -Scope Global -ValueOnly -ErrorAction Ignore
+    try {
+      $global:LASTEXITCODE = -1
+      $output = @(Invoke-Maester @parameters -ErrorAction Stop 2>&1)
+      $pesterExitCode = $global:LASTEXITCODE
+    }
+    finally {
+      if ($null -eq $savedExitCode) { Remove-Variable LASTEXITCODE -Scope Global }
+      else { $global:LASTEXITCODE = $savedExitCode }
+    }
     if ($output.Where({ $_ -is [Management.Automation.ErrorRecord] }, 'First').Count) {
       throw 'custom.assessmentExecutionFailed'
     }
-    $report = Assert-AzureDevOpsCustomAssessment $output $junit $parameters.OutputFolder
+    $report = Assert-AzureDevOpsCustomAssessment $output $pesterExitCode $junit $parameters.OutputFolder
     [pscustomobject]@{
       ReportPath = $report.Path
       FailedCount = $report.FailedCount

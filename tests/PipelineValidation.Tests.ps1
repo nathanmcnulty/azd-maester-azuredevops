@@ -74,30 +74,99 @@ Describe 'Failed Maester pipeline classification' {
 
 AfterAll { Remove-Item Function:\Invoke-ADOPSRestMethod -ErrorAction SilentlyContinue }
 
-Describe 'Maester NUnit result boundary' {
+Describe 'Maester assessment outcome boundary' {
   BeforeAll {
     $runnerPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'
-    $tokens = $null; $parseErrors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$tokens, [ref]$parseErrors)
-    if ($parseErrors.Count -gt 0) { throw 'Runner script failed PowerShell parsing.' }
-    $functionAst = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-NUnitFailureCount' }, $true)
-    if (-not $functionAst) { throw 'Runner NUnit helper was not found.' }
+    $parseErrors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$null, [ref]$parseErrors)
+    $parseErrors | Should -BeNullOrEmpty
+    $functionAst = $ast.Find({
+      param($node)
+      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-VerifiedMaesterFindingCount'
+    }, $true)
     . ([scriptblock]::Create($functionAst.Extent.Text))
+    $policyAst = $ast.Find({
+      param($node)
+      $node -is [Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith('if ($failureCount -gt 0)')
+    }, $true)
+    $policyDecision = [scriptblock]::Create($policyAst.Extent.Text)
   }
 
-  It 'fails when Maester produced no NUnit file' {
-    { Get-NUnitFailureCount -Path (Join-Path $TestDrive 'absent.xml') } | Should -Throw '*was not generated*'
-  }
-
-  It 'fails on malformed or unrecognized NUnit data' {
-    $path = Join-Path $TestDrive 'unknown.xml'
-    Set-Content -LiteralPath $path -Value '<unknown />'
-    { Get-NUnitFailureCount -Path $path } | Should -Throw '*no recognized failure count*'
-  }
-
-  It 'reads a genuine zero-finding NUnit result' {
+  BeforeEach {
     $path = Join-Path $TestDrive 'result.xml'
-    Set-Content -LiteralPath $path -Value '<test-results failures="0" />'
-    Get-NUnitFailureCount -Path $path | Should -Be 0
+    $assessment = [pscustomobject]@{
+      Result = 'Passed'; TotalCount = 1; PassedCount = 1; FailedCount = 0; ErrorCount = 0
+      Tests = @([pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() })
+    }
+    Set-Content -LiteralPath $path -Value '<test-results failures="0" errors="0" />'
+  }
+
+  It 'accepts a completed clean assessment and its NUnit evidence' {
+    Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath $path | Should -Be 0
+  }
+
+  It 'treats authenticated policy assertions according to FailOnTestFailures=<Fail>' -ForEach @(
+    @{ Fail = $false }
+    @{ Fail = $true }
+  ) {
+    $errorRecord = [Management.Automation.ErrorRecord]::new([Exception]::new('Synthetic assertion'), 'PesterAssertionFailed', 'InvalidResult', $null)
+    $assessment.Result = 'Failed'
+    $assessment.FailedCount = 1
+    $assessment.TotalCount = 2
+    $assessment.Tests += [pscustomobject]@{ Result = 'Failed'; ErrorRecord = @($errorRecord) }
+    Set-Content -LiteralPath $path -Value '<test-results failures="1" errors="0" />'
+    $failureCount = Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path
+    $failureCount | Should -Be 1
+    $failOnTestFailuresBool = $Fail
+    $messages = [Collections.Generic.List[string]]::new()
+    try {
+      & $policyDecision 6>&1 3>&1 | ForEach-Object { $messages.Add([string]$_) }
+      $threw = $false
+    } catch {
+      $threw = $true
+      $_.Exception.Message | Should -Match 'Maester test\(s\) failed'
+    }
+    $threw | Should -Be $Fail
+    ($messages -match 'AZD_MAESTER_RESULT=FINDINGS;FAILED=1').Count | Should -Be ([int]$Fail)
+  }
+
+  It 'rejects a provider error even if the NUnit result presents it as a failed test' {
+    $assessment.Result = 'Failed'
+    $assessment.ErrorCount = 1
+    $assessment.Tests[0] = [pscustomobject]@{
+      Result = 'Error'
+      ErrorRecord = @([Management.Automation.ErrorRecord]::new([System.Net.Http.HttpRequestException]::new('Synthetic provider failure'), 'ProviderFailure', 'ConnectionError', $null))
+    }
+    Set-Content -LiteralPath $path -Value '<test-results failures="1" errors="0" />'
+    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path } | Should -Throw '*execution errors*'
+  }
+
+  It 'rejects failed tests without affirmative assertion records' {
+    $assessment.Result = 'Failed'
+    $assessment.FailedCount = 1
+    $assessment.PassedCount = 0
+    $assessment.Tests[0].Result = 'Failed'
+    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path } | Should -Throw '*without a policy assertion*'
+  }
+
+  It 'rejects a Pester block or container failure even with a zero Maester ErrorCount' {
+    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path } | Should -Throw '*do not reconcile*'
+  }
+
+  It 'rejects missing, malformed, and inconsistent result artifacts' {
+    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath (Join-Path $TestDrive 'missing.xml') } |
+      Should -Throw '*not generated*'
+    Set-Content -LiteralPath $path -Value '<unknown />'
+    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath $path } | Should -Throw '*does not reconcile*'
+    Set-Content -LiteralPath $path -Value '<test-results failures="0" errors="1" />'
+    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath $path } | Should -Throw '*does not reconcile*'
+  }
+
+  It 'keeps task failures fatal and publishes only the exact current NUnit path' {
+    $template = Get-Content (Join-Path $PSScriptRoot '../pipelines/template-maester.yml') -Raw
+    $template | Should -Not -Match 'powerShellIgnoreLASTEXITCODE|continueOnError'
+    $template | Should -Match "testResultsFiles: 'test-results\.xml'"
+    $template | Should -Match 'failTaskOnMissingResultsFile: true'
+    $template | Should -Match 'failTaskOnFailureToPublishResults: true'
   }
 }

@@ -111,6 +111,16 @@ Describe 'Inert reviewed package' {
   if ($nonterminatingFailure -cne 'custom.assessmentExecutionFailed') {
     throw "Nonterminating test error escaped rejection: $nonterminatingFailure"
   }
+  $discoveryFixture = Join-Path $synthetic 'DiscoveryFailure.Tests.ps1'
+  'throw [IO.IOException]::new("offline synthetic discovery error")' | Set-Content $discoveryFixture
+  $options.OutputFolder = Join-Path $work 'discovery-reports'
+  $discoveryFailure = $null
+  try { $null = Invoke-MaesterAzureDevOpsCustomAssessment $package $synthetic $options }
+  catch { $discoveryFailure = $_.Exception.Message }
+  finally { Remove-Item -LiteralPath $discoveryFixture }
+  if ($discoveryFailure -cnotin @('custom.assessmentExecutionFailed','custom.assessmentInvalid')) {
+    throw "Discovery failure escaped rejection: $discoveryFailure"
+  }
   $privateAfter = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'maester-ado-custom-*' | Sort-Object Name | ForEach-Object Name)
   if (($privateBefore -join ',') -cne ($privateAfter -join ',') -or $global:AdoCustomTransportAttempts -ne 0) {
     throw 'Offline transport or private staging cleanup failed.'
@@ -123,6 +133,7 @@ Describe 'Inert reviewed package' {
     PolicyFinding = $policyAssessment.Evidence.Cases['CUSTOM.FIXTURE.1']
     ExecutionFailure = $failure
     NonterminatingFailure = $nonterminatingFailure
+    DiscoveryFailure = $discoveryFailure
     TransportAttempts = $global:AdoCustomTransportAttempts
     CleanedPrivateStaging = $true
   } | ConvertTo-Json -Depth 7

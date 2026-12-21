@@ -180,7 +180,8 @@ function Invoke-AdoRestMethod {
   }
 
   $responseStatus = 0
-  $response = Invoke-RestMethod @invokeParams -SkipHttpErrorCheck -StatusCodeVariable responseStatus
+  $responseHeaders = $null
+  $response = Invoke-RestMethod @invokeParams -SkipHttpErrorCheck -StatusCodeVariable responseStatus -ResponseHeadersVariable responseHeaders
   $content = if ($null -eq $response) {
     ''
   }
@@ -194,6 +195,7 @@ function Invoke-AdoRestMethod {
   return [pscustomobject]@{
     StatusCode = [int]$responseStatus
     Content    = $content
+    ContinuationToken = if ($responseHeaders) { [string](@($responseHeaders["x-ms-continuationtoken"])[0]) }
   }
 }
 
@@ -234,106 +236,65 @@ function Get-OptionalPropertyValue {
 
   return $null
 }
-function Test-AdoServiceConnectionAuthorizedForPipelines {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string]$Organization,
+function Get-AdoNamedResource {
+  param([string]$Uri, [string]$TenantId, [string]$Name)
 
-    [Parameter(Mandatory = $true)]
-    [string]$Project,
-
-    [Parameter(Mandatory = $true)]
-    [string]$ServiceConnectionId,
-
-    [Parameter(Mandatory = $true)]
-    [string]$ServiceConnectionName,
-
-    [Parameter(Mandatory = $false)]
-    [string]$TenantId
-  )
-
-  $projectEncoded = [System.Uri]::EscapeDataString($Project)
-  $permissionsUri = "https://dev.azure.com/$Organization/$projectEncoded/_apis/pipelines/pipelinePermissions/endpoint/$($ServiceConnectionId)?api-version=7.1-preview.1"
-  $existingResponse = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
-  if (-not [string]::IsNullOrWhiteSpace($existingResponse.Content)) {
-    $existingPayload = $existingResponse.Content | ConvertFrom-Json
-    if ($existingPayload -and $existingPayload.PSObject.Properties['allPipelines']) {
-      $existingAuthorized = ConvertTo-BoolOrDefault -Value ([string]$existingPayload.allPipelines.authorized) -Default $false
-      if ($existingAuthorized) {
-        return $true
-      }
-    }
+  $response = Invoke-AdoRestMethod -Method GET -Uri $Uri -TenantId $TenantId
+  if ($response.StatusCode -ne 200 -or $response.ContinuationToken) {
+    throw "Azure DevOps could not confirm '$Name' from a complete project inventory (HTTP $($response.StatusCode))."
   }
-
-  Write-Host "Granting pipeline access to service connection '$ServiceConnectionName'..."
-  $patchBody = @{
-    allPipelines = @{
-      authorized = $true
-    }
-    pipelines = @()
-  } | ConvertTo-Json -Depth 10 -Compress
-
-  Invoke-AdoRestMethod -Method PATCH -Uri $permissionsUri -TenantId $TenantId -Payload $patchBody | Out-Null
-
-  $verifiedResponse = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
-  $verifiedAuthorized = $false
-  if (-not [string]::IsNullOrWhiteSpace($verifiedResponse.Content)) {
-    $verifiedPayload = $verifiedResponse.Content | ConvertFrom-Json
-    if ($verifiedPayload -and $verifiedPayload.PSObject.Properties['allPipelines']) {
-      $verifiedAuthorized = ConvertTo-BoolOrDefault -Value ([string]$verifiedPayload.allPipelines.authorized) -Default $false
-    }
+  $inventory = $response.Content | ConvertFrom-Json -AsHashtable
+  if ($inventory.value -isnot [System.Collections.IList] -or $inventory['count'] -ne $inventory.value.Count) {
+    throw "Azure DevOps returned an incomplete project inventory for '$Name'."
   }
-
-  if (-not $verifiedAuthorized) {
-    throw "Service connection '$ServiceConnectionName' was not authorized for pipelines. Grant permission in Azure DevOps and rerun setup."
+  $namedResources = @($inventory.value | Where-Object { $_.name -ieq $Name })
+  if ($namedResources.Count -gt 1) {
+    throw "Azure DevOps returned multiple resources named '$Name'."
   }
-
-  return $true
+  if ($namedResources.Count -eq 1) { return [pscustomobject]$namedResources[0] }
 }
 
-function Set-AdoRepositoryAuthorizedForPipelines {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string]$Organization,
+function Get-AdoPipelineDefinition {
+  param([string]$AdoBase, [int]$PipelineId, [string]$TenantId)
 
-    [Parameter(Mandatory = $true)]
-    [string]$Project,
+  $response = Invoke-AdoRestMethod -Method GET -Uri "$AdoBase/build/definitions/$($PipelineId)?api-version=7.1" -TenantId $TenantId
+  if ($response.StatusCode -ne 200) {
+    throw "Could not verify Azure DevOps pipeline $PipelineId (HTTP $($response.StatusCode))."
+  }
+  return $response.Content | ConvertFrom-Json
+}
 
-    [Parameter(Mandatory = $true)]
-    [string]$ProjectId,
+function Grant-AdoSelectedPipelineAccess {
+  param([string]$AdoBase, [string]$ResourceType, [string]$ResourceId, [int]$PipelineId, [bool]$PipelineCreated, [string]$TenantId)
 
-    [Parameter(Mandatory = $true)]
-    [string]$RepositoryId,
-
-    [Parameter(Mandatory = $true)]
-    [string]$RepositoryName,
-
-    [Parameter(Mandatory = $false)]
-    [string]$TenantId
-  )
-
-  $projectEncoded = [System.Uri]::EscapeDataString($Project)
-  $permissionsUri = "https://dev.azure.com/$Organization/$projectEncoded/_apis/pipelines/pipelinePermissions/repository/$($ProjectId).$($RepositoryId)?api-version=7.1-preview.1"
-  $existingResponse = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
-  if (-not [string]::IsNullOrWhiteSpace($existingResponse.Content)) {
-    $existingPayload = $existingResponse.Content | ConvertFrom-Json
-    if ($existingPayload -and $existingPayload.PSObject.Properties['allPipelines']) {
-      $existingAuthorized = ConvertTo-BoolOrDefault -Value ([string]$existingPayload.allPipelines.authorized) -Default $false
-      if ($existingAuthorized) {
-        return
-      }
-    }
+  $permissionsUri = "$AdoBase/pipelines/pipelinePermissions/$ResourceType/$($ResourceId)?api-version=7.1-preview.1"
+  $response = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
+  if ($response.StatusCode -ne 200) { throw "Could not verify $ResourceType permissions (HTTP $($response.StatusCode))." }
+  $before = $response.Content | ConvertFrom-Json -AsHashtable
+  if ($before.resource.id -ine $ResourceId -or $before.resource.type -ine $ResourceType -or $before.pipelines -isnot [System.Collections.IList]) {
+    throw "Azure DevOps returned unexpected $ResourceType permissions."
   }
 
-  Write-Host "Granting pipeline access to repository '$RepositoryName'..."
-  $patchBody = @{
-    allPipelines = @{
-      authorized = $true
-    }
-    pipelines   = @()
-  } | ConvertTo-Json -Depth 10 -Compress
+  $prior = @($before.pipelines | Where-Object { $_.id -eq $PipelineId })
+  if ($prior.Count -gt 1) { throw "Azure DevOps returned duplicate $ResourceType grants for pipeline $PipelineId." }
+  if (($before['allPipelines'] -and $before['allPipelines']['authorized'] -eq $true) -or ($prior.Count -eq 1 -and $prior[0].authorized -eq $true)) { return }
+  if (-not $PipelineCreated) { throw "Existing pipeline $PipelineId has no authorized access to the selected $ResourceType." }
 
-  Invoke-AdoRestMethod -Method PATCH -Uri $permissionsUri -TenantId $TenantId -Payload $patchBody | Out-Null
+  $patch = @{ pipelines = @(@{ id = $PipelineId; authorized = $true }) } | ConvertTo-Json -Depth 5
+  $response = Invoke-AdoRestMethod -Method PATCH -Uri $permissionsUri -TenantId $TenantId -Payload $patch
+  if ($response.StatusCode -notin 200, 204) { throw "Azure DevOps rejected the $ResourceType grant (HTTP $($response.StatusCode))." }
+  $response = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
+  if ($response.StatusCode -ne 200) { throw "Could not read back the $ResourceType grant (HTTP $($response.StatusCode))." }
+  $after = $response.Content | ConvertFrom-Json -AsHashtable
+  $beforeOther = @($before.pipelines | Where-Object { $_.id -ne $PipelineId } | Sort-Object id)
+  $afterOther = @($after.pipelines | Where-Object { $_.id -ne $PipelineId } | Sort-Object id)
+  $acknowledged = @($after.pipelines | Where-Object { $_.id -eq $PipelineId -and $_.authorized -eq $true })
+  if ($after.resource.id -ine $ResourceId -or $after.resource.type -ine $ResourceType -or
+      $after.pipelines -isnot [System.Collections.IList] -or $acknowledged.Count -ne 1 -or
+      (ConvertTo-Json -InputObject $before['allPipelines'] -Depth 10 -Compress) -cne (ConvertTo-Json -InputObject $after['allPipelines'] -Depth 10 -Compress) -or
+      (ConvertTo-Json -InputObject $beforeOther -Depth 10 -Compress) -cne (ConvertTo-Json -InputObject $afterOther -Depth 10 -Compress)) {
+    throw "Azure DevOps $ResourceType permission readback did not match the selected grant."
+  }
 }
 
 function Test-AzureRoleAssignment {
@@ -509,54 +470,12 @@ function Remove-DirectoryQuiet {
   }
 }
 
-function Get-EmptyAdoRepositoryCandidate {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string]$Organization,
-
-    [Parameter(Mandatory = $true)]
-    [string]$Project,
-
-    [Parameter(Mandatory = $false)]
-    [string]$RequestedRepositoryName
-  )
-
-  $projectEncoded = [System.Uri]::EscapeDataString($Project)
-  $repositoriesUri = "https://dev.azure.com/$Organization/$projectEncoded/_apis/git/repositories?api-version=7.1-preview.1"
-  $repositoriesResponse = Invoke-ADOPSRestMethod -Method GET -Uri $repositoriesUri
-  $repositories = @($repositoriesResponse.value)
-  if ($repositories.Count -eq 0) {
-    return $null
-  }
-
-  $priorityNames = @()
-  if (-not [string]::IsNullOrWhiteSpace($Project)) {
-    $priorityNames += $Project
-  }
-  if (-not [string]::IsNullOrWhiteSpace($RequestedRepositoryName) -and $RequestedRepositoryName -ine $Project) {
-    $priorityNames += $RequestedRepositoryName
-  }
-
-  foreach ($priorityName in $priorityNames) {
-    $preferredEmptyRepository = @($repositories | Where-Object {
-        ([string](Get-OptionalPropertyValue -InputObject $_ -PropertyNames @('name')) -ieq $priorityName) -and
-        [string]::IsNullOrWhiteSpace([string](Get-OptionalPropertyValue -InputObject $_ -PropertyNames @('defaultBranch')))
-      }) | Select-Object -First 1
-    if ($preferredEmptyRepository) {
-      return $preferredEmptyRepository
-    }
-  }
-
-  return @($repositories | Where-Object {
-      [string]::IsNullOrWhiteSpace([string](Get-OptionalPropertyValue -InputObject $_ -PropertyNames @('defaultBranch')))
-    } | Select-Object -First 1)
-}
-
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $projectRoot
 
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-SetupHelpers.psm1') -Force
 Import-Module Az.Accounts -Force
+Import-Module (Join-Path $PSScriptRoot 'PipelineValidation.Core.psm1') -Force
 
 $adopsInstallMessage = "PowerShell module 'ADOPS' is required to configure Azure DevOps. Install now to continue postprovision setup."
 if (-not (Test-ModuleAvailable -ModuleName 'ADOPS' -InstallMessage $adopsInstallMessage)) {
@@ -785,44 +704,41 @@ if (-not $projectInfo) {
   throw "Azure DevOps project '$AdoProject' was not found in organization '$AdoOrganization'."
 }
 
-$requestedRepositoryName = $AdoRepositoryName
-$repositoryCreatedByEnvironment = ConvertTo-BoolOrDefault `
-  -Value (Get-EnvValue -Lines $envLines -Name 'AZDO_REPOSITORY_CREATED') `
-  -Default $false
-$repository = $null
-try {
-  $repository = Get-ADOPSRepository -Project $AdoProject -Repository $AdoRepositoryName -Organization $AdoOrganization -ErrorAction Stop
-}
-catch {
-  $repository = $null
+$projectId = [string](Get-OptionalPropertyValue -InputObject $projectInfo -PropertyNames @('id'))
+if ([string]::IsNullOrWhiteSpace($projectId)) {
+  throw 'Could not determine Azure DevOps project id.'
 }
 
+$adoBase = "https://dev.azure.com/$AdoOrganization/$projectId/_apis"
+$repository = Get-AdoNamedResource -Uri "$adoBase/git/repositories?includeHidden=true&api-version=7.1" -TenantId $TenantId -Name $AdoRepositoryName
+$encodedPipelineName = [Uri]::EscapeDataString($AdoPipelineName)
+$pipeline = Get-AdoNamedResource -Uri "$adoBase/build/definitions?name=$encodedPipelineName&api-version=7.1" -TenantId $TenantId -Name $AdoPipelineName
+$expectedYamlPath = '/' + $PipelineYamlPath.TrimStart('/')
+$expectedBranch = if ($DefaultBranch.StartsWith('refs/heads/')) { $DefaultBranch } else { "refs/heads/$DefaultBranch" }
+if ($pipeline) {
+  if (-not $repository) { throw "Existing pipeline '$AdoPipelineName' cannot target the missing selected repository." }
+  $definition = Get-AdoPipelineDefinition -AdoBase $adoBase -PipelineId $pipeline.id -TenantId $TenantId
+  Assert-MaesterPipelineDefinition -Definition $definition -PipelineId $pipeline.id -PipelineName $AdoPipelineName -ProjectId $projectId -RepositoryId $repository.id -YamlPath $expectedYamlPath -Branch $expectedBranch
+}
+
+Assert-GraphAccess -TenantId $TenantId -Scopes 'Directory.Read.All'
+
+$repositoryCreatedByEnvironment = $false
 if (-not $repository) {
   if (-not $CreateRepositoryIfMissing) {
     throw "Azure DevOps repository '$AdoRepositoryName' was not found and CreateRepositoryIfMissing=false."
   }
 
-  $emptyRepositoryCandidate = $null
-  try {
-    $emptyRepositoryCandidate = Get-EmptyAdoRepositoryCandidate -Organization $AdoOrganization -Project $AdoProject -RequestedRepositoryName $requestedRepositoryName
-  }
-  catch {
-    Write-Warning "Could not evaluate existing repositories before creation. Error: $($_.Exception.Message)"
-  }
+  Write-Host "Creating Azure DevOps repository '$AdoRepositoryName'..."
+  $repository = New-ADOPSRepository -Name $AdoRepositoryName -Project $AdoProject -Organization $AdoOrganization
+  $repositoryCreatedByEnvironment = $true
+}
 
-  if ($emptyRepositoryCandidate) {
-    $repository = $emptyRepositoryCandidate
-    $candidateName = [string](Get-OptionalPropertyValue -InputObject $repository -PropertyNames @('name'))
-    if (-not [string]::IsNullOrWhiteSpace($candidateName)) {
-      $AdoRepositoryName = $candidateName
-    }
-    Write-Host "Using existing empty Azure DevOps repository '$AdoRepositoryName' instead of creating '$requestedRepositoryName'."
-  }
-  else {
-    Write-Host "Creating Azure DevOps repository '$AdoRepositoryName'..."
-    $repository = New-ADOPSRepository -Name $AdoRepositoryName -Project $AdoProject -Organization $AdoOrganization
-    $repositoryCreatedByEnvironment = $true
-  }
+$repositoryName = [string](Get-OptionalPropertyValue -InputObject $repository -PropertyNames @('name'))
+$repositoryProject = Get-OptionalPropertyValue -InputObject $repository -PropertyNames @('project')
+$repositoryProjectId = [string]$repositoryProject.id
+if ($repositoryName -ine $AdoRepositoryName -or $repositoryProjectId -ne $projectId) {
+  throw "Azure DevOps returned a repository outside the selected project and repository name."
 }
 
 $repositoryId = [string](Get-OptionalPropertyValue -InputObject $repository -PropertyNames @('id'))
@@ -830,22 +746,19 @@ $repositoryRemoteUrl = [string](Get-OptionalPropertyValue -InputObject $reposito
 $repositoryWebUrl = [string](Get-OptionalPropertyValue -InputObject $repository -PropertyNames @('webUrl'))
 $repositoryUrl = if (-not [string]::IsNullOrWhiteSpace($repositoryRemoteUrl)) { $repositoryRemoteUrl } else { $repositoryWebUrl }
 if ([string]::IsNullOrWhiteSpace($repositoryId)) {
-  throw "Could not determine repository id for '$AdoRepositoryName'."
+  throw "Could not determine Azure DevOps repository id for '$AdoRepositoryName'."
 }
 if ([string]::IsNullOrWhiteSpace($repositoryUrl)) {
   throw "Could not determine clone URL for repository '$AdoRepositoryName'."
 }
-
-$projectId = [string](Get-OptionalPropertyValue -InputObject $projectInfo -PropertyNames @('id'))
-if (-not [string]::IsNullOrWhiteSpace($projectId)) {
-  Set-AdoRepositoryAuthorizedForPipelines `
-    -Organization $AdoOrganization `
-    -Project $AdoProject `
-    -ProjectId $projectId `
-    -RepositoryId $repositoryId `
-    -RepositoryName $AdoRepositoryName `
-    -TenantId $TenantId
+if (-not $repositoryCreatedByEnvironment -and (Get-EnvValue -Lines $envLines -Name 'AZDO_REPOSITORY_ID') -eq $repositoryId) {
+  $repositoryCreatedByEnvironment = ConvertTo-BoolOrDefault -Value (Get-EnvValue -Lines $envLines -Name 'AZDO_REPOSITORY_CREATED') -Default $false
 }
+
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY' -Value $AdoRepositoryName
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY_ID' -Value $repositoryId
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY_URL' -Value $repositoryUrl
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY_CREATED' -Value $repositoryCreatedByEnvironment.ToString().ToLower()
 
 $serviceConnection = $null
 try {
@@ -1012,20 +925,6 @@ $serviceConnection = Set-ADOPSServiceConnection `
   -WorkloadIdentityFederationSubject $workloadSubject `
   -Description "Maester federated identity service connection for environment '$EnvironmentName'"
 
-$serviceConnectionAuthorized = Test-AdoServiceConnectionAuthorizedForPipelines `
-  -Organization $AdoOrganization `
-  -Project $AdoProject `
-  -ServiceConnectionId $serviceConnectionId `
-  -ServiceConnectionName $AdoServiceConnectionName `
-  -TenantId $TenantId
-
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_AUTHORIZED' -Value $serviceConnectionAuthorized.ToString().ToLower()
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_ORGANIZATION' -Value $AdoOrganization
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PROJECT' -Value $AdoProject
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY' -Value $AdoRepositoryName
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY_ID' -Value $repositoryId
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY_URL' -Value $repositoryUrl
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY_CREATED' -Value $repositoryCreatedByEnvironment.ToString().ToLower()
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_NAME' -Value $AdoServiceConnectionName
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_ID' -Value $serviceConnectionId
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_APP_ID' -Value $aadApplication.AppId
@@ -1677,31 +1576,52 @@ else {
   Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_MANUAL_PIPELINE_FILES_PATH' -Value ''
 }
 
-$pipeline = $null
-try {
-  $pipeline = Get-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Organization $AdoOrganization -ErrorAction Stop
-}
-catch {
-  $pipeline = $null
-}
-
+$pipelineCreated = $false
 if (-not $pipeline) {
   Write-Host "Creating pipeline '$AdoPipelineName'..."
   try {
-    $pipeline = New-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Repository $AdoRepositoryName -YamlPath "/$pipelineRepoPath" -Organization $AdoOrganization
+    $pipeline = New-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Repository $AdoRepositoryName -YamlPath $expectedYamlPath -Organization $AdoOrganization
   } catch {
     if ($manualFilesPath) {
       throw "Pipeline creation failed because the YAML file is not yet in repository '$AdoRepositoryName'. Upload files from '$manualFilesPath' and rerun Setup-PostDeploy.ps1. Error: $($_.Exception.Message)"
     }
     throw
   }
+  $pipelineCreated = $true
+}
+$definition = Get-AdoPipelineDefinition -AdoBase $adoBase -PipelineId $pipeline.id -TenantId $TenantId
+Assert-MaesterPipelineDefinition -Definition $definition -PipelineId $pipeline.id -PipelineName $AdoPipelineName -ProjectId $projectId -RepositoryId $repositoryId -YamlPath $expectedYamlPath -Branch $expectedBranch
+$definitionRevision = ([int]$definition.revision).ToString([Globalization.CultureInfo]::InvariantCulture)
+if (-not $pipelineCreated) {
+  $pipelineCreated = (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_CREATED') -ceq 'true' -and
+    (Get-EnvValue -Lines $envLines -Name 'AZDO_ORGANIZATION') -ieq $AdoOrganization -and
+    (Get-EnvValue -Lines $envLines -Name 'AZDO_PROJECT') -ieq $AdoProject -and
+    (Get-EnvValue -Lines $envLines -Name 'AZDO_PROJECT_ID') -ieq $projectId -and
+    (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_ID') -eq [string]$definition.id -and
+    (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_REPOSITORY_ID') -ieq $repositoryId -and
+    (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_YAML_PATH') -ceq $expectedYamlPath -and
+    (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_BRANCH') -ceq $expectedBranch -and
+    (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_REVISION') -ceq $definitionRevision
 }
 
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_CREATED' -Value 'false'
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_ORGANIZATION' -Value $AdoOrganization
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PROJECT' -Value $AdoProject
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PROJECT_ID' -Value $projectId
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_NAME' -Value $AdoPipelineName
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_ID' -Value ([string]$pipeline.id)
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_ID' -Value ([string]$definition.id)
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_REPOSITORY_ID' -Value $repositoryId
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_YAML_PATH' -Value $expectedYamlPath
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_BRANCH' -Value ([string]$definition.repository.defaultBranch)
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_REVISION' -Value $definitionRevision
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_CREATED' -Value $pipelineCreated.ToString().ToLowerInvariant()
 
-$pipelineUrl = "https://dev.azure.com/$AdoOrganization/$AdoProject/_build?definitionId=$($pipeline.id)"
+$pipelineUrl = "https://dev.azure.com/$AdoOrganization/$AdoProject/_build?definitionId=$($definition.id)"
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_URL' -Value $pipelineUrl
+
+Grant-AdoSelectedPipelineAccess -AdoBase $adoBase -ResourceType repository -ResourceId "$projectId.$repositoryId" -PipelineId $definition.id -PipelineCreated $pipelineCreated -TenantId $TenantId
+Grant-AdoSelectedPipelineAccess -AdoBase $adoBase -ResourceType endpoint -ResourceId $serviceConnectionId -PipelineId $definition.id -PipelineCreated $pipelineCreated -TenantId $TenantId
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_AUTHORIZED' -Value 'true'
 
 $validationResult = [pscustomobject]@{
   ValidationPassed = 'skipped'
@@ -1720,6 +1640,11 @@ if ($ValidatePipelineRun) {
     -AdoOrganization $AdoOrganization `
     -AdoProject $AdoProject `
     -PipelineName $AdoPipelineName `
+    -PipelineId $definition.id `
+    -PipelineRevision $definition.revision `
+    -ProjectId $projectId `
+    -RepositoryId $repositoryId `
+    -PipelineYamlPath $expectedYamlPath `
     -Branch $DefaultBranch `
     -TimeoutMinutes 30 `
     -SubscriptionId $SubscriptionId `

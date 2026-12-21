@@ -59,4 +59,24 @@ function Test-ExpectedMaesterFinding {
   return $runnerLog -match 'AZD_MAESTER_RESULT=FINDINGS;FAILED=[1-9][0-9]*'
 }
 
-Export-ModuleMember -Function Test-ExpectedMaesterFinding
+function Assert-MaesterPipelineDefinition {
+  param($Definition, [int]$PipelineId, [string]$PipelineName, [string]$ProjectId, [string]$RepositoryId, [string]$YamlPath, [string]$Branch)
+
+  $project = Get-RecordProperty $Definition 'project'
+  $repository = Get-RecordProperty $Definition 'repository'
+  $process = Get-RecordProperty $Definition 'process'
+  $actualPath = [string](Get-RecordProperty $process 'yamlFilename')
+  if ($PipelineId -le 0 -or (Get-RecordProperty $Definition 'id') -ne $PipelineId -or
+      (Get-RecordProperty $Definition 'revision') -lt 1 -or
+      (Get-RecordProperty $Definition 'name') -ine $PipelineName -or
+      (Get-RecordProperty $project 'id') -ine $ProjectId -or
+      (Get-RecordProperty $repository 'id') -ine $RepositoryId -or
+      (Get-RecordProperty $repository 'type') -ine 'TfsGit' -or
+      (Get-RecordProperty $repository 'defaultBranch') -cne $Branch -or
+      [string]::IsNullOrWhiteSpace($actualPath) -or
+      ('/' + $actualPath.TrimStart('/')) -cne $YamlPath) {
+    throw "Pipeline $PipelineId does not match the selected project, repository, YAML path, and branch."
+  }
+}
+
+Export-ModuleMember -Function Test-ExpectedMaesterFinding, Assert-MaesterPipelineDefinition

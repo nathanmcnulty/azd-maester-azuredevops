@@ -46,6 +46,23 @@ azd auth login --tenant-id $tenantId
 az login --tenant $tenantId
 ```
 
+If you prefer one sign-in for this deployment, configure `azd` to use the
+Azure CLI session. Run this in a shell with `AZD_CONFIG_DIR` set to the
+configuration directory you want to use for this lab, then check the account
+and tenant before provisioning.
+
+```powershell
+az login --tenant $tenantId
+az account show --subscription $subscriptionId --query '{account:user.name,tenant:tenantId,state:state}' --output json
+azd config set auth.useAzCliAuth true
+azd auth status
+```
+
+This setting applies to every environment that uses that `azd` configuration.
+Run `azd config unset auth.useAzCliAuth` in the same shell to return to the
+built-in sign-in. Azure DevOps project access must still pass the template's
+preprovision check.
+
 If Azure sign-in succeeds but the project preflight still returns `TF400813`,
 `401` or `403`, verify that the signed-in operator can open the selected Azure
 DevOps organization and project. Project membership and permission to create
@@ -88,9 +105,21 @@ For non-interactive runs (`azd up --no-prompt`), if `AZURE_RESOURCE_GROUP` is se
 - Renders and pushes pipeline files to Azure Repos.
 - Creates or reuses pipeline and validates first run (default enabled).
 
-When an existing empty repository is reused, teardown preserves that repository
-and its files. A repository created by the current environment is tracked and
+Setup reuses an existing repository only when it matches the selected project
+and repository name. Teardown preserves that repository and its files unless
+the environment already recorded creating it. A repository created by the current environment is tracked and
 removed by `azd down`.
+
+Setup verifies the pipeline definition's project, repository, YAML path,
+branch and revision before granting access or starting a run. It grants
+access only to the owned pipeline definition and preserves existing grants.
+An adopted pipeline uses its existing authorization.
+
+Keep the original azd environment through teardown. The predown hook deletes
+a pipeline only when its saved creation receipt matches the current definition.
+If a DELETE has no recorded acknowledgement, the hook stops for exact-target
+reconciliation. The environment's deletion checkpoint is required to resume
+after a later cleanup failure.
 
 ## Permission lifecycle
 
