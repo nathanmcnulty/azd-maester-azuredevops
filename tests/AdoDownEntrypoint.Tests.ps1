@@ -324,7 +324,7 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     (Invoke-OfflineAdoDown PostDown).Completed | Should -BeTrue
     $f.Deletes.Count | Should -Be 6
   }
-  It 'observes 4.3.2 classifying the first exact pipeline GET 404 as AlreadyAbsent without an acknowledgement' {
+  It 'rejects a first exact pipeline GET 404 before any external mutation' {
     Initialize-OfflineDownReceipts -PipelineScopedPermissions
     $f = $global:AdoDownFixture
     $f.ArmPresent = $false
@@ -332,8 +332,7 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     $f.EndpointAuthorizedPipelineIds = @()
     $f.RepositoryAuthorizedPipelineIds = @()
     $before = Get-OfflineDownJournal | ConvertTo-Json -Depth 30
-    $plan = Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true }
-    $plan.Entries.Where({ $_.kind -ceq 'AdoPipeline' })[0].action | Should -BeExactly 'AlreadyAbsent'
+    { Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true } } | Should -Throw '*HTTP 404 without durable DELETE acknowledgement*'
     (Get-OfflineDownJournal | ConvertTo-Json -Depth 30) | Should -BeExactly $before
     $f.Deletes.Count | Should -Be 0
   }
@@ -347,17 +346,45 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     $f.Deletes.Count | Should -Be 0
     $f.LockDeletes.Count | Should -Be 0
   }
-  It 'observes 4.3.2 treating pipeline DELETE 404 and a subsequent 404 as terminal without an acknowledgement' {
+  It 'retains unacknowledged deletion intent when the pipeline DELETE returns HTTP 404' {
     Initialize-OfflineDownReceipts -PipelineScopedPermissions
     $f = $global:AdoDownFixture
     $f.ArmPresent = $false
     $f.PipelineDeleteStatus = 404
     $plan = Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true }
-    (Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = $plan.PlanHash }).Completed | Should -BeTrue
+    { Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = $plan.PlanHash } } | Should -Throw '*DELETE returned HTTP 404 without acknowledgement*'
+    $pipeline = (Get-OfflineDownJournal).records.Where({ $_.kind -ceq 'AdoPipeline' })[0]
+    $pipeline.state | Should -BeExactly 'deleting'
+    $pipeline.Contains('deleteStatusCode') | Should -BeFalse
+    { Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true } } | Should -Throw '*deletion intent without durable DELETE acknowledgement*'
+    $f.Deletes | Should -Be @('Federation','Pipeline')
+  }
+  It 'persists typed HTTP <_> and retries the exact absence verification without another DELETE' -ForEach @(200, 204) {
+    Initialize-OfflineDownReceipts -PipelineScopedPermissions
+    $f = $global:AdoDownFixture
+    $f.ArmPresent = $false
+    $f.PipelineDeleteStatus = $_
+    $f.DelayPipelineAbsence = $true
+    $plan = Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true }
+    { Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = $plan.PlanHash } } | Should -Throw '*not confirmed absent within the bounded verification window*'
+    $pipeline = (Get-OfflineDownJournal).records.Where({ $_.kind -ceq 'AdoPipeline' })[0]
+    $pipeline.state | Should -BeExactly 'deleting'
+    $pipeline.deleteStatusCode | Should -Be $_
+    ($pipeline.deleteStatusCode -is [int] -or $pipeline.deleteStatusCode -is [long]) | Should -BeTrue
+    $f.RetryPauses | Should -Be 5
+    { Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true } } | Should -Throw '*acknowledged Azure DevOps pipeline DELETE*not yet verified absent*'
+    $f.Deletes | Should -Be @('Federation','Pipeline')
+    $f.Present.Pipeline = $false
+    $f.DelayPipelineAbsence = $false
+    $retry = Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true }
+    $retry.PlanHash | Should -Not -BeExactly $plan.PlanHash
+    $retry.Entries.Where({ $_.kind -ceq 'AdoPipeline' })[0].action | Should -BeExactly 'AlreadyAbsent'
+    (Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = $retry.PlanHash }).Completed | Should -BeTrue
     $pipeline = (Get-OfflineDownJournal).records.Where({ $_.kind -ceq 'AdoPipeline' })[0]
     $pipeline.state | Should -BeExactly 'deleted'
-    $pipeline.Contains('deleteStatusCode') | Should -BeFalse
+    $pipeline.deleteStatusCode | Should -Be $_
     $f.Deletes | Should -Be @('Federation','Pipeline','Endpoint','Repository','Principal','Application')
+    (Invoke-OfflineAdoDown PostDown).DeletedOperationCount | Should -Be 0
   }
   It 'runs real create and postprovision, unlocks only the exact owned lock, and retries partial postdown' {
     $f = $global:AdoDownFixture
