@@ -133,8 +133,10 @@ JUnit reports, after success or failure. Input baselines and other runs remain.
 
 The runner's `-EnableApprovedDrift` path verifies the locked built-in suite's
 SHA-256 and requires exactly four results per expected case from that file.
-Input-validity checks must pass; comparison checks can pass or report genuine
-findings. Missing, extra, duplicate, skipped or error results fail the gate.
+Input-validity checks must pass. Comparison mismatches can report genuine
+findings. The locked suite can represent a comparator exception as a failed
+assertion with a `ComparisonError` result row. The adapter rejects that case
+before report publication. Missing, extra, duplicate, skipped or error results fail the gate.
 Supported Pester JUnit output must report zero discovery/container/setup errors;
 the XML reader prohibits DTDs and limits the document to 4 MiB. Ordinary
 assessments continue to run in the same invocation. Both genuine ordinary and

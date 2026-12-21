@@ -55,6 +55,45 @@ Describe 'Approved drift run boundary' {
         @($result.Tests | Where-Object Id -eq 'ORDINARY.1').Count | Should -Be 1
     }
 
+    It 'rejects a comparator exception rendered as a failed assertion by the locked suite' {
+        $junit = Join-Path $TestDrive 'comparison-error.xml'
+        New-JunitFile $junit
+        $receipt = [pscustomobject]@{ CaseCount=1; CaseIds=@('case-1') }
+        $result = New-SyntheticResult
+        $result.Tests[3] | Add-Member -NotePropertyName ResultDetail -NotePropertyValue @{
+            TestResult = '| `` | ComparisonError | `N/A` | `N/A` | An error occurred while comparing JSON objects: synthetic exception |'
+        }
+        { Assert-MaesterDriftResults -MaesterResult $result -Receipt $receipt -SuitePath $script:suite -JunitPath $junit } |
+            Should -Throw '*drift.comparisonExecutionError*'
+    }
+
+    It 'discards a generated report when Maester emits a provider error and removes the stage' {
+        InModuleScope Maester.DriftRun { function script:Invoke-Maester { [CmdletBinding()] param([switch]$PassThru,$DriftRoot,$OutputFolder,$OutputFolderFileName,$PesterConfiguration) } }
+        Mock -ModuleName Maester.DriftRun Assert-MaesterDriftSuite { $SuitePath }
+        Mock -ModuleName Maester.DriftRun Invoke-Maester {
+            Write-Error 'synthetic provider error outside the structured result' -ErrorAction Continue
+            [pscustomobject]@{ Tests = @() }
+        }
+        $work = Join-Path $TestDrive 'emitted-error'
+        $stage = Join-Path $work ('staging/maester-drift-' + ('a' * 32))
+        $output = Join-Path $work 'output'
+        $tests = Join-Path $work 'tests'
+        $null = New-Item -ItemType Directory -Path $stage,$output,$tests -Force
+        $received = $null
+        try {
+            $null = Invoke-MaesterApprovedDrift -Receipt ([pscustomobject]@{StageRoot=$stage}) -RunRoot $work `
+                -OutputParent $output -TestsPath $tests -SuitePath (Join-Path $tests 'MT1060Drift.tests.ps1') `
+                -MaesterInvokeParameters @{PesterConfiguration=(New-PesterConfiguration)}
+        } catch {
+            $received = $_.Exception
+        } finally {
+            InModuleScope Maester.DriftRun { Remove-Item Function:script:Invoke-Maester }
+        }
+        $received.Message | Should -BeExactly 'drift.runFailed'
+        $received.Data['InvocationException'].Message | Should -BeExactly 'drift.assessmentOutputInvalid'
+        Test-Path -LiteralPath $stage | Should -BeFalse
+    }
+
     It 'rejects JUnit container errors, extra IDs, and wrong suite files' {
         $receipt = [pscustomobject]@{ CaseCount=1; CaseIds=@('case-1') }
         $junit = Join-Path $TestDrive 'results.xml'

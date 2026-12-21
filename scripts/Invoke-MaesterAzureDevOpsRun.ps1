@@ -299,12 +299,22 @@ function Get-VerifiedMaesterFindingCount {
   if (-not (Test-Path -LiteralPath $ResultPath -PathType Leaf)) {
     throw 'The required Maester test result file was not generated.'
   }
-  if ($Output.Count -ne 1 -or $Output[0] -is [Management.Automation.ErrorRecord]) {
-    throw 'Maester did not return a single structured assessment.'
+  $streamErrorCount = @($Output | Where-Object { $_ -is [Management.Automation.ErrorRecord] }).Count
+  if ($streamErrorCount -gt 0) {
+    throw "Maester emitted $streamErrorCount execution error record(s) on the error stream."
   }
+  if ($Output.Count -ne 1 -or $null -eq $Output[0] -or
+      -not [string]::Equals($Output[0].PSObject.Properties['CurrentVersion']?.Value, '2.2.0', [StringComparison]::Ordinal) -or
+      -not [string]::Equals($Output[0].PSObject.Properties['EndOfJson']?.Value, 'EndOfJson', [StringComparison]::Ordinal)) {
+    throw 'Maester did not return a single complete locked assessment.'
+  }
+
   $assessment = $Output[0]
   $tests = @($assessment.Tests)
-  if ($assessment.Result -notin 'Passed', 'Failed' -or $assessment.ErrorCount -ne 0 -or
+  if ($assessment.ErrorCount -is [int] -and $assessment.ErrorCount -gt 0) {
+    throw "Maester returned $($assessment.ErrorCount) structured execution error(s)."
+  }
+  if ($assessment.Result -cnotin 'Passed', 'Failed' -or $assessment.ErrorCount -isnot [int] -or $assessment.ErrorCount -ne 0 -or
       $tests.Count -eq 0 -or $tests.Count -ne $assessment.TotalCount) {
     throw 'Maester returned an incomplete assessment or execution errors.'
   }
@@ -312,28 +322,43 @@ function Get-VerifiedMaesterFindingCount {
   $assertionCount = 0
   $findingCount = 0
   $passedCount = 0
+  $investigateCount = 0
+  $skippedCount = 0
+  $notRunCount = 0
   foreach ($test in $tests) {
     $errors = @($test.ErrorRecord | Where-Object { $null -ne $_ })
     if ($errors.Count -gt 0) {
-      if ($test.Result -notin 'Failed', 'Investigate' -or
-          @($errors | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] -or $_.FullyQualifiedErrorId -cne 'PesterAssertionFailed' }).Count -gt 0) {
-        throw 'Maester encountered a test execution error.'
+      $permittedRecords = switch -CaseSensitive ($test.Result) {
+        'Failed' { 'PesterAssertionFailed' }
+        'Investigate' { 'PesterAssertionFailed'; 'PesterTestInconclusive'; 'PesterTestSkipped' }
+        'Skipped' { 'PesterTestSkipped' }
       }
-      $assertionCount++
+      if (@($errors | Where-Object {
+        $_ -isnot [Management.Automation.ErrorRecord] -or $_.FullyQualifiedErrorId -cnotin $permittedRecords
+      }).Count -gt 0) {
+        throw 'Maester encountered a test execution error in an assessment row.'
+      }
+      if (@($errors | Where-Object FullyQualifiedErrorId -CEQ 'PesterAssertionFailed').Count -gt 0) {
+        $assertionCount++
+      }
     }
-    switch ($test.Result) {
+    switch -CaseSensitive ($test.Result) {
       'Failed' {
         if ($errors.Count -eq 0) { throw 'Maester reported a failed test without a policy assertion.' }
         $findingCount++
       }
       'Passed' { $passedCount++ }
-      { $_ -in 'Investigate', 'Skipped', 'NotRun' } { }
+      'Investigate' { $investigateCount++ }
+      'Skipped' { $skippedCount++ }
+      'NotRun' { $notRunCount++ }
       default { throw 'Maester returned an unsupported test outcome.' }
     }
   }
 
   if ($PesterExitCode -ne $assertionCount -or $findingCount -ne $assessment.FailedCount -or
-      $passedCount -ne $assessment.PassedCount -or ($passedCount + $assertionCount) -eq 0 -or
+      $passedCount -ne $assessment.PassedCount -or $investigateCount -ne $assessment.InvestigateCount -or
+      $skippedCount -ne $assessment.SkippedCount -or $notRunCount -ne $assessment.NotRunCount -or
+      ($passedCount + $assertionCount) -eq 0 -or
       ($PesterExitCode -eq 0) -ne ($assessment.Result -eq 'Passed')) {
     throw 'Maester assessment counts do not reconcile with the completed Pester run.'
   }
@@ -362,6 +387,10 @@ $includeExchangeBool = ConvertTo-Bool -Value $IncludeExchange
 $includeTeamsBool = ConvertTo-Bool -Value $IncludeTeams
 $includeWebAppBool = ConvertTo-Bool -Value $IncludeWebApp
 $failOnTestFailuresBool = ConvertTo-Bool -Value $FailOnTestFailures
+if ($includeWebAppBool -and
+    ([string]::IsNullOrWhiteSpace($WebAppName) -or [string]::IsNullOrWhiteSpace($WebAppResourceGroup))) {
+  throw 'IncludeWebApp requires the exact WebAppName and WebAppResourceGroup.'
+}
 
 Assert-ApprovedDriftCliOptions `
   -Enabled $EnableApprovedDrift `
@@ -388,18 +417,14 @@ $moduleRoot = Join-Path $tempRoot "maester-modules-$([guid]::NewGuid().ToString(
 & (Join-Path $PSScriptRoot 'Install-LockedModules.ps1') -LockPath $lockPath -DestinationRoot $moduleRoot
 $env:PSModulePath = "$moduleRoot$([IO.Path]::PathSeparator)$env:PSModulePath"
 
-foreach ($name in @('PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Az.Storage', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')) {
+$requiredModules = @('PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Az.Storage', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')
+if ($includeExchangeBool) { $requiredModules += 'ExchangeOnlineManagement' }
+if ($includeTeamsBool) { $requiredModules += 'MicrosoftTeams' }
+if ($includeWebAppBool) { $requiredModules += 'Az.Websites' }
+foreach ($name in $requiredModules) {
   if (-not $versions.ContainsKey($name)) { throw "Runtime package lock is missing '$name'." }
-  Import-Module $name -RequiredVersion $versions[$name] -Force -ErrorAction Stop
-}
-if ($includeExchangeBool) {
-  Import-Module ExchangeOnlineManagement -RequiredVersion $versions['ExchangeOnlineManagement'] -Force -ErrorAction Stop
-}
-if ($includeTeamsBool) {
-  Import-Module MicrosoftTeams -RequiredVersion $versions['MicrosoftTeams'] -Force -ErrorAction Stop
-}
-if ($includeWebAppBool) {
-  Import-Module Az.Websites -RequiredVersion $versions['Az.Websites'] -Force -ErrorAction Stop
+  $manifest = Join-Path $moduleRoot "$name/$($versions[$name])/$name.psd1"
+  Import-Module -Name $manifest -Force -ErrorAction Stop
 }
 
 if ([string]::IsNullOrWhiteSpace($env:idToken) -or [string]::IsNullOrWhiteSpace($env:servicePrincipalId) -or
@@ -630,17 +655,17 @@ try {
     }
   }
 
-  $maesterModule = Get-Module -Name Maester -ListAvailable |
-    Where-Object { $_.Version -eq [version]'2.2.0' } |
-    Select-Object -First 1
-  if (-not $maesterModule) {
-    throw 'Maester module version 2.2.0 was not found after installation.'
+  $maesterModule = (Get-Command Invoke-Maester -ErrorAction Stop).Module
+  $expectedMaesterRoot = Join-Path $moduleRoot 'Maester/2.2.0'
+  $pathComparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+  if (-not $maesterModule -or $maesterModule.Version -ne [version]'2.2.0' -or
+      -not [string]::Equals($maesterModule.ModuleBase, $expectedMaesterRoot, $pathComparison)) {
+    throw 'The active Invoke-Maester command is outside the verified Maester 2.2.0 module.'
   }
 
-  $moduleRoot = Split-Path -Path $maesterModule.Path -Parent
   $testsCandidates = @(
-    (Join-Path -Path $moduleRoot -ChildPath 'maester-tests')
-    (Join-Path -Path $moduleRoot -ChildPath 'tests')
+    (Join-Path -Path $expectedMaesterRoot -ChildPath 'maester-tests')
+    (Join-Path -Path $expectedMaesterRoot -ChildPath 'tests')
   )
   $testsRoot = $null
   foreach ($candidate in $testsCandidates) {
@@ -656,7 +681,7 @@ try {
   }
 
   if (-not $testsRoot) {
-    throw "Could not locate the embedded Maester 2.2.0 tests under module path '$moduleRoot'."
+    throw "Could not locate the embedded Maester 2.2.0 tests under module path '$expectedMaesterRoot'."
   }
 
   Write-Host "Using embedded Maester 2.2.0 tests from '$testsRoot'."
@@ -706,6 +731,7 @@ try {
   # Pipelines must stay non-interactive; never allow device-code/browser auth prompts.
   $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
   try {
+    $global:LASTEXITCODE = -1
     if ($EnableApprovedDrift) {
       [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $approvedDriftReceipt.StageRoot, 'Process')
       $approvedDriftRunResult = Invoke-MaesterApprovedDrift `
@@ -718,7 +744,6 @@ try {
     }
     else {
       [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
-      $global:LASTEXITCODE = -1
       $assessmentOutput = @(Invoke-Maester @maesterInvokeParameters -PassThru 2>&1)
     }
     $assessmentExitCode = $global:LASTEXITCODE
@@ -771,14 +796,14 @@ try {
     Write-Host "Uploading reports to storage account '$StorageAccountName'..."
     $storageContext = New-AzStorageContext -StorageAccountName $StorageAccountName -UseConnectedAccount
 
-    Set-AzStorageBlobContent -File $latestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force | Out-Null
-    Set-AzStorageBlobContent -File $archiveGzipPath -Container 'archive' -Blob (Split-Path -Path $archiveGzipPath -Leaf) -Context $storageContext -Force | Out-Null
+    Set-AzStorageBlobContent -File $archiveGzipPath -Container 'archive' -Blob (Split-Path -Path $archiveGzipPath -Leaf) -Context $storageContext -Force -ErrorAction Stop | Out-Null
+    Set-AzStorageBlobContent -File $latestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force -ErrorAction Stop | Out-Null
   }
   else {
     Write-Warning 'StorageAccountName was not provided. Skipping report upload to Azure Storage.'
   }
 
-  if ($includeWebAppBool -and -not [string]::IsNullOrWhiteSpace($WebAppName) -and -not [string]::IsNullOrWhiteSpace($WebAppResourceGroup)) {
+  if ($includeWebAppBool) {
     Write-Host "Publishing latest report to Web App '$WebAppName'..."
     $webPackageDir = Join-Path -Path $outputFolder -ChildPath 'webapp-package'
     if (Test-Path -Path $webPackageDir) {
@@ -795,9 +820,6 @@ try {
     Compress-Archive -Path (Join-Path -Path $webPackageDir -ChildPath '*') -DestinationPath $zipPath -Force
 
     Publish-AzWebApp -ResourceGroupName $WebAppResourceGroup -Name $WebAppName -ArchivePath $zipPath -Force | Out-Null
-  }
-  elseif ($includeWebAppBool) {
-    Write-Warning 'IncludeWebApp=true but WebAppName/WebAppResourceGroup was not provided. Skipping web app publish.'
   }
 
   if ($failureCount -gt 0) {

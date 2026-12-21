@@ -186,6 +186,15 @@ function Assert-MaesterDriftResults {
             if (-not $isSuitePath -or -not $isDriftId -or -not $expected.Contains($test.Id) -or -not $seen.Add($test.Id)) { throw (New-DriftSafeError 'drift.resultAccounting') }
             $suiteTests += $test
             $allowed = if ($test.Id -match '\.[34]\z') { @('Passed','Failed') } else { @('Passed') }
+            # The locked suite turns a caught comparator exception into a failed
+            # .4 assertion and records its distinct reason in the result table.
+            if ($test.Id.EndsWith('.4', [StringComparison]::Ordinal) -and $test.Result -ceq 'Failed') {
+                $detail = $test.PSObject.Properties['ResultDetail']?.Value
+                if ($detail -is [Collections.IDictionary] -and
+                    [string]$detail['TestResult'] -cmatch '(?m)^\| `` \| ComparisonError \| `N/A` \| `N/A` \| An error occurred while comparing JSON objects:') {
+                    throw (New-DriftSafeError 'drift.comparisonExecutionError')
+                }
+            }
             if ($test.Result -isnot [string] -or -not (@($allowed | Where-Object { [string]::Equals($_, $test.Result, [StringComparison]::Ordinal) }).Count -eq 1)) { throw (New-DriftSafeError 'drift.resultAccounting') }
         }
     }
@@ -228,7 +237,11 @@ function Invoke-MaesterApprovedDrift {
         $config.TestResult.OutputPath = $junitPath
         $config.TestResult.OutputEncoding = 'UTF8'
         $config.TestResult.TestSuiteName = 'MaesterApprovedDrift'
-        $result = Invoke-Maester @MaesterInvokeParameters
+        $output = @(Invoke-Maester @MaesterInvokeParameters 2>&1)
+        if ($output.Count -ne 1 -or $null -eq $output[0] -or $output[0] -is [Management.Automation.ErrorRecord]) {
+            throw (New-DriftSafeError 'drift.assessmentOutputInvalid')
+        }
+        $result = $output[0]
         $result = Assert-MaesterDriftResults -MaesterResult $result -Receipt $Receipt -SuitePath $suite -JunitPath $junitPath
         foreach ($reportName in @('approved-drift.html', 'approved-drift.json', 'approved-drift.md', 'approved-drift-summary.md')) {
             $reportPath = Join-Path $OutputParent $reportName
