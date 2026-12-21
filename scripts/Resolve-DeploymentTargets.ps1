@@ -15,14 +15,30 @@ function Assert-MaesterAzdEnvironmentContext {
 
 function Get-MaesterDeploymentValues {
   [CmdletBinding()]
-  param([Parameter(Mandatory)][string]$EnvironmentName, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroupName)
+  param([Parameter(Mandatory)][string]$EnvironmentName, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroupName,
+    [switch]$RequireExactJson)
 
   Assert-MaesterAzdEnvironmentContext -EnvironmentName $EnvironmentName | Out-Null
-  $values = & azd env get-values -e $EnvironmentName --output json | ConvertFrom-Json -AsHashtable
-  if ($LASTEXITCODE -ne 0 -or -not $values -or $values['AZURE_ENV_NAME'] -ine $EnvironmentName -or
-      $values['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId -or
-      ($values['AZURE_RESOURCE_GROUP'] -and $values['AZURE_RESOURCE_GROUP'] -ine $ResourceGroupName)) {
-    throw 'The requested azd environment and selected Azure subscription/resource group could not be verified.'
+  $rawValues = & azd env get-values -e $EnvironmentName --output json
+  if ($LASTEXITCODE -ne 0) { throw 'Could not read the requested azd environment.' }
+  if ($RequireExactJson) {
+    $values = ConvertFrom-MaesterExactJsonObject ($rawValues -join "`n")
+    $group = $values['AZURE_RESOURCE_GROUP']
+    if ($values['AZURE_ENV_NAME'] -isnot [string] -or
+        -not [string]::Equals($values['AZURE_ENV_NAME'], $EnvironmentName, [StringComparison]::Ordinal) -or
+        $values['AZURE_SUBSCRIPTION_ID'] -isnot [string] -or
+        -not [string]::Equals($values['AZURE_SUBSCRIPTION_ID'], $SubscriptionId, [StringComparison]::OrdinalIgnoreCase) -or
+        ($null -ne $group -and ($group -isnot [string] -or
+          ($group -and -not [string]::Equals($group, $ResourceGroupName, [StringComparison]::OrdinalIgnoreCase))))) {
+      throw 'The requested azd environment and selected Azure subscription/resource group could not be verified.'
+    }
+  } else {
+    $values = $rawValues | ConvertFrom-Json -AsHashtable
+    if (-not $values -or $values['AZURE_ENV_NAME'] -ine $EnvironmentName -or
+        $values['AZURE_SUBSCRIPTION_ID'] -ine $SubscriptionId -or
+        ($values['AZURE_RESOURCE_GROUP'] -and $values['AZURE_RESOURCE_GROUP'] -ine $ResourceGroupName)) {
+      throw 'The requested azd environment and selected Azure subscription/resource group could not be verified.'
+    }
   }
   return $values
 }

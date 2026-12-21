@@ -5,7 +5,7 @@ Deploys a production-style Maester monitoring solution using Azure DevOps Pipeli
 - Azure DevOps Azure Repos Git repository + YAML pipeline
 - Azure DevOps Azure Resource Manager service connection using workload identity federation (no secrets/certificates)
 - Entra workload identity app + federated credential automation
-- Managed identity style permissions (Graph app roles + optional Exchange/Teams/Azure)
+- Federated application permissions (Graph app roles + optional Exchange/Teams/Azure)
 - Storage-backed report history (`archive`) and latest pointer (`latest/latest.html`)
 - [Approved custom tests](docs/approved-custom-tests.md) as an explicit, separately qualified manual run.
 - Optional App Service + Easy Auth portal in WebApp mode
@@ -21,6 +21,15 @@ After `azd init -t nathanmcnulty/azd-maester-azuredevops`, run from the template
 
 For offline repository checks, see [the development validation guide](docs/development.md).
 For pipeline failures and report readback, see [assessment diagnostics](docs/assessment-diagnostics.md).
+
+Before setup, an administrator must prepare the dedicated setup public client.
+Postprovision is read-only by default. Fresh runtime identity creation uses
+separately reviewed bootstrap stages, followed by an approved unrun-pipeline
+preparation stage. Access changes then require a fresh aggregate plan hash
+bound to that exact pipeline ID. Follow [setup and consent](docs/setup-consent.md)
+for the complete scope union, bootstrap and apply commands. Existing runtime
+identities keep workload federation and do not receive permission-management
+authority.
 
 ## Troubleshoot sign-in before provisioning
 
@@ -86,53 +95,52 @@ During interactive `azd up`, the preprovision wizard prompts for:
 - Security group object ID (required when Web App is enabled)
 - Azure RBAC scopes (when Azure is enabled)
 - Azure DevOps organization/project (required)
-- Optional mail recipient setting (`MAIL_RECIPIENT`)
+- Separate default-off mail and report-write choices
+- Dedicated setup client/account and optional mail recipient
 
-The standalone assessment publishes reports to Azure Storage and optionally to
-App Service. Its current pipeline has no email delivery step. A nonempty
-`MAIL_RECIPIENT` causes setup to request the Microsoft Graph application role
-`Mail.Send`. That role is unnecessary for storage and App Service reports.
-Leave the setting blank or unset if you only use these report destinations.
-Approved drift rejects a configured mail recipient.
+Storage and App Service reports do not require the Microsoft Graph application
+role `Mail.Send`. Leave mail disabled when you only use those report destinations.
+The locked 2.2 pipeline has no email delivery step. Approved drift rejects a configured mail recipient.
 
-For non-interactive runs (`azd up --no-prompt`), if `AZURE_RESOURCE_GROUP` is set, `preup` creates it automatically when missing.
+For fresh environments, `preprovision` creates the selected absent dedicated resource group and records its exact creation outcome. Existing groups are never silently adopted for cleanup.
 
 ## What setup does
 
-- Resolves azd environment values through the preprovision wizard and provisions Azure infra.
-- Before Azure provisioning, verifies that the selected Azure DevOps project is accessible and that a missing repository can be created.
-- Creates or reuses Azure Repos repository (default enabled).
-- Creates or reuses Azure DevOps service connection with workload identity federation (`CreationMode=Manual`).
-- Creates or reuses Entra app/service principal and federated credential.
-- Finalizes service connection with the federated app identity.
-- Grants Graph app roles required by Maester (`Minimal` or `Extended` profile).
-- Optionally grants:
-  - Exchange `Exchange.ManageAsApp` + Exchange RBAC `View-Only Configuration`
-  - Entra `Teams Reader`
-  - Azure RBAC `Reader` at selected scopes
-- Renders and pushes pipeline files to Azure Repos.
-- Creates or reuses pipeline and validates first run (default enabled).
+- Provisions Azure resources after direct selected-tenant/subscription guards
+- Prints read-only bootstrap or access plans before setup writes
+- Preserves federated runtime identity and exact repository/endpoint ownership
+- Separately approves runtime app/SP creation, resolved FIC trust and endpoint binding
+- Separately approves Graph reads using the selected azd environment’s Minimal (8 roles) or Extended (19 roles) profile. Blank defaults to Extended.
+- Keeps mail, report-setting writes, Exchange, Teams, Azure and Easy Auth optional
+- Revalidates the aggregate delta and rendered source hashes before applying
+- Activates the chosen schedule only after separately approved exact-pipeline
+  access; explicit validation runs are default-off
+- Separately prepares reviewed runtime files and an exact unrun pipeline
+- Authorizes only that pipeline to use its endpoint and repository; project-wide
+  pipeline access is rejected
+- Preserves existing private reports and default-off isolated approved drift
 
 Setup reuses an existing repository only when it matches the selected project
-and repository name. Teardown preserves that repository and its files unless
-the environment already recorded creating it. A repository created by the current environment is tracked and
-removed by `azd down`.
+and repository name. Teardown preserves an adopted repository and its files.
+Only repositories recorded as created by the current environment are eligible
+for removal. Read [the staged setup workflow](docs/setup-consent.md) and
+[locked Maester runtime packages](docs/runtime-package-pins.md) before applying.
 
 Setup verifies the pipeline definition's project, repository, YAML path,
 branch and revision before granting access or starting a run. It grants
 access only to the owned pipeline definition and preserves existing grants.
 An adopted pipeline uses its existing authorization.
 
-Keep the original azd environment through teardown. The predown hook deletes
-a pipeline only when its saved creation receipt matches the current definition.
-If a DELETE has no recorded acknowledgement, the hook stops for exact-target
-reconciliation. The environment's deletion checkpoint is required to resume
-after a later cleanup failure.
+Keep the original azd environment through teardown. Predown checks the saved
+pipeline creation receipt against the current definition. Postdown checks
+Azure resource absence before deleting external objects. If an owned pipeline
+DELETE has no recorded acknowledgement, reconcile the exact target before
+retrying. Keep the environment's deletion checkpoint for later cleanup retries.
 
 ## Permission lifecycle
 
 - Toggling an option from `Yes` to `No` in a later `azd up` run is additive only and does **not** revoke prior assignments.
-- Revocation/best-effort cleanup runs on `azd down` (predown hook).
+- `azd down` checks ownership first and removes only exactly receipted external objects after Azure absence and a fresh cleanup approval.
 
 ## Authority boundaries
 
@@ -144,24 +152,18 @@ The Azure DevOps identity used for setup must have Code access in the organizati
 
 - Provision/update:
   - `azd up -e <env>`
-- Remove environment + Azure resources + Azure DevOps artifacts (includes predown cleanup):
-  - `azd down -e <env> --force --purge`
-- Optionally remove local azd env files:
+- Remove environment + Azure resources + Azure DevOps artifacts (with separate owned-lock and postdown cleanup approvals):
+  - `azd down -e <env>`
+- Only after complete cleanup and preserving recovery evidence, optionally remove local azd env files:
   - `azd env remove <env> --force`
 
 ### Teardown behavior
 
-`azd down` runs `scripts/Run-AzdPreDown.ps1`, which performs best-effort cleanup of:
+`azd down` validates the fresh dedicated resource group's ownership and exact declared inventory. Foreign resources or locks block teardown. Exact owned locks require a separate default-No confirmation; canceling azd afterward leaves those approved locks removed but resources and authorization unchanged.
 
-- Azure DevOps pipeline
-- Azure DevOps service connection
-- Azure DevOps repository
-- Entra workload identity app registration
-- Easy Auth Entra app (if created)
-- Tracked Teams/Exchange/Azure role assignments created during setup
+After Azure deletion, `scripts/Run-AzdPostDown.ps1` proves the bound group/runtime absent, previews the remaining exact external objects, and requires a new default-No confirmation or current plan hash before deletion. Unknown outcomes, foreign dependencies and unsupported restoration of shared changes block cleanup and retain the journal for retry. A generic `--force` does not approve either hook's plan.
 
-Pre-existing or reused Azure DevOps repositories are intentionally preserved;
-only a repository created by the current environment is removed.
+Preserve both `.azure/<env>/maester-*-ownership.json` receipts until cleanup is verified. The separately administrator-created setup client and access group remain external prerequisites. Deleting owned accounts removes their stored contents; owned ADO definition deletion also removes associated builds/history/artifacts. See [ownership and recovery limits](docs/ownership-lifecycle.md) before teardown. Live before/after acceptance is still required.
 
 ## Notes
 
@@ -172,7 +174,7 @@ only a repository created by the current environment is removed.
 
 ## Script map
 
-- azd hooks: `scripts/Run-AzdPreUp.ps1`, `scripts/Run-AzdPreProvision.ps1`, `scripts/Run-AzdPostProvision.ps1`, `scripts/Run-AzdPreDown.ps1`
+- azd hooks: `scripts/Run-AzdPreUp.ps1`, `scripts/Run-AzdPreProvision.ps1`, `scripts/Run-AzdPostProvision.ps1`, `scripts/Run-AzdPreDown.ps1`, `scripts/Run-AzdPostDown.ps1`
 - Core provisioning: `scripts/Setup-PostDeploy.ps1`
 - Pipeline runtime script (committed to Azure Repos): `scripts/Invoke-MaesterAzureDevOpsRun.ps1`
 - Pipeline validation: `scripts/Invoke-PipelineValidation.ps1`

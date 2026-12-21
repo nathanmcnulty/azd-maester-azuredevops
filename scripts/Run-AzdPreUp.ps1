@@ -1,10 +1,8 @@
 #Requires -Version 7.6
 [CmdletBinding()]
-param()
+param([string]$EnvironmentName = $env:AZURE_ENV_NAME)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-PreUp.psm1') -Force
-
-Invoke-MaesterPreUp
+& (Join-Path $PSScriptRoot 'Run-AzdPreProvision.ps1') -EnvironmentName $EnvironmentName -Configure

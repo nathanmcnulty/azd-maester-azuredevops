@@ -4,6 +4,9 @@ Describe 'Actual Azure DevOps postprovision entrypoint target binding' {
     $script:project = (New-Item -ItemType Directory (Join-Path $TestDrive 'checkout')).FullName
     $scripts = (New-Item -ItemType Directory (Join-Path $script:project 'scripts')).FullName
     Copy-Item -LiteralPath $source -Destination $scripts
+    $vendor = Join-Path $scripts 'vendor/Azd.MaesterHooks'
+    New-Item -ItemType Directory -Path $vendor -Force | Out-Null
+    Copy-Item (Join-Path (Split-Path $source -Parent) 'vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1') $vendor
     $script:entry = Join-Path $scripts 'Run-AzdPostProvision.ps1'
     Set-Content -LiteralPath (Join-Path $scripts 'Setup-PostDeploy.ps1') -Value @'
 param($SubscriptionId,$TenantId,$EnvironmentName,$ResourceGroupName,$PermissionProfile)
@@ -64,6 +67,14 @@ return $PSBoundParameters
     $result.TenantId | Should -BeExactly $f.Selected.AZURE_TENANT_ID
     $result.ResourceGroupName | Should -BeExactly $f.Selected.AZURE_RESOURCE_GROUP
     $result.PermissionProfile | Should -BeExactly 'Extended'
+  }
+
+  It 'forwards a saved Minimal profile and blocks a contradictory explicit override' {
+    $f = $global:AdoPostProvisionFixture
+    $f.Selected.PERMISSION_PROFILE = 'Minimal'
+    (& $script:entry -EnvironmentName 'selected').PermissionProfile | Should -BeExactly 'Minimal'
+    { & $script:entry -EnvironmentName 'selected' -PermissionProfile 'Extended' } | Should -Throw '*profile differs from the selected azd environment*'
+    $f.SetupCalls.Count | Should -Be 1
   }
 
   It 'discovers and validates the current selection when no environment name is supplied' {

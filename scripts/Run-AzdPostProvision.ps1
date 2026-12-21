@@ -21,7 +21,21 @@ param(
 
   [Parameter(Mandatory = $false)]
   [ValidateSet('Minimal', 'Extended')]
-  [string]$PermissionProfile = 'Extended'
+  [string]$PermissionProfile = 'Extended',
+  [switch]$Bootstrap,
+  [switch]$IncludeRuntimeApplicationBootstrap,
+  [switch]$ApplyBootstrap,
+  [string]$ApprovedBootstrapPlanHash,
+  [switch]$PreparePipeline,
+  [switch]$ApplyPipeline,
+  [string]$ApprovedPipelinePlanHash,
+  [switch]$Apply,
+  [string]$ApprovedPlanHash,
+  [switch]$InteractiveConsent,
+  [switch]$AllowInteractiveGraphLogin,
+  [switch]$AllowGraphContextReplacement,
+  [switch]$IncludeMailSend,
+  [switch]$IncludeReportSettingsWrite
 )
 
 Set-StrictMode -Version Latest
@@ -52,7 +66,9 @@ function Get-EnvValue {
   return $null
 }
 
-$projectRoot = Split-Path $PSScriptRoot -Parent
+Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1') -Force
+
+$ownershipRoot = Split-Path $PSScriptRoot -Parent
 if (-not $EnvironmentName) { $EnvironmentName = $env:AZURE_ENV_NAME }
 if ($EnvironmentName -and $EnvironmentName -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$') {
   throw 'An explicit safe azd environment name is required for postprovision.'
@@ -62,11 +78,11 @@ if ($env:AZURE_ENV_NAME -and -not [string]::Equals($env:AZURE_ENV_NAME, $Environ
 }
 $environmentArgs = @('env', 'get-values', '--output', 'json')
 if ($EnvironmentName) { $environmentArgs += @('-e', $EnvironmentName) }
-Push-Location -LiteralPath $projectRoot
+Push-Location -LiteralPath $ownershipRoot
 try {
   $rawValues = & azd @environmentArgs
   if ($LASTEXITCODE -ne 0) { throw 'Could not read the selected azd environment for postprovision.' }
-  $envLines = ($rawValues -join "`n") | ConvertFrom-Json -AsHashtable
+  $envLines = ConvertFrom-MaesterExactJsonObject ($rawValues -join "`n")
 } finally {
   Pop-Location
 }
@@ -117,8 +133,21 @@ if (-not $SecurityGroupDisplayName) {
     $SecurityGroupDisplayName = Get-EnvValue -Lines $envLines -Name 'SECURITY_GROUP_DISPLAY_NAME'
   }
 }
-if (-not $PSBoundParameters.ContainsKey('PermissionProfile') -and $env:PERMISSION_PROFILE) {
-  $PermissionProfile = $env:PERMISSION_PROFILE
+$savedPermissionProfile = Resolve-Maester22PermissionProfile $envLines['PERMISSION_PROFILE']
+if (($PSBoundParameters.ContainsKey('PermissionProfile') -and -not [string]::Equals($PermissionProfile, $savedPermissionProfile, [StringComparison]::Ordinal)) -or
+    ($env:PERMISSION_PROFILE -and -not [string]::Equals($env:PERMISSION_PROFILE, $savedPermissionProfile, [StringComparison]::Ordinal))) {
+  throw 'The requested permission profile differs from the selected azd environment.'
+}
+$PermissionProfile = $savedPermissionProfile
+
+# Capture infrastructure ownership before optional setup can be declined or fail.
+$infrastructureReceipt = Join-Path $ownershipRoot ".azure/$EnvironmentName/maester-infrastructure-ownership.json"
+if (Test-Path -LiteralPath $infrastructureReceipt) {
+  Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-InfrastructureOwnership.psm1') -ErrorAction Stop
+  Complete-MaesterInfrastructureOwnership -ProjectRoot $ownershipRoot -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' `
+    -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName
+} else {
+  Write-Warning 'No fresh infrastructure ownership receipt exists. Existing deployment behavior is preserved; automatic down requires explicit ownership recovery.'
 }
 
 Write-Host 'Running postprovision setup...'
@@ -139,6 +168,10 @@ if ($SecurityGroupDisplayName) {
   $setupParams['SecurityGroupDisplayName'] = $SecurityGroupDisplayName
 }
 
-& "$PSScriptRoot\Setup-PostDeploy.ps1" @setupParams
+foreach ($name in @('Bootstrap','IncludeRuntimeApplicationBootstrap','ApplyBootstrap','ApprovedBootstrapPlanHash','PreparePipeline','ApplyPipeline','ApprovedPipelinePlanHash','Apply','ApprovedPlanHash','InteractiveConsent','AllowInteractiveGraphLogin','AllowGraphContextReplacement','IncludeMailSend','IncludeReportSettingsWrite')) {
+  if ($PSBoundParameters.ContainsKey($name)) { $setupParams[$name] = $PSBoundParameters[$name] }
+}
+$setupResult = & "$PSScriptRoot\Setup-PostDeploy.ps1" @setupParams
+if ($setupResult) { return $setupResult }
 
 Write-Host 'azd postprovision completed successfully.'

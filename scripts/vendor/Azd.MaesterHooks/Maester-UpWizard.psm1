@@ -3,6 +3,7 @@
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$script:WizardEnvironmentName = ''
 
 Import-Module (Join-Path $PSScriptRoot 'Maester-SetupHelpers.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'Maester-Helpers.psm1') -Force
@@ -34,7 +35,9 @@ function Set-AzdEnvValueStrict {
     [string]$Value
   )
 
-  & azd env set $Name $Value | Out-Null
+  $setArguments = @('env', 'set', $Name, $Value)
+  if ($script:WizardEnvironmentName) { $setArguments += @('-e', $script:WizardEnvironmentName) }
+  & azd @setArguments | Out-Null
   if ($LASTEXITCODE -ne 0) {
     throw "Failed to persist azd environment value '$Name'."
   }
@@ -68,22 +71,32 @@ function Test-InteractiveWizard {
 function Test-AzdNoPromptInvocation {
   try {
     $currentPid = $PID
+    if (-not $IsWindows) {
+      $processCommand = (Get-Command ps -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    }
     for ($depth = 0; $depth -lt 10; $depth++) {
-      $process = Get-CimInstance Win32_Process -Filter "ProcessId = $currentPid" -ErrorAction Stop
-      if (-not $process) {
-        break
+      if ($IsWindows) {
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId = $currentPid" -ErrorAction Stop
+        if (-not $process) { break }
+        $name = [string]$process.Name
+        $commandLine = [string]$process.CommandLine
+        $parentPid = [int]$process.ParentProcessId
       }
-
-      $name = [string]$process.Name
-      $commandLine = [string]$process.CommandLine
-
-      if ($name -ieq 'azd.exe' -and
+      else {
+        $process = Get-Process -Id $currentPid -ErrorAction Stop
+        $name = [string]$process.ProcessName
+        $commandLine = (& $processCommand -p $currentPid -o command=) -join ' '
+        if ($LASTEXITCODE -ne 0) { break }
+        $parentText = (& $processCommand -p $currentPid -o ppid=) -join ''
+        if ($LASTEXITCODE -ne 0) { break }
+        $parentPid = [int]$parentText.Trim()
+      }
+      if ($name -in @('azd', 'azd.exe') -and
           -not [string]::IsNullOrWhiteSpace($commandLine) -and
-          $commandLine -match '(^|\s)--no-prompt(\s|$)') {
+          $commandLine -match '(?i)(^|\s)--(?:no-prompt|non-interactive)(?:=(?:true|1|t))?(?=\s|$)') {
         return $true
       }
 
-      $parentPid = [int]$process.ParentProcessId
       if ($parentPid -le 0 -or $parentPid -eq $currentPid) {
         break
       }
@@ -311,6 +324,20 @@ function Read-SecurityGroupObjectId {
   }
 }
 
+function Read-MaesterSetupIdentity {
+  [CmdletBinding()]
+  param([Parameter(Mandatory)]$Values, [Parameter(Mandatory)][bool]$InteractiveWizard)
+
+  $clientId = Read-TextChoice -Prompt 'Tenant-owned setup application client ID (administrator bootstrap required)' -CurrentValue (Get-AzdEnvironmentValue -Values $Values -Name 'MAESTER_SETUP_CLIENT_ID') -AllowEmpty $false -InteractiveWizard $InteractiveWizard
+  $account = Read-TextChoice -Prompt 'Setup administrator account UPN' -CurrentValue (Get-AzdEnvironmentValue -Values $Values -Name 'MAESTER_SETUP_ACCOUNT') -AllowEmpty $false -InteractiveWizard $InteractiveWizard
+  $clientGuid = [guid]::Empty
+  if (-not [guid]::TryParse($clientId, [ref]$clientGuid) -or $clientGuid -eq [guid]::Empty -or
+      $clientGuid -eq [guid]'14d82eec-204b-4c2f-b7e8-296a70dab67e' -or $account -notmatch '^[^@\s]+@[^@\s]+$') {
+    throw 'MAESTER_SETUP_CLIENT_ID must identify your tenant-owned setup public client, and MAESTER_SETUP_ACCOUNT must be an explicit administrator UPN.'
+  }
+  return @{ ClientId = $clientGuid.ToString(); Account = $account }
+}
+
 function ConvertFrom-AzureScopes {
   param(
     [Parameter(Mandatory = $false)]
@@ -411,22 +438,50 @@ function Invoke-MaesterUpWizard {
     [string]$Location,
 
     [Parameter(Mandatory = $false)]
-    [string]$TenantId
+    [string]$TenantId,
+
+    [string]$EnvironmentName,
+
+    [switch]$UseSavedConfiguration,
+
+    [ValidateSet('2.2.0', '2.3.0')]
+    [string]$MaesterVersion = '2.3.0',
+
+    [ValidateSet('Minimal', 'Extended')]
+    [string]$ExpectedPermissionProfile
   )
 
-  $interactiveWizard = Test-InteractiveWizard
-  $envValues = Get-AzdEnvironmentValues
+  if ($MaesterVersion -ceq '2.2.0' -and [string]::IsNullOrWhiteSpace($EnvironmentName)) {
+    throw 'Maester 2.2.0 requires an explicitly named azd environment.'
+  }
+  $script:WizardEnvironmentName = $EnvironmentName
+  $interactiveWizard = -not $UseSavedConfiguration -and (Test-InteractiveWizard)
+  $environmentRead = @{ EnvironmentName = $EnvironmentName }
+  if ($MaesterVersion -ceq '2.2.0') { $environmentRead.RequireExactJson = $true }
+  $envValues = Get-AzdEnvironmentValues @environmentRead
+  if ($MaesterVersion -ceq '2.2.0') {
+    if ($envValues['AZURE_ENV_NAME'] -isnot [string] -or
+        -not [string]::Equals($envValues['AZURE_ENV_NAME'], $EnvironmentName, [StringComparison]::Ordinal)) {
+      throw 'Wizard environment differs from the explicitly selected azd environment.'
+    }
+    $permissionProfile = Resolve-Maester22PermissionProfile $envValues['PERMISSION_PROFILE']
+    if ($PSBoundParameters.ContainsKey('ExpectedPermissionProfile') -and
+        -not [string]::Equals($permissionProfile, $ExpectedPermissionProfile, [StringComparison]::Ordinal)) {
+      throw 'Maester 2.2.0 permission profile changed before wizard configuration.'
+    }
+  } elseif ($EnvironmentName -and $envValues['AZURE_ENV_NAME'] -cne $EnvironmentName) {
+    throw 'Wizard environment differs from the explicitly selected azd environment.'
+  }
 
-  $environmentName = if (-not [string]::IsNullOrWhiteSpace($env:AZURE_ENV_NAME)) { $env:AZURE_ENV_NAME } else { 'dev' }
+  $environmentName = if ($EnvironmentName) { $EnvironmentName } elseif (-not [string]::IsNullOrWhiteSpace($env:AZURE_ENV_NAME)) { $env:AZURE_ENV_NAME } else { 'dev' }
   $effectiveLocation = Get-LocationOrDefault -Location $Location
-  $normalizedLocation = ($effectiveLocation -replace '\s+', '').ToLower()
 
   $resourceGroupCurrent = Get-AzdEnvironmentValue -Values $envValues -Name 'AZURE_RESOURCE_GROUP'
   $resourceGroupDefault = if (-not [string]::IsNullOrWhiteSpace($resourceGroupCurrent)) {
     $resourceGroupCurrent
   }
   else {
-    "rg-$($environmentName.ToLower())-$normalizedLocation"
+    "rg-$environmentName"
   }
 
   $includeWebAppCurrent = ConvertTo-BoolOrNull (Get-AzdEnvironmentValue -Values $envValues -Name 'INCLUDE_WEB_APP')
@@ -436,7 +491,12 @@ function Invoke-MaesterUpWizard {
   $includeAcrCurrent = ConvertTo-BoolOrNull (Get-AzdEnvironmentValue -Values $envValues -Name 'INCLUDE_ACR')
 
   $mailRecipientCurrent = Get-AzdEnvironmentValue -Values $envValues -Name 'MAIL_RECIPIENT'
-  $permissionProfileCurrent = Get-AzdEnvironmentValue -Values $envValues -Name 'PERMISSION_PROFILE'
+  if ($MaesterVersion -ceq '2.3.0') {
+    if ($PSBoundParameters.ContainsKey('ExpectedPermissionProfile')) {
+      throw 'An expected legacy permission profile requires Maester 2.2.0.'
+    }
+    $permissionProfileCurrent = Get-AzdEnvironmentValue -Values $envValues -Name 'PERMISSION_PROFILE'
+  }
   $webAppSkuCurrent = Get-AzdEnvironmentValue -Values $envValues -Name 'WEB_APP_SKU'
   $securityGroupObjectIdCurrent = Get-AzdEnvironmentValue -Values $envValues -Name 'SECURITY_GROUP_OBJECT_ID'
   if ([string]::IsNullOrWhiteSpace($securityGroupObjectIdCurrent)) {
@@ -462,8 +522,32 @@ function Invoke-MaesterUpWizard {
     -AllowEmpty $true `
     -InteractiveWizard $interactiveWizard
 
+  $mailSendCurrent = ConvertTo-BoolOrNull (Get-AzdEnvironmentValue -Values $envValues -Name 'INCLUDE_MAIL_SEND')
+  $includeMailSend = Read-BoolChoice -Prompt 'Enable the separate Mail.Send capability for report delivery?' -CurrentValue $mailSendCurrent -InteractiveDefault $false -InteractiveWizard $interactiveWizard
+  if ($includeMailSend -and [string]::IsNullOrWhiteSpace($mailRecipient)) {
+    throw 'MAIL_RECIPIENT is required when INCLUDE_MAIL_SEND=true. Configure report delivery or disable the separate mail capability.'
+  }
+
   $webAppSku = if ([string]::IsNullOrWhiteSpace($webAppSkuCurrent)) { 'F1' } else { $webAppSkuCurrent }
-  $permissionProfile = if ([string]::IsNullOrWhiteSpace($permissionProfileCurrent)) { 'Extended' } else { $permissionProfileCurrent }
+  if ($MaesterVersion -ceq '2.3.0') {
+    if ($permissionProfileCurrent -and $permissionProfileCurrent -notin @('Minimal', 'Full', 'Extended')) {
+      throw 'PERMISSION_PROFILE must be Minimal, Full, or the legacy Extended profile.'
+    }
+    if (-not $interactiveWizard) {
+      # An unattended upgrade never silently expands the selected profile.
+      $permissionProfile = if ($permissionProfileCurrent) { $permissionProfileCurrent } else { 'Minimal' }
+    }
+    else {
+      if ($permissionProfileCurrent -eq 'Extended') {
+        Write-Host 'Extended is the legacy permission set. Full uses the reviewed Maester 2.3.0 assessment manifest; new grants require a separate plan approval.'
+      }
+      $fullAssessment = Read-BoolChoice -Prompt 'Grant the permissions needed for the full assessment?' -CurrentValue $null -InteractiveDefault $true -InteractiveWizard $true
+      $permissionProfile = if ($fullAssessment) { 'Full' } else { 'Minimal' }
+    }
+  }
+  $reportSettingsWriteCurrent = ConvertTo-BoolOrNull (Get-AzdEnvironmentValue -Values $envValues -Name 'INCLUDE_REPORT_SETTINGS_WRITE')
+  $reportSettingsWrite = Read-BoolChoice -Prompt 'Allow the separate tenant report-settings write capability?' -CurrentValue $reportSettingsWriteCurrent -InteractiveDefault $false -InteractiveWizard $interactiveWizard
+
 
   $securityGroupObjectId = $securityGroupObjectIdCurrent
   if ($includeWebApp) {
@@ -479,6 +563,17 @@ function Invoke-MaesterUpWizard {
     -ExistingScopes $azureScopesCurrent `
     -ResourceTypeName $SolutionName
 
+  $setupIdentity = Read-MaesterSetupIdentity -Values $envValues -InteractiveWizard $interactiveWizard
+  if ($MaesterVersion -ceq '2.2.0') {
+    $currentValues = Get-AzdEnvironmentValues @environmentRead
+    $currentProfile = Resolve-Maester22PermissionProfile $currentValues['PERMISSION_PROFILE']
+    if ($currentValues['AZURE_ENV_NAME'] -isnot [string] -or
+        -not [string]::Equals($currentValues['AZURE_ENV_NAME'], $EnvironmentName, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($currentProfile, $permissionProfile, [StringComparison]::Ordinal)) {
+      throw 'Maester 2.2.0 permission profile or selected environment changed before wizard configuration.'
+    }
+  }
+
   $currentAzureLocation = Get-AzdEnvironmentValue -Values $envValues -Name 'AZURE_LOCATION'
   if ([string]::IsNullOrWhiteSpace($currentAzureLocation)) {
     Set-AzdEnvValueStrict -Name 'AZURE_LOCATION' -Value $effectiveLocation
@@ -490,8 +585,12 @@ function Invoke-MaesterUpWizard {
   Set-AzdEnvValueStrict -Name 'INCLUDE_TEAMS' -Value $includeTeams.ToString().ToLower()
   Set-AzdEnvValueStrict -Name 'INCLUDE_AZURE' -Value $includeAzure.ToString().ToLower()
   Set-AzdEnvValueStrict -Name 'WEB_APP_SKU' -Value $webAppSku
+  Set-AzdEnvValueStrict -Name 'MAESTER_SETUP_CLIENT_ID' -Value $setupIdentity.ClientId
+  Set-AzdEnvValueStrict -Name 'MAESTER_SETUP_ACCOUNT' -Value $setupIdentity.Account
   Set-AzdEnvValueStrict -Name 'PERMISSION_PROFILE' -Value $permissionProfile
+  Set-AzdEnvValueStrict -Name 'INCLUDE_REPORT_SETTINGS_WRITE' -Value $reportSettingsWrite.ToString().ToLower()
   Set-AzdEnvValueStrict -Name 'MAIL_RECIPIENT' -Value $mailRecipient
+  Set-AzdEnvValueStrict -Name 'INCLUDE_MAIL_SEND' -Value $includeMailSend.ToString().ToLower()
   Set-AzdEnvValueStrict -Name 'AZURE_RBAC_SCOPES' -Value $azureScopesSerialized
 
   if ($includeWebApp) {
@@ -628,11 +727,13 @@ function Invoke-MaesterUpWizard {
     }
   }
 
-  if (-not [string]::IsNullOrWhiteSpace($TenantId)) {
+  # A bound preflight already requires the selected tenant. Do not overwrite
+  # a concurrent selection change that the final target check must detect.
+  if (-not $script:WizardEnvironmentName -and -not [string]::IsNullOrWhiteSpace($TenantId)) {
     Set-AzdEnvValueStrict -Name 'AZURE_TENANT_ID' -Value $TenantId
   }
 
   Write-Host 'azd preprovision wizard settings applied.'
 }
 
-Export-ModuleMember -Function Invoke-MaesterUpWizard
+Export-ModuleMember -Function Invoke-MaesterUpWizard, Test-InteractiveWizard

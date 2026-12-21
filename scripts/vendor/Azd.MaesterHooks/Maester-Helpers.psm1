@@ -19,7 +19,9 @@ function Get-EnvValue {
 function Get-AzdEnvironmentValues {
   param(
     [Parameter(Mandatory = $false)]
-    [string]$EnvironmentName
+    [string]$EnvironmentName,
+
+    [switch]$RequireExactJson
   )
 
   $azdArgs = @('env', 'get-values', '--output', 'json')
@@ -33,6 +35,11 @@ function Get-AzdEnvironmentValues {
       return @{}
     }
 
+    if ($RequireExactJson) {
+      Import-Module (Join-Path $PSScriptRoot 'Maester-SetupHelpers.psm1')
+      return ConvertFrom-MaesterExactJsonObject ($raw -join "`n")
+    }
+
     $parsed = $raw | ConvertFrom-Json -AsHashtable
     if ($null -eq $parsed) {
       return @{}
@@ -41,6 +48,7 @@ function Get-AzdEnvironmentValues {
     return $parsed
   }
   catch {
+    if ($RequireExactJson) { throw 'The selected azd environment response is malformed.' }
     Write-Warning "Failed to read azd environment values. Error: $($_.Exception.Message)"
     return @{}
   }

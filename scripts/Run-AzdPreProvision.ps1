@@ -7,7 +7,9 @@ param(
   [Parameter(Mandatory = $false)]
   [string]$TenantId,
 
-  [string]$EnvironmentName = $env:AZURE_ENV_NAME
+  [string]$EnvironmentName = $env:AZURE_ENV_NAME,
+
+  [switch]$Configure
 )
 
 Set-StrictMode -Version Latest
@@ -16,10 +18,9 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-PreProvision.psm1') -Force
 
 function Get-AzdEnvironmentValues {
-  param([string]$ProjectRoot, [string]$EnvironmentName, [string]$SubscriptionId, [string]$TenantId, [switch]$UseCurrent)
+  param([string]$ProjectRoot, [string]$EnvironmentName, [string]$SubscriptionId, [string]$TenantId)
 
-  $arguments = @('env', 'get-values', '--output', 'json')
-  if (-not $UseCurrent) { $arguments += @('-e', $EnvironmentName) }
+  $arguments = @('env', 'get-values', '--output', 'json', '-e', $EnvironmentName)
   Push-Location -LiteralPath $ProjectRoot
   try {
     $json = (& azd @arguments 2>$null)
@@ -149,18 +150,7 @@ $prerequisites = @{
   RequireGit = $true
   RequireAdopsModule = $true
 }
-$effectiveSubscriptionId = if ($SubscriptionId) { $SubscriptionId } else { $env:AZURE_SUBSCRIPTION_ID }
-$effectiveTenantId = if ($TenantId) { $TenantId } else { $env:AZURE_TENANT_ID }
-
-# The current shared wizard writes to the current azd environment.
-$null = Get-AzdEnvironmentValues -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -SubscriptionId $effectiveSubscriptionId -TenantId $effectiveTenantId -UseCurrent
-$previousEnvironmentName = [Environment]::GetEnvironmentVariable('AZURE_ENV_NAME')
-Push-Location -LiteralPath $projectRoot
-try {
-  $env:AZURE_ENV_NAME = $EnvironmentName
-  Invoke-MaesterPreProvision @prerequisites
-} finally {
-  [Environment]::SetEnvironmentVariable('AZURE_ENV_NAME', $previousEnvironmentName)
-  Pop-Location
+Invoke-MaesterPreProvision @prerequisites -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -Configure:$Configure -MaesterVersion '2.2.0' -BeforeOwnership {
+  param($Target)
+  Invoke-AzureDevOpsPreflight -ProjectRoot $Target.ProjectRoot -EnvironmentName $Target.EnvironmentName -SubscriptionId $Target.SubscriptionId -TenantId $Target.TenantId
 }
-Invoke-AzureDevOpsPreflight -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -SubscriptionId $effectiveSubscriptionId -TenantId $effectiveTenantId

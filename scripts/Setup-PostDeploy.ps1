@@ -69,7 +69,21 @@ param(
   [bool]$ValidatePipelineRun,
 
   [Parameter(Mandatory = $false)]
-  [bool]$FailOnTestFailures
+  [bool]$FailOnTestFailures,
+  [switch]$IncludeMailSend,
+  [switch]$IncludeReportSettingsWrite,
+  [switch]$Bootstrap,
+  [switch]$IncludeRuntimeApplicationBootstrap,
+  [switch]$ApplyBootstrap,
+  [string]$ApprovedBootstrapPlanHash,
+  [switch]$PreparePipeline,
+  [switch]$ApplyPipeline,
+  [string]$ApprovedPipelinePlanHash,
+  [switch]$Apply,
+  [string]$ApprovedPlanHash,
+  [switch]$InteractiveConsent,
+  [switch]$AllowInteractiveGraphLogin,
+  [switch]$AllowGraphContextReplacement
 )
 
 Set-StrictMode -Version Latest
@@ -195,13 +209,14 @@ function Invoke-AdoRestMethod {
   return [pscustomobject]@{
     StatusCode = [int]$responseStatus
     Content    = $content
-    ContinuationToken = if ($responseHeaders) { [string](@($responseHeaders["x-ms-continuationtoken"])[0]) }
+    ContinuationToken = $(if ($responseHeaders) { $responseHeaders['x-ms-continuationtoken'] } else { $null })
   }
 }
 
 function Test-RequiredValue {
   param(
     [Parameter(Mandatory = $true)]
+    [AllowEmptyString()]
     [string]$Value,
 
     [Parameter(Mandatory = $true)]
@@ -236,130 +251,6 @@ function Get-OptionalPropertyValue {
 
   return $null
 }
-function Get-AdoNamedResource {
-  param([string]$Uri, [string]$TenantId, [string]$Name)
-
-  $response = Invoke-AdoRestMethod -Method GET -Uri $Uri -TenantId $TenantId
-  if ($response.StatusCode -ne 200 -or $response.ContinuationToken) {
-    throw "Azure DevOps could not confirm '$Name' from a complete project inventory (HTTP $($response.StatusCode))."
-  }
-  $inventory = $response.Content | ConvertFrom-Json -AsHashtable
-  if ($inventory.value -isnot [System.Collections.IList] -or $inventory['count'] -ne $inventory.value.Count) {
-    throw "Azure DevOps returned an incomplete project inventory for '$Name'."
-  }
-  $namedResources = @($inventory.value | Where-Object { $_.name -ieq $Name })
-  if ($namedResources.Count -gt 1) {
-    throw "Azure DevOps returned multiple resources named '$Name'."
-  }
-  if ($namedResources.Count -eq 1) { return [pscustomobject]$namedResources[0] }
-}
-
-function Get-AdoPipelineDefinition {
-  param([string]$AdoBase, [int]$PipelineId, [string]$TenantId)
-
-  $response = Invoke-AdoRestMethod -Method GET -Uri "$AdoBase/build/definitions/$($PipelineId)?api-version=7.1" -TenantId $TenantId
-  if ($response.StatusCode -ne 200) {
-    throw "Could not verify Azure DevOps pipeline $PipelineId (HTTP $($response.StatusCode))."
-  }
-  return $response.Content | ConvertFrom-Json
-}
-
-function Grant-AdoSelectedPipelineAccess {
-  param([string]$AdoBase, [string]$ResourceType, [string]$ResourceId, [int]$PipelineId, [bool]$PipelineCreated, [string]$TenantId)
-
-  $permissionsUri = "$AdoBase/pipelines/pipelinePermissions/$ResourceType/$($ResourceId)?api-version=7.1-preview.1"
-  $response = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
-  if ($response.StatusCode -ne 200) { throw "Could not verify $ResourceType permissions (HTTP $($response.StatusCode))." }
-  $before = $response.Content | ConvertFrom-Json -AsHashtable
-  if ($before.resource.id -ine $ResourceId -or $before.resource.type -ine $ResourceType -or $before.pipelines -isnot [System.Collections.IList]) {
-    throw "Azure DevOps returned unexpected $ResourceType permissions."
-  }
-
-  $prior = @($before.pipelines | Where-Object { $_.id -eq $PipelineId })
-  if ($prior.Count -gt 1) { throw "Azure DevOps returned duplicate $ResourceType grants for pipeline $PipelineId." }
-  if (($before['allPipelines'] -and $before['allPipelines']['authorized'] -eq $true) -or ($prior.Count -eq 1 -and $prior[0].authorized -eq $true)) { return }
-  if (-not $PipelineCreated) { throw "Existing pipeline $PipelineId has no authorized access to the selected $ResourceType." }
-
-  $patch = @{ pipelines = @(@{ id = $PipelineId; authorized = $true }) } | ConvertTo-Json -Depth 5
-  $response = Invoke-AdoRestMethod -Method PATCH -Uri $permissionsUri -TenantId $TenantId -Payload $patch
-  if ($response.StatusCode -notin 200, 204) { throw "Azure DevOps rejected the $ResourceType grant (HTTP $($response.StatusCode))." }
-  $response = Invoke-AdoRestMethod -Method GET -Uri $permissionsUri -TenantId $TenantId
-  if ($response.StatusCode -ne 200) { throw "Could not read back the $ResourceType grant (HTTP $($response.StatusCode))." }
-  $after = $response.Content | ConvertFrom-Json -AsHashtable
-  $beforeOther = @($before.pipelines | Where-Object { $_.id -ne $PipelineId } | Sort-Object id)
-  $afterOther = @($after.pipelines | Where-Object { $_.id -ne $PipelineId } | Sort-Object id)
-  $acknowledged = @($after.pipelines | Where-Object { $_.id -eq $PipelineId -and $_.authorized -eq $true })
-  if ($after.resource.id -ine $ResourceId -or $after.resource.type -ine $ResourceType -or
-      $after.pipelines -isnot [System.Collections.IList] -or $acknowledged.Count -ne 1 -or
-      (ConvertTo-Json -InputObject $before['allPipelines'] -Depth 10 -Compress) -cne (ConvertTo-Json -InputObject $after['allPipelines'] -Depth 10 -Compress) -or
-      (ConvertTo-Json -InputObject $beforeOther -Depth 10 -Compress) -cne (ConvertTo-Json -InputObject $afterOther -Depth 10 -Compress)) {
-    throw "Azure DevOps $ResourceType permission readback did not match the selected grant."
-  }
-}
-
-function Test-AzureRoleAssignment {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string]$Scope,
-
-    [Parameter(Mandatory = $true)]
-    [string]$PrincipalObjectId,
-
-    [Parameter(Mandatory = $true)]
-    [string]$RoleDefinitionGuid,
-
-    [Parameter(Mandatory = $true)]
-    [string]$SubscriptionId,
-
-    [Parameter(Mandatory = $false)]
-    [ValidateSet('ServicePrincipal', 'User', 'Group')]
-    [string]$PrincipalType = 'ServicePrincipal'
-  )
-
-  $roleDefinitionId = if ($Scope -like '/providers/Microsoft.Management/managementGroups/*') {
-    "/providers/Microsoft.Authorization/roleDefinitions/$RoleDefinitionGuid"
-  }
-  else {
-    "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/roleDefinitions/$RoleDefinitionGuid"
-  }
-
-  $existingPath = "$Scope/providers/Microsoft.Authorization/roleAssignments?`$filter=atScope()&api-version=2022-04-01"
-  $existingResponse = Invoke-AzRestMethod -Method GET -Path $existingPath
-  if ($existingResponse.StatusCode -eq 200) {
-    $existingPayload = $existingResponse.Content | ConvertFrom-Json
-    $existingMatch = @($existingPayload.value | Where-Object {
-        $_.properties.principalId -eq $PrincipalObjectId -and $_.properties.roleDefinitionId -eq $roleDefinitionId
-      }) | Select-Object -First 1
-    if ($existingMatch) {
-      return $null
-    }
-  }
-
-  $assignmentName = [guid]::NewGuid().ToString()
-  $createPath = "$Scope/providers/Microsoft.Authorization/roleAssignments/${assignmentName}?api-version=2022-04-01"
-  $body = @{
-    properties = @{
-      roleDefinitionId = $roleDefinitionId
-      principalId      = $PrincipalObjectId
-      principalType    = $PrincipalType
-    }
-  } | ConvertTo-Json -Depth 10
-
-  $createResponse = Invoke-AzRestMethod -Method PUT -Path $createPath -Payload $body
-  if ($createResponse.StatusCode -in @(200, 201)) {
-    $payload = $createResponse.Content | ConvertFrom-Json
-    if ($payload -and $payload.id) {
-      return $payload.id
-    }
-  }
-
-  if ($createResponse.StatusCode -eq 409) {
-    return $null
-  }
-
-  throw "Role assignment failed for role '$RoleDefinitionGuid' at scope '$Scope'. HTTP $($createResponse.StatusCode): $($createResponse.Content)"
-}
-
 function Push-RepositoryFiles {
   param(
     [Parameter(Mandatory = $true)]
@@ -372,7 +263,11 @@ function Push-RepositoryFiles {
     [string]$BearerToken,
 
     [Parameter(Mandatory = $true)]
-    [object[]]$Files
+    [object[]]$Files,
+
+    [string]$ExpectedBranchObjectId,
+    $OwnershipSession,
+    [hashtable]$PublicationOwnership
   )
 
   $tempPath = Join-Path -Path ([IO.Path]::GetTempPath()) -ChildPath ("maester-ado-{0}" -f ([guid]::NewGuid().ToString('N')))
@@ -386,9 +281,30 @@ function Push-RepositoryFiles {
       throw "git clone failed for '$RepositoryUrl'."
     }
 
-    & git -C $tempPath checkout -B $Branch | Out-Null
+    if ($ExpectedBranchObjectId) {
+      & git -C $tempPath checkout -B $Branch "origin/$Branch" | Out-Null
+    } else {
+      # Approval of an absent branch must not adopt a commit introduced before
+      # clone (or another default branch) as an unreviewed publication parent.
+      $null = & git -C $tempPath rev-parse --verify --quiet HEAD
+      if ($LASTEXITCODE -ne 1) {
+        $bindingError = [InvalidOperationException]::new('Repository was expected to be empty but now has a commit or could not be verified; generate a fresh setup plan before publishing files.')
+        $bindingError.Data['MaesterPublicationBindingChanged'] = $true
+        throw $bindingError
+      }
+      & git -C $tempPath checkout -B $Branch | Out-Null
+    }
     if ($LASTEXITCODE -ne 0) {
       throw "git checkout -B $Branch failed."
+    }
+
+    if ($ExpectedBranchObjectId) {
+      $currentHead = & git -C $tempPath rev-parse HEAD
+      if ($LASTEXITCODE -ne 0 -or [string]$currentHead -cne $ExpectedBranchObjectId) {
+        $bindingError = [InvalidOperationException]::new('Repository branch changed after approval; generate a fresh setup plan before publishing files.')
+        $bindingError.Data['MaesterPublicationBindingChanged'] = $true
+        throw $bindingError
+      }
     }
 
     foreach ($file in $Files) {
@@ -398,12 +314,22 @@ function Push-RepositoryFiles {
         New-Item -Path $targetDir -ItemType Directory -Force | Out-Null
       }
 
-      Set-Content -Path $targetPath -Value $file.Content -Encoding utf8
+      Set-Content -LiteralPath $targetPath -Value $file.Content -Encoding utf8 -NoNewline
     }
 
     & git -C $tempPath add --all | Out-Null
     if ($LASTEXITCODE -ne 0) {
       throw 'git add failed.'
+    }
+
+    # Git filters and line-ending normalization must not change reviewed bytes.
+    # Compare raw file objects with staged blobs without changing Git settings.
+    foreach ($file in $Files) {
+      $targetPath = Join-Path $tempPath $file.Path
+      $rawBlob = [string](& git -C $tempPath hash-object --no-filters -- $targetPath)
+      if ($LASTEXITCODE -ne 0 -or $rawBlob -cnotmatch '^[a-f0-9]{40}$') { throw 'Could not verify the raw publication blob.' }
+      $stagedBlob = [string](& git -C $tempPath rev-parse ":$($file.Path)")
+      if ($LASTEXITCODE -ne 0 -or $stagedBlob -cne $rawBlob) { throw "Git changed reviewed publication bytes for '$($file.Path)'; review repository filter/line-ending settings before retrying." }
     }
 
     $statusOutput = & git -C $tempPath status --porcelain
@@ -417,6 +343,7 @@ function Push-RepositoryFiles {
         Changed    = $false
         Branch     = $Branch
         Repository = $RepositoryUrl
+        CommitId   = [string](& git -C $tempPath rev-parse HEAD)
       }
     }
 
@@ -425,16 +352,54 @@ function Push-RepositoryFiles {
       throw 'git commit failed.'
     }
 
-    & git -C $tempPath -c $header push origin $Branch | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      throw "git push origin $Branch failed."
+    if (-not $OwnershipSession -or -not $PublicationOwnership) { throw 'An ownership journal session and exact publication target are required before publishing.' }
+    $commitId = [string](& git -C $tempPath rev-parse HEAD)
+    if ($LASTEXITCODE -ne 0 -or $commitId -cnotmatch '^[a-f0-9]{40}$') { throw 'The exact publication commit could not be read before push.' }
+    try {
+      $publicationArguments = @{}; foreach ($key in $PublicationOwnership.Keys) { $publicationArguments[$key] = $PublicationOwnership[$key] }
+      $publicationArguments.Session = $OwnershipSession
+      # A new publication may advance only the exact acknowledged terminal commit
+      # of this same owned repository and branch. Prior receipts stay immutable.
+      $publications = @((Get-MaesterOwnershipJournal -Session $OwnershipSession).records | Where-Object {
+        $_.kind -ceq 'AdoRepositoryPublication' -and $_.state -cne 'deleted' -and
+        $_.expected.organizationId -ceq $PublicationOwnership.Expected.organizationId -and
+        $_.expected.projectId -ceq $PublicationOwnership.Expected.projectId -and
+        $_.expected.repositoryId -ceq $PublicationOwnership.Expected.repositoryId -and
+        $_.expected.branch -ceq $PublicationOwnership.Expected.branch
+      })
+      if ($publications.Count) {
+        if (@($publications | Where-Object state -CNE 'applied').Count) { throw 'A prior publication outcome is unresolved; inspect its exact operation before retrying.' }
+        $supersededIds = @($publications | ForEach-Object { if ($_.Contains('supersedesOperationId')) { $_.supersedesOperationId } })
+        $terminal = @($publications | Where-Object { $_.operationId -cnotin $supersededIds })
+        if ($terminal.Count -ne 1 -or $terminal[0].after.commitId -cne $ExpectedBranchObjectId) { throw 'Publication predecessor does not match the exact reviewed branch commit; preserve remote changes and review a fresh plan.' }
+        if (-not $PublicationOwnership.ContainsKey('CoveredByOperationId') -or $terminal[0].coveredByOperationId -cne $PublicationOwnership.CoveredByOperationId) { throw 'Repeated publication requires the same exact owned repository; shared repository restoration is not supported.' }
+        $publicationArguments.SupersedesOperationId = $terminal[0].operationId
+      }
+      $publicationArguments.Key = "$($PublicationOwnership.Key):$commitId"
+      $publicationArguments.Before = @{ commitId = [string]$ExpectedBranchObjectId; files = @($Files | ForEach-Object Path) }
+      $publicationArguments.After = @{ commitId = $commitId; files = @($Files | ForEach-Object Path) }
+      $publicationOperation = Start-MaesterOwnedOperation @publicationArguments
+    } catch {
+      # Ledger and source binding conflicts are never generic Git failures and
+      # must not fall back to untracked manual publication instructions.
+      $_.Exception.Data['MaesterPublicationBindingChanged'] = $true
+      throw
     }
+    # Compare-and-swap the exact reviewed remote ref, including an explicit
+    # absent-ref lease for an initial publication. A concurrent rewind is also
+    # rejected even when an ordinary fast-forward push could have succeeded.
+    & git -C $tempPath -c $header push "--force-with-lease=refs/heads/$Branch`:$ExpectedBranchObjectId" origin "HEAD:refs/heads/$Branch" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      throw "git push origin $Branch failed. Publication outcome remains unresolved in the ownership journal."
+    }
+    Complete-MaesterOwnedOperation -Session $OwnershipSession -OperationId $publicationOperation.operationId -ExactIds @{ repositoryId = $PublicationOwnership.Expected.repositoryId; commitId = $commitId } | Out-Null
 
     return [pscustomobject]@{
       Pushed     = $true
       Changed    = $true
       Branch     = $Branch
       Repository = $RepositoryUrl
+      CommitId   = [string](& git -C $tempPath rev-parse HEAD)
     }
   }
   finally {
@@ -470,26 +435,48 @@ function Remove-DirectoryQuiet {
   }
 }
 
+function Get-AdoSetupCapability {
+  param([Collections.IDictionary]$Values, [string]$Key)
+
+  $saved = $Values[$Key]
+  $ambient = [Environment]::GetEnvironmentVariable($Key)
+  if (($Values.Contains($Key) -and ($saved -isnot [string] -or $saved -cnotin @('true', 'false'))) -or
+      ($ambient -and $ambient -cnotin @('true', 'false'))) {
+    throw "$Key must be true or false as a scalar string."
+  }
+  if ($ambient) { return $ambient -ceq 'true' }
+  return $saved -ceq 'true'
+}
+
+function Get-ReviewedAdoSetupDeploymentValues {
+  $Values = Get-MaesterDeploymentValues -EnvironmentName $EnvironmentName -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -RequireExactJson
+
+  $freshProfile = Resolve-Maester22PermissionProfile $Values['PERMISSION_PROFILE']
+  if (-not [string]::Equals($freshProfile, $PermissionProfile, [StringComparison]::Ordinal) -or
+      ($env:PERMISSION_PROFILE -and -not [string]::Equals($env:PERMISSION_PROFILE, $freshProfile, [StringComparison]::Ordinal))) {
+    throw 'The selected azd permission profile changed after review. Review a fresh setup plan.'
+  }
+  if ((-not $mailSendExplicit -and (Get-AdoSetupCapability $Values 'INCLUDE_MAIL_SEND') -ne [bool]$IncludeMailSend) -or
+      (-not $reportWriteExplicit -and (Get-AdoSetupCapability $Values 'INCLUDE_REPORT_SETTINGS_WRITE') -ne [bool]$IncludeReportSettingsWrite)) {
+    throw 'The selected azd optional permission capabilities changed after review. Review a fresh setup plan.'
+  }
+  return $Values
+}
+
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $projectRoot
 
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-SetupHelpers.psm1') -Force
 Import-Module Az.Accounts -Force
-Import-Module (Join-Path $PSScriptRoot 'PipelineValidation.Core.psm1') -Force
 
-$adopsInstallMessage = "PowerShell module 'ADOPS' is required to configure Azure DevOps. Install now to continue postprovision setup."
-if (-not (Test-ModuleAvailable -ModuleName 'ADOPS' -InstallMessage $adopsInstallMessage)) {
-  throw "PowerShell module 'ADOPS' is required for postprovision setup. Install it with: Install-Module ADOPS -Scope CurrentUser -Force -AllowClobber"
-}
-
-$envLines = @{}
-try {
-  $initialEnvArgs = @('env', 'get-values', '--output', 'json')
-  if ($EnvironmentName) { $initialEnvArgs += @('-e', $EnvironmentName) }
-  $envLines = (& azd @initialEnvArgs 2>$null | ConvertFrom-Json -AsHashtable)
-}
-catch {
-  $envLines = @{}
+$initialEnvArgs = @('env', 'get-values', '--output', 'json')
+if ($EnvironmentName) { $initialEnvArgs += @('-e', $EnvironmentName) }
+$rawValues = & azd @initialEnvArgs 2>$null
+if ($LASTEXITCODE -ne 0) { throw 'Could not read azd environment values for setup.' }
+$envLines = ConvertFrom-MaesterExactJsonObject ($rawValues -join "`n")
+if ($envLines['AZURE_ENV_NAME'] -isnot [string] -or
+    ($EnvironmentName -and -not [string]::Equals($EnvironmentName, $envLines['AZURE_ENV_NAME'], [StringComparison]::Ordinal))) {
+  throw 'Setup could not verify the selected azd environment identity.'
 }
 
 if (-not $SubscriptionId) {
@@ -510,12 +497,12 @@ if (-not $ResourceGroupName) {
     $ResourceGroupName = "rg-$EnvironmentName"
   }
 }
-if (-not $PSBoundParameters.ContainsKey('PermissionProfile')) {
-  $permissionProfileValue = if ($env:PERMISSION_PROFILE) { $env:PERMISSION_PROFILE } else { Get-EnvValue -Lines $envLines -Name 'PERMISSION_PROFILE' }
-  if (-not [string]::IsNullOrWhiteSpace($permissionProfileValue)) {
-    $PermissionProfile = $permissionProfileValue
-  }
+$savedPermissionProfile = Resolve-Maester22PermissionProfile $envLines['PERMISSION_PROFILE']
+if (($PSBoundParameters.ContainsKey('PermissionProfile') -and -not [string]::Equals($PermissionProfile, $savedPermissionProfile, [StringComparison]::Ordinal)) -or
+    ($env:PERMISSION_PROFILE -and -not [string]::Equals($env:PERMISSION_PROFILE, $savedPermissionProfile, [StringComparison]::Ordinal))) {
+  throw 'The requested permission profile differs from the selected azd environment.'
 }
+$PermissionProfile = $savedPermissionProfile
 
 if (-not $PSBoundParameters.ContainsKey('IncludeExchange')) {
   $includeExchangeValue = if ($env:INCLUDE_EXCHANGE) { $env:INCLUDE_EXCHANGE } else { Get-EnvValue -Lines $envLines -Name 'INCLUDE_EXCHANGE' }
@@ -584,7 +571,7 @@ if (-not $PipelineYamlPath) {
 if (-not $DefaultBranch) {
   $DefaultBranch = if ($env:AZDO_DEFAULT_BRANCH) { $env:AZDO_DEFAULT_BRANCH } else { Get-EnvValue -Lines $envLines -Name 'AZDO_DEFAULT_BRANCH' }
 }
-if (-not $ScheduleCron) {
+if (-not $PSBoundParameters.ContainsKey('ScheduleCron')) {
   $ScheduleCron = if ($env:AZDO_SCHEDULE_CRON) { $env:AZDO_SCHEDULE_CRON } else { Get-EnvValue -Lines $envLines -Name 'AZDO_SCHEDULE_CRON' }
 }
 
@@ -598,7 +585,7 @@ if (-not $PSBoundParameters.ContainsKey('PushPipelineFiles')) {
 }
 if (-not $PSBoundParameters.ContainsKey('ValidatePipelineRun')) {
   $validatePipelineRunValue = if ($env:AZDO_VALIDATE_PIPELINE_RUN) { $env:AZDO_VALIDATE_PIPELINE_RUN } else { Get-EnvValue -Lines $envLines -Name 'AZDO_VALIDATE_PIPELINE_RUN' }
-  $ValidatePipelineRun = ConvertTo-BoolOrDefault -Value $validatePipelineRunValue -Default $true
+  $ValidatePipelineRun = ConvertTo-BoolOrDefault -Value $validatePipelineRunValue -Default $false
 }
 if (-not $PSBoundParameters.ContainsKey('FailOnTestFailures')) {
   # Always default to $false; do not persist across deployments since the old default was $true
@@ -618,9 +605,10 @@ if ([string]::IsNullOrWhiteSpace($PipelineYamlPath)) {
 if ([string]::IsNullOrWhiteSpace($DefaultBranch)) {
   $DefaultBranch = 'main'
 }
-if ([string]::IsNullOrWhiteSpace($ScheduleCron)) {
-  $ScheduleCron = '0 0 * * 0'
-}
+# The existing weekly schedule is proposed explicitly in the fresh access
+# plan. Preparation always omits it and never queues the first run.
+if (-not $PSBoundParameters.ContainsKey('ScheduleCron') -and [string]::IsNullOrWhiteSpace($ScheduleCron)) { $ScheduleCron = '0 0 * * 0' }
+$ScheduleCron = $ScheduleCron.Trim()
 
 # Validate fresh ARM metadata before authentication or any target/permission writes.
 if ([string]::IsNullOrWhiteSpace($TenantId)) {
@@ -695,760 +683,116 @@ $targets = Resolve-MaesterDeploymentTargets -EnvironmentValues $deploymentValues
 $storageResource = $targets.StorageAccount
 $webAppResource = $targets.WebApp
 
-Write-Host 'Connecting to Azure DevOps with ADOPS and OAuth token...'
-$devOpsToken = Get-AzureDevOpsAccessToken -TenantId $TenantId
-Connect-ADOPS -Organization $AdoOrganization -OAuthToken $devOpsToken -SkipVerification | Out-Null
-
-$projectInfo = Get-ADOPSProject -Name $AdoProject -Organization $AdoOrganization
-if (-not $projectInfo) {
-  throw "Azure DevOps project '$AdoProject' was not found in organization '$AdoOrganization'."
-}
-
-$projectId = [string](Get-OptionalPropertyValue -InputObject $projectInfo -PropertyNames @('id'))
-if ([string]::IsNullOrWhiteSpace($projectId)) {
-  throw 'Could not determine Azure DevOps project id.'
-}
-
-$adoBase = "https://dev.azure.com/$AdoOrganization/$projectId/_apis"
-$repository = Get-AdoNamedResource -Uri "$adoBase/git/repositories?includeHidden=true&api-version=7.1" -TenantId $TenantId -Name $AdoRepositoryName
-$encodedPipelineName = [Uri]::EscapeDataString($AdoPipelineName)
-$pipeline = Get-AdoNamedResource -Uri "$adoBase/build/definitions?name=$encodedPipelineName&api-version=7.1" -TenantId $TenantId -Name $AdoPipelineName
-$expectedYamlPath = '/' + $PipelineYamlPath.TrimStart('/')
-$expectedBranch = if ($DefaultBranch.StartsWith('refs/heads/')) { $DefaultBranch } else { "refs/heads/$DefaultBranch" }
-if ($pipeline) {
-  if (-not $repository) { throw "Existing pipeline '$AdoPipelineName' cannot target the missing selected repository." }
-  $definition = Get-AdoPipelineDefinition -AdoBase $adoBase -PipelineId $pipeline.id -TenantId $TenantId
-  Assert-MaesterPipelineDefinition -Definition $definition -PipelineId $pipeline.id -PipelineName $AdoPipelineName -ProjectId $projectId -RepositoryId $repository.id -YamlPath $expectedYamlPath -Branch $expectedBranch
-}
-
-Assert-GraphAccess -TenantId $TenantId -Scopes 'Directory.Read.All'
-
-$repositoryCreatedByEnvironment = $false
-if (-not $repository) {
-  if (-not $CreateRepositoryIfMissing) {
-    throw "Azure DevOps repository '$AdoRepositoryName' was not found and CreateRepositoryIfMissing=false."
+# Authentication for Graph setup belongs exclusively to the dedicated public
+# client. Selected runtime capabilities are not approval of any access changes.
+Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-ConsentPlan.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-OwnershipJournal.psm1')
+Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-InfrastructureOwnership.psm1')
+Import-Module (Join-Path $PSScriptRoot 'Maester-AdoBootstrap.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'Maester-SetupConsent.psm1') -Force
+$includeWebApp = $null -ne $webAppResource
+# A manual retry in a fresh shell reads configuration from the already-verified
+# named azd environment, without persisting or broadening any setup authority.
+foreach ($name in @('MAESTER_SETUP_CLIENT_ID','MAESTER_SETUP_ACCOUNT','MAESTER_SETUP_INCLUDE_RUNTIME_BOOTSTRAP','MAIL_RECIPIENT')) {
+  if (-not [Environment]::GetEnvironmentVariable($name) -and $deploymentValues[$name]) {
+    [Environment]::SetEnvironmentVariable($name, [string]$deploymentValues[$name])
   }
-
-  Write-Host "Creating Azure DevOps repository '$AdoRepositoryName'..."
-  $repository = New-ADOPSRepository -Name $AdoRepositoryName -Project $AdoProject -Organization $AdoOrganization
-  $repositoryCreatedByEnvironment = $true
 }
-
-$repositoryName = [string](Get-OptionalPropertyValue -InputObject $repository -PropertyNames @('name'))
-$repositoryProject = Get-OptionalPropertyValue -InputObject $repository -PropertyNames @('project')
-$repositoryProjectId = [string]$repositoryProject.id
-if ($repositoryName -ine $AdoRepositoryName -or $repositoryProjectId -ne $projectId) {
-  throw "Azure DevOps returned a repository outside the selected project and repository name."
+$bootstrapSelection = $env:MAESTER_SETUP_INCLUDE_RUNTIME_BOOTSTRAP
+if ($bootstrapSelection -and $bootstrapSelection -notin @('true','false')) { throw 'MAESTER_SETUP_INCLUDE_RUNTIME_BOOTSTRAP must be true or false.' }
+$mailSendExplicit = $PSBoundParameters.ContainsKey('IncludeMailSend')
+$reportWriteExplicit = $PSBoundParameters.ContainsKey('IncludeReportSettingsWrite')
+if (-not $mailSendExplicit) { $IncludeMailSend = Get-AdoSetupCapability $envLines 'INCLUDE_MAIL_SEND' }
+if (-not $reportWriteExplicit) { $IncludeReportSettingsWrite = Get-AdoSetupCapability $envLines 'INCLUDE_REPORT_SETTINGS_WRITE' }
+if ($ApplyBootstrap) { $Bootstrap = $true }
+if ($ApplyPipeline) { $PreparePipeline = $true }
+if (($Bootstrap -and ($PreparePipeline -or $ApprovedPipelinePlanHash)) -or ($PreparePipeline -and ($Apply -or $ApprovedPlanHash))) { throw 'Runtime bootstrap, pipeline preparation and setup access approval are separate stages.' }
+if ($Bootstrap -and ($Apply -or $ApprovedPlanHash)) { throw 'Bootstrap and setup access approval are separate stages.' }
+if ($AllowGraphContextReplacement -and -not $AllowInteractiveGraphLogin) { throw 'Context replacement requires explicit interactive login and replacement approval.' }
+if ($InteractiveConsent -and -not $AllowInteractiveGraphLogin) {
+  if ($env:CI -eq 'true' -or $env:AZD_NON_INTERACTIVE -eq 'true' -or [Console]::IsInputRedirected) { throw 'Interactive setup is unavailable; use an existing exact session and explicit approved plan hash.' }
+  $answer = Read-Host "Allow normal browser sign-in if needed for setup account '$env:MAESTER_SETUP_ACCOUNT' and tenant '$TenantId'? [y/N]"
+  $AllowInteractiveGraphLogin = $answer -match '^(?i:y|yes)$'
 }
-
-$repositoryId = [string](Get-OptionalPropertyValue -InputObject $repository -PropertyNames @('id'))
-$repositoryRemoteUrl = [string](Get-OptionalPropertyValue -InputObject $repository -PropertyNames @('remoteUrl'))
-$repositoryWebUrl = [string](Get-OptionalPropertyValue -InputObject $repository -PropertyNames @('webUrl'))
-$repositoryUrl = if (-not [string]::IsNullOrWhiteSpace($repositoryRemoteUrl)) { $repositoryRemoteUrl } else { $repositoryWebUrl }
-if ([string]::IsNullOrWhiteSpace($repositoryId)) {
-  throw "Could not determine Azure DevOps repository id for '$AdoRepositoryName'."
+if ($Bootstrap -or $env:MAESTER_SETUP_INCLUDE_RUNTIME_BOOTSTRAP -eq 'true') { $IncludeRuntimeApplicationBootstrap = $true }
+$setupScopes = @(Get-MaesterSetupScopes -IncludeTeams:$IncludeTeams -IncludeWebApp:$includeWebApp)
+if ($IncludeRuntimeApplicationBootstrap) { $setupScopes += 'Application.ReadWrite.All' }
+$setupScopes = @($setupScopes | Sort-Object -Unique)
+Assert-GraphAccess -TenantId $TenantId -ClientId $env:MAESTER_SETUP_CLIENT_ID -ExpectedAccount $env:MAESTER_SETUP_ACCOUNT `
+  -Scopes $setupScopes -AllowInteractive:$AllowInteractiveGraphLogin -AllowContextReplacement:$AllowGraphContextReplacement
+$adoParameters = @{
+  TenantId = $TenantId; SubscriptionId = $SubscriptionId; ResourceGroupName = $ResourceGroupName; EnvironmentName = $EnvironmentName
+  Organization = $AdoOrganization; Project = $AdoProject; RepositoryName = $AdoRepositoryName; ServiceConnectionName = $AdoServiceConnectionName
+  SubscriptionName = $subscriptionName; SetupScopes = $setupScopes; CreateRepositoryIfMissing = $CreateRepositoryIfMissing
 }
-if ([string]::IsNullOrWhiteSpace($repositoryUrl)) {
-  throw "Could not determine clone URL for repository '$AdoRepositoryName'."
+foreach ($binding in @(
+  @('ExpectedServiceConnectionId', 'AZDO_SERVICE_CONNECTION_ID'), @('ExpectedApplicationId', 'AZDO_WORKLOAD_APP_ID'),
+  @('ExpectedApplicationObjectId', 'AZDO_WORKLOAD_APP_OBJECT_ID'), @('ExpectedPrincipalObjectId', 'AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID')
+)) {
+  $value = if ([Environment]::GetEnvironmentVariable($binding[1])) { [Environment]::GetEnvironmentVariable($binding[1]) } else { Get-EnvValue $envLines $binding[1] }
+  if ($value) { $adoParameters[$binding[0]] = $value }
 }
-if (-not $repositoryCreatedByEnvironment -and (Get-EnvValue -Lines $envLines -Name 'AZDO_REPOSITORY_ID') -eq $repositoryId) {
-  $repositoryCreatedByEnvironment = ConvertTo-BoolOrDefault -Value (Get-EnvValue -Lines $envLines -Name 'AZDO_REPOSITORY_CREATED') -Default $false
-}
-
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY' -Value $AdoRepositoryName
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY_ID' -Value $repositoryId
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY_URL' -Value $repositoryUrl
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY_CREATED' -Value $repositoryCreatedByEnvironment.ToString().ToLower()
-
-$serviceConnection = $null
+$ownershipSession = $null
 try {
-  $serviceConnection = Get-ADOPSServiceConnection -Project $AdoProject -Name $AdoServiceConnectionName -Organization $AdoOrganization -IncludeFailed -ErrorAction Stop
-}
-catch {
-  $serviceConnection = $null
-}
-
-$serviceConnectionScope = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName"
-if (-not $serviceConnection) {
-  Write-Host "Creating Azure DevOps service connection '$AdoServiceConnectionName' using workload identity federation..."
-  $serviceConnection = New-ADOPSServiceConnection `
-    -Organization $AdoOrganization `
-    -Project $AdoProject `
-    -ConnectionName $AdoServiceConnectionName `
-    -TenantId $TenantId `
-    -SubscriptionName $subscriptionName `
-    -SubscriptionId $SubscriptionId `
-    -WorkloadIdentityFederation `
-    -CreationMode Manual `
-    -AzureScope $serviceConnectionScope `
-    -Description "Maester federated identity service connection for environment '$EnvironmentName'"
-}
-
-$serviceConnectionId = [string](Get-OptionalPropertyValue -InputObject $serviceConnection -PropertyNames @('id'))
-if ([string]::IsNullOrWhiteSpace($serviceConnectionId)) {
-  throw "Could not determine service connection id for '$AdoServiceConnectionName'."
-}
-
-$serviceConnectionAuthorization = Get-OptionalPropertyValue -InputObject $serviceConnection -PropertyNames @('authorization')
-$serviceConnectionParameters = Get-OptionalPropertyValue -InputObject $serviceConnectionAuthorization -PropertyNames @('parameters')
-$workloadIssuer = [string](Get-OptionalPropertyValue -InputObject $serviceConnectionParameters -PropertyNames @('workloadIdentityFederationIssuer'))
-$workloadSubject = [string](Get-OptionalPropertyValue -InputObject $serviceConnectionParameters -PropertyNames @('workloadIdentityFederationSubject'))
-if ([string]::IsNullOrWhiteSpace($workloadIssuer) -or [string]::IsNullOrWhiteSpace($workloadSubject)) {
-  $parameterKeys = @()
-  if ($serviceConnectionParameters) {
-    $parameterKeys = @($serviceConnectionParameters.PSObject.Properties.Name)
+if ($Bootstrap) {
+  $bootstrapPlan = Get-MaesterAdoBootstrapPlan -Parameters $adoParameters
+  Write-Host ($bootstrapPlan | ConvertTo-Json -Depth 100)
+  if ($InteractiveConsent) { $ApprovedBootstrapPlanHash = Confirm-MaesterConsentPlan -Plan $bootstrapPlan; $ApplyBootstrap = $true }
+  if (-not $ApplyBootstrap) { Write-Host 'Bootstrap plan only. Review the exact operations and use -ApplyBootstrap -ApprovedBootstrapPlanHash.'; return $bootstrapPlan }
+  if ($ApprovedBootstrapPlanHash -cne $bootstrapPlan.planHash) { throw 'Bootstrap inventory changed after review. Approve the fresh exact plan before any writes.' }
+  Assert-MaesterConsentPlanApproval -Plan $bootstrapPlan -ApprovedPlanHash $ApprovedBootstrapPlanHash
+  $null = Get-ReviewedAdoSetupDeploymentValues
+  Register-MaesterExternalSetupStarted -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName | Out-Null
+  $ownershipSession = Open-MaesterOwnershipJournal -ProjectRoot $projectRoot -Binding (Get-MaesterAdoOwnershipBinding -Parameters $adoParameters -Snapshot $bootstrapPlan.details.inventory)
+  # The lifecycle lock must precede fresh environment/target verification and
+  # remain held through all writes and exact readbacks in this invocation.
+  $lockedValues = Get-ReviewedAdoSetupDeploymentValues
+  $null = Resolve-MaesterDeploymentTargets -EnvironmentValues $lockedValues -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -GetResource {
+    param($path); (Invoke-AzRestMethod -Method GET -Path $path).Content | ConvertFrom-Json
   }
-  $availableKeys = if ($parameterKeys.Count -gt 0) { $parameterKeys -join ', ' } else { '<none>' }
-  throw "Service connection '$AdoServiceConnectionName' did not return workload identity issuer/subject values. Available authorization.parameters keys: $availableKeys"
+  $bootstrapResult = Invoke-MaesterAdoBootstrapPlan -Parameters $adoParameters -ApprovedPlanHash $ApprovedBootstrapPlanHash -OwnershipSession $ownershipSession
+  if (@($bootstrapResult.AppliedPlan.details.operations | Where-Object kind -eq 'Repository').Count) {
+    $repositoryCreatedByEnvironment = $true
+    Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_REPOSITORY_CREATED' -Value 'true'
+  }
+  if (@($bootstrapResult.NextPlan.missing).Count -eq 0) {
+    $snapshot = $bootstrapResult.Snapshot
+    foreach ($entry in @(
+      @('AZDO_SERVICE_CONNECTION_ID', $snapshot.endpoint.id), @('AZDO_WORKLOAD_APP_ID', $snapshot.application.appId),
+      @('AZDO_WORKLOAD_APP_OBJECT_ID', $snapshot.application.id), @('AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID', $snapshot.principal.id),
+      @('AZDO_REPOSITORY_ID', $snapshot.repository.id)
+    )) { Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name $entry[0] -Value $entry[1] }
+    Write-Host 'Runtime bootstrap verified. Stop here; review pipeline preparation next, then approve a fresh exact setup access plan.'
+  } else {
+    Write-Host 'This bootstrap stage completed. Newly resolved identities require a fresh -Bootstrap plan and exact approval before further operations.'
+  }
+  return $bootstrapResult
 }
-
-$workloadIdentityDisplayName = "sc-app-maester-$($EnvironmentName.ToLower())"
-$appRegistrationAppId = [string](Get-OptionalPropertyValue -InputObject $serviceConnectionParameters -PropertyNames @('serviceprincipalid', 'servicePrincipalId', 'servicePrincipalID'))
-$aadApplication = $null
-if (-not [string]::IsNullOrWhiteSpace($appRegistrationAppId)) {
-  try {
-    $appByIdResponse = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/applications?`$filter=appId eq '$appRegistrationAppId'&`$select=id,appId,displayName"
-  }
-  catch {
-    throw 'Could not look up the service connection Entra application by its appId.'
-  }
-  $appById = Select-UniqueMaesterApplication -Response $appByIdResponse -DisplayName $appRegistrationAppId
-  if ($appById) {
-    $aadApplication = [pscustomobject]@{
-      Id          = $appById.id
-      AppId       = $appById.appId
-      DisplayName = $appById.displayName
-    }
-  }
+$adoIdentity = Get-MaesterAdoIdentity @adoParameters
+$servicePrincipal = $adoIdentity.principal
+$aadApplication = $adoIdentity.snapshot.application
+$repository = $adoIdentity.snapshot.repository
+$repositoryId = [string]$repository.id
+$repositoryUrl = [string]$repository.remoteUrl
+$serviceConnectionId = [string]$adoIdentity.snapshot.endpoint.id
+$workloadIdentityDisplayName = [string]$aadApplication.displayName
+$repositoryCreatedByEnvironment = ConvertTo-BoolOrDefault -Value (Get-EnvValue $envLines 'AZDO_REPOSITORY_CREATED') -Default $false
+$securityGroupSource = if ($SecurityGroupObjectId) { 'explicit object ID' } else { 'explicit display name' }
+$armHeaders = @{ Authorization = "Bearer $managementToken" }
+if ([string]::IsNullOrWhiteSpace($managementToken)) {
+  $managementToken = ConvertTo-PlainTextToken (Get-AzAccessToken -ResourceUrl 'https://management.azure.com/' -TenantId $TenantId).Token
+  if ([string]::IsNullOrWhiteSpace($managementToken)) { throw 'A target-bound ARM token is required for complete access planning.' }
+  $armHeaders.Authorization = "Bearer $managementToken"
 }
-
-if ($aadApplication -and -not [string]::IsNullOrWhiteSpace($aadApplication.DisplayName) -and $aadApplication.DisplayName -ne $workloadIdentityDisplayName) {
-  Write-Warning "Service connection currently references app '$($aadApplication.DisplayName)' ($($aadApplication.AppId)). Expected '$workloadIdentityDisplayName'. Using environment-specific app registration instead."
-  $aadApplication = $null
+if ($IncludeExchange) {
+  if (-not (Get-Module -ListAvailable -Name ExchangeOnlineManagement)) { throw 'Install the reviewed ExchangeOnlineManagement module before planning Exchange access.' }
+  $orgResponse = Invoke-GraphRestRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/organization?$select=verifiedDomains'
+  $domains = @($orgResponse.value | ForEach-Object { $_.verifiedDomains } | Where-Object { $_.isInitial -eq $true })
+  if ($domains.Count -ne 1) { throw 'Exactly one initial tenant domain is required for Exchange access planning.' }
+  $exoOrganization = $domains[0].name
+  Connect-ExchangeOnlineSilent -Organization $exoOrganization -TenantId $TenantId
 }
 
-if (-not $aadApplication) {
-  try {
-    $displayNameFilterValue = $workloadIdentityDisplayName -replace "'", "''"
-    $existingAppsResponse = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/applications?`$filter=displayName eq '$displayNameFilterValue'&`$select=id,appId,displayName"
-  }
-  catch {
-    throw "Could not look up the Entra application '$workloadIdentityDisplayName' by display name."
-  }
-  $existingApp = Select-UniqueMaesterApplication -Response $existingAppsResponse -DisplayName $workloadIdentityDisplayName
-  if ($existingApp) {
-    $aadApplication = [pscustomobject]@{
-      Id          = $existingApp.id
-      AppId       = $existingApp.appId
-      DisplayName = $existingApp.displayName
-    }
-  }
-}
-
-if (-not $aadApplication) {
-  Write-Host "Creating Entra application registration '$workloadIdentityDisplayName'..."
-  $createAppBody = @{
-    displayName    = $workloadIdentityDisplayName
-    signInAudience = 'AzureADMyOrg'
-  } | ConvertTo-Json -Depth 10
-
-  $createdApp = Invoke-MgGraphRequest -Method POST -Uri 'https://graph.microsoft.com/v1.0/applications' -Body $createAppBody -ContentType 'application/json'
-  $aadApplication = [pscustomobject]@{
-    Id          = $createdApp.id
-    AppId       = $createdApp.appId
-    DisplayName = $createdApp.displayName
-  }
-}
-
-$servicePrincipal = $null
-try {
-  $spResponse = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '$($aadApplication.AppId)'&`$select=id,appId,displayName"
-  $spMatches = @($spResponse.value)
-  if ($spMatches.Count -gt 0) {
-    $existingSp = $spMatches[0]
-    $servicePrincipal = [pscustomobject]@{
-      Id          = $existingSp.id
-      AppId       = $existingSp.appId
-      DisplayName = $existingSp.displayName
-    }
-  }
-}
-catch {
-  $servicePrincipal = $null
-}
-
-if (-not $servicePrincipal) {
-  Write-Host "Creating service principal for appId '$($aadApplication.AppId)'..."
-  $createSpBody = @{ appId = $aadApplication.AppId } | ConvertTo-Json -Depth 10
-  $createdSp = Invoke-MgGraphRequest -Method POST -Uri 'https://graph.microsoft.com/v1.0/servicePrincipals' -Body $createSpBody -ContentType 'application/json'
-  $servicePrincipal = [pscustomobject]@{
-    Id          = $createdSp.id
-    AppId       = $createdSp.appId
-    DisplayName = $createdSp.displayName
-  }
-}
-
-$federatedCredentials = @()
-try {
-  $federatedResponse = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/applications/$($aadApplication.Id)/federatedIdentityCredentials?`$select=id,name,issuer,subject"
-  $federatedCredentials = @($federatedResponse.value)
-}
-catch {
-  $federatedCredentials = @()
-}
-
-$matchingFederatedCredential = @($federatedCredentials | Where-Object { $_.issuer -eq $workloadIssuer -and $_.subject -eq $workloadSubject }) | Select-Object -First 1
-if (-not $matchingFederatedCredential) {
-  Write-Host 'Creating Entra federated credential for Azure DevOps service connection...'
-  $federatedCredentialName = "ado-$($EnvironmentName.ToLower())"
-  $federatedCredentialBody = @{
-    name        = $federatedCredentialName
-    issuer      = $workloadIssuer
-    subject     = $workloadSubject
-    audiences   = @('api://AzureADTokenExchange')
-    description = "Azure DevOps federation for '$AdoOrganization/$AdoProject'"
-  } | ConvertTo-Json -Depth 10
-
-  $null = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/applications/$($aadApplication.Id)/federatedIdentityCredentials" -Body $federatedCredentialBody -ContentType 'application/json'
-}
-Write-Host 'Finalizing Azure DevOps service connection with Entra app details...'
-$serviceConnection = Set-ADOPSServiceConnection `
-  -Organization $AdoOrganization `
-  -Project $AdoProject `
-  -ServiceEndpointId $serviceConnectionId `
-  -ConnectionName $AdoServiceConnectionName `
-  -TenantId $TenantId `
-  -SubscriptionName $subscriptionName `
-  -SubscriptionId $SubscriptionId `
-  -ServicePrincipalId $aadApplication.AppId `
-  -WorkloadIdentityFederationIssuer $workloadIssuer `
-  -WorkloadIdentityFederationSubject $workloadSubject `
-  -Description "Maester federated identity service connection for environment '$EnvironmentName'"
-
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_NAME' -Value $AdoServiceConnectionName
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_ID' -Value $serviceConnectionId
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_APP_ID' -Value $aadApplication.AppId
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_APP_OBJECT_ID' -Value $aadApplication.Id
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_SERVICE_PRINCIPAL_OBJECT_ID' -Value $servicePrincipal.Id
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_WORKLOAD_IDENTITY_DISPLAY_NAME' -Value $workloadIdentityDisplayName
-
-# ──────────────────────────────────────────────
-# Storage Blob Data Reader for signed-in user
-# ──────────────────────────────────────────────
-
-$storageBlobDataReaderRoleId = "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/roleDefinitions/2a2b9908-6ea1-4ae2-8e65-a410df84e7d1"
-
-$signedInUser = $null
-try {
-  $signedInUser = Invoke-GraphRestRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/me?$select=id,userPrincipalName,displayName' -TenantId $TenantId
-}
-catch {
-  Write-Warning ("Could not resolve signed-in user from Azure CLI for Storage Blob Data Reader assignment. Error: {0}" -f $_.Exception.Message)
-}
-
-if ($signedInUser -and $signedInUser.id) {
-  $existingReaderAssignmentsPath = "$($storageResource.id)/providers/Microsoft.Authorization/roleAssignments?`$filter=atScope()&api-version=2022-04-01"
-  $existingReaderAssignmentsResponse = Invoke-AzRestMethod -Method GET -Path $existingReaderAssignmentsPath
-  $existingReaderAssignments = ($existingReaderAssignmentsResponse.Content | ConvertFrom-Json).value
-  $existingReaderAssignment = @($existingReaderAssignments | Where-Object {
-      $_.properties.principalId -eq $signedInUser.id -and $_.properties.roleDefinitionId -eq $storageBlobDataReaderRoleId
-    }) | Select-Object -First 1
-
-  $userLabel = if ($signedInUser.userPrincipalName) { $signedInUser.userPrincipalName } else { $signedInUser.id }
-  if (-not $existingReaderAssignment) {
-    $readerAssignmentName = [guid]::NewGuid().ToString()
-    $readerAssignmentPath = "$($storageResource.id)/providers/Microsoft.Authorization/roleAssignments/${readerAssignmentName}?api-version=2022-04-01"
-    $readerAssignmentBody = @{
-      properties = @{
-        roleDefinitionId = $storageBlobDataReaderRoleId
-        principalId      = $signedInUser.id
-        principalType    = 'User'
-      }
-    } | ConvertTo-Json -Depth 10
-
-    Invoke-AzRestMethod -Method PUT -Path $readerAssignmentPath -Payload $readerAssignmentBody | Out-Null
-    Write-Host "Granted Storage Blob Data Reader on '$($storageResource.name)' to signed-in user '$userLabel'."
-  }
-  else {
-    Write-Host "Storage Blob Data Reader on '$($storageResource.name)' is already assigned to '$userLabel'."
-  }
-}
-else {
-  Write-Warning 'Signed-in user object id was not available. Storage Blob Data Reader assignment for user was skipped.'
-}
-
-$baseRoleAssignmentIds = @()
-
-$resourceGroupScope = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName"
-$readerRoleId = Test-AzureRoleAssignment -Scope $resourceGroupScope -PrincipalObjectId $servicePrincipal.Id -RoleDefinitionGuid 'acdd72a7-3385-48ef-bd42-f606fba81ae7' -SubscriptionId $SubscriptionId
-if ($readerRoleId) {
-  $baseRoleAssignmentIds += $readerRoleId
-  Write-Host "Assigned Reader on resource group '$ResourceGroupName' to workload identity."
-}
-
-$storageBlobContributorRoleId = Test-AzureRoleAssignment -Scope $storageResource.id -PrincipalObjectId $servicePrincipal.Id -RoleDefinitionGuid 'ba92f5b4-2d11-453d-a403-e96b0029c9fe' -SubscriptionId $SubscriptionId
-if ($storageBlobContributorRoleId) {
-  $baseRoleAssignmentIds += $storageBlobContributorRoleId
-  Write-Host "Assigned Storage Blob Data Contributor on '$($storageResource.name)' to workload identity."
-}
-
-if ($webAppResource) {
-  $websiteContributorRoleId = Test-AzureRoleAssignment -Scope $webAppResource.id -PrincipalObjectId $servicePrincipal.Id -RoleDefinitionGuid 'de139f84-1756-47ae-9be6-808fbbe84772' -SubscriptionId $SubscriptionId
-  if ($websiteContributorRoleId) {
-    $baseRoleAssignmentIds += $websiteContributorRoleId
-    Write-Host "Assigned Website Contributor on '$($webAppResource.name)' to workload identity."
-  }
-}
-
-Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'AZDO_BASE_ROLE_ASSIGNMENT_IDS' -Values @($baseRoleAssignmentIds)
-
-Write-Host 'Granting Microsoft Graph permissions for Maester...'
-$mailRecipientForGraph = if ($env:MAIL_RECIPIENT) { $env:MAIL_RECIPIENT.Trim() } else { '' }
-$includeMailSend = -not [string]::IsNullOrWhiteSpace($mailRecipientForGraph)
-& (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Grant-MaesterGraphPermissions.ps1') `
-  -TenantId $TenantId `
-  -PrincipalObjectId $servicePrincipal.Id `
-  -PermissionProfile $PermissionProfile `
-  -IncludeMailSend $includeMailSend
-
-$exchangeSetupStatus = if ($IncludeExchange) { 'pending' } else { 'disabled' }
-$teamsSetupStatus = if ($IncludeTeams) { 'pending' } else { 'disabled' }
-$azureSetupStatus = if ($IncludeAzure) { 'pending' } else { 'disabled' }
-
-$exoAppRoleAssignmentIds = @()
-$teamsRoleAssignmentIds = @()
-$azureRoleAssignmentIds = @()
-$exoServicePrincipalDisplayName = $null
-
-if ($IncludeExchange -or $IncludeTeams) {
-  try {
-    $scopes = @(
-      'Application.Read.All',
-      'AppRoleAssignment.ReadWrite.All',
-      'Directory.Read.All',
-      'Directory.AccessAsUser.All',
-      'RoleManagement.ReadWrite.Directory'
-    )
-    Assert-GraphAccess -TenantId $TenantId -Scopes $scopes
-  }
-  catch {
-    $action = Resolve-StepFailureAction -StepName 'Microsoft Graph connection for advanced setup' -Message $_.Exception.Message
-    if ($action -eq 'Stop') {
-      throw
-    }
-    $exchangeSetupStatus = if ($IncludeExchange) { 'skipped' } else { $exchangeSetupStatus }
-    $teamsSetupStatus = if ($IncludeTeams) { 'skipped' } else { $teamsSetupStatus }
-  }
-}
-if ($IncludeExchange -and $exchangeSetupStatus -eq 'pending') {
-  $exchangeAppRoleOk = $false
-  $exchangeRbacOk = $false
-
-  try {
-    $exchangeResourceAppId = '00000002-0000-0ff1-ce00-000000000000'
-    $exchangeManageAsAppRoleId = [Guid]'dc50a0fb-09a3-484d-be87-e023b12c6440'
-
-    $newAssignmentId = Grant-ServicePrincipalAppRoleAssignment -PrincipalObjectId $servicePrincipal.Id -ResourceAppId $exchangeResourceAppId -AppRoleId $exchangeManageAsAppRoleId
-    if ($newAssignmentId) {
-      $exoAppRoleAssignmentIds += $newAssignmentId
-      Write-Host 'Assigned Exchange.ManageAsApp to the Azure DevOps workload identity.'
-    }
-    else {
-      Write-Host 'Exchange.ManageAsApp is already assigned to the Azure DevOps workload identity.'
-    }
-    $exchangeAppRoleOk = $true
-  }
-  catch {
-    $action = Resolve-StepFailureAction -StepName 'Exchange app role assignment (Exchange.ManageAsApp)' -Message $_.Exception.Message
-    if ($action -eq 'Stop') {
-      throw
-    }
-  }
-
-  try {
-    $exoServicePrincipalDisplayName = $servicePrincipal.DisplayName
-    $installMsg = "Exchange Online PowerShell is required to grant the workload identity the Exchange RBAC role 'View-Only Configuration'."
-    if (-not (Test-ModuleAvailable -ModuleName 'ExchangeOnlineManagement' -InstallMessage $installMsg)) {
-      throw 'ExchangeOnlineManagement module is not available. Install it and rerun setup with -IncludeExchange.'
-    }
-
-    $exoOrganization = $null
-    try {
-      $orgResponse = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/organization?$select=verifiedDomains'
-      if ($orgResponse.value -and $orgResponse.value.Count -gt 0) {
-        $initialDomain = @($orgResponse.value[0].verifiedDomains | Where-Object { $_.isInitial -eq $true }) | Select-Object -First 1
-        if ($initialDomain) {
-          $exoOrganization = $initialDomain.name
-        }
-      }
-    }
-    catch {
-      Write-Verbose "Could not resolve tenant initial domain: $($_.Exception.Message)"
-    }
-
-    Connect-ExchangeOnlineSilent -Organization $exoOrganization -TenantId $TenantId
-
-    $existingExchangeSp = $null
-    foreach ($identityValue in @($servicePrincipal.DisplayName, $servicePrincipal.AppId, $servicePrincipal.Id)) {
-      if ([string]::IsNullOrWhiteSpace([string]$identityValue)) {
-        continue
-      }
-
-      try {
-        $candidate = Get-ServicePrincipal -Identity $identityValue -ErrorAction SilentlyContinue
-        $existingExchangeSp = @($candidate) | Select-Object -First 1
-      }
-      catch {
-        $existingExchangeSp = $null
-      }
-
-      if ($existingExchangeSp) {
-        break
-      }
-    }
-
-    if ($existingExchangeSp -and -not [string]::IsNullOrWhiteSpace([string]$existingExchangeSp.DisplayName)) {
-      $exoServicePrincipalDisplayName = [string]$existingExchangeSp.DisplayName
-      Write-Host "Exchange service principal already exists as '$exoServicePrincipalDisplayName'."
-    }
-
-    try {
-      if (-not $existingExchangeSp) {
-        New-ServicePrincipal -AppId $servicePrincipal.AppId -ObjectId $servicePrincipal.Id -DisplayName $servicePrincipal.DisplayName | Out-Null
-        Write-Host "Created/linked Exchange service principal for '$($servicePrincipal.DisplayName)'."
-      }
-    }
-    catch {
-      $message = $_.Exception.Message
-      if ($message -match 'already exists' -or $message -match 'already used') {
-        Write-Host "Exchange service principal mapping already exists for '$($servicePrincipal.DisplayName)'."
-      }
-      else {
-        throw
-      }
-    }
-
-    try {
-      $roleAssignment = New-ManagementRoleAssignment -Role 'View-Only Configuration' -App $exoServicePrincipalDisplayName -ErrorAction Stop
-      if ($roleAssignment -and $roleAssignment.Identity) {
-        Write-Host "Assigned Exchange RBAC role 'View-Only Configuration' to '$exoServicePrincipalDisplayName'."
-      }
-      else {
-        Write-Host "Ensured Exchange RBAC role 'View-Only Configuration' is assigned to '$exoServicePrincipalDisplayName'."
-      }
-      $exchangeRbacOk = $true
-    }
-    catch {
-      $message = $_.Exception.Message
-      if ($message -match 'already exists') {
-        Write-Host "Exchange RBAC role 'View-Only Configuration' is already assigned to '$exoServicePrincipalDisplayName'."
-        $exchangeRbacOk = $true
-      }
-      else {
-        throw
-      }
-    }
-  }
-  catch {
-    $action = Resolve-StepFailureAction -StepName 'Exchange RBAC assignment (View-Only Configuration)' -Message $_.Exception.Message
-    if ($action -eq 'Stop') {
-      throw
-    }
-  }
-
-  if ($exchangeAppRoleOk -and $exchangeRbacOk) {
-    $exchangeSetupStatus = 'configured'
-  }
-  else {
-    $exchangeSetupStatus = 'skipped'
-  }
-}
-
-if ($IncludeTeams -and $teamsSetupStatus -eq 'pending') {
-  try {
-    $teamsRoleCandidates = @(
-      'Teams Reader',
-      'Teams Administrator'
-    )
-
-    $teamsRoleConfigured = $false
-    $selectedTeamsRole = $null
-    $lastTeamsRoleError = $null
-    foreach ($candidateRole in $teamsRoleCandidates) {
-      try {
-        $newTeamsRoleAssignmentId = Test-DirectoryRoleAssignment -PrincipalObjectId $servicePrincipal.Id -RoleDisplayName $candidateRole
-        if ($newTeamsRoleAssignmentId) {
-          $teamsRoleAssignmentIds += $newTeamsRoleAssignmentId
-          Write-Host "Assigned Entra directory role '$candidateRole' to the Azure DevOps workload identity."
-        }
-        else {
-          Write-Host "Entra directory role '$candidateRole' is already assigned to the Azure DevOps workload identity."
-        }
-
-        $selectedTeamsRole = $candidateRole
-        $teamsRoleConfigured = $true
-        break
-      }
-      catch {
-        $lastTeamsRoleError = $_
-        Write-Warning ("Teams role assignment attempt failed for role '{0}': {1}" -f $candidateRole, $_.Exception.Message)
-      }
-    }
-
-    if (-not $teamsRoleConfigured) {
-      if ($lastTeamsRoleError) {
-        throw $lastTeamsRoleError
-      }
-      throw 'Unable to assign a Teams directory role to the Azure DevOps workload identity.'
-    }
-
-    if ($selectedTeamsRole) {
-      Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'TEAMS_DIRECTORY_ROLE' -Value $selectedTeamsRole
-    }
-
-    $teamsSetupStatus = 'configured'
-  }
-  catch {
-    $action = Resolve-StepFailureAction -StepName 'Teams directory role assignment' -Message $_.Exception.Message
-    if ($action -eq 'Stop') {
-      throw
-    }
-    $teamsSetupStatus = 'skipped'
-  }
-}
-
-if ($IncludeAzure -and $azureSetupStatus -eq 'pending') {
-  $succeededScopes = 0
-  foreach ($scope in @($AzureScopes)) {
-    if ([string]::IsNullOrWhiteSpace($scope)) {
-      continue
-    }
-
-    try {
-      $newAzureAssignmentId = Test-AzureReaderRoleAssignment -Scope $scope -PrincipalObjectId $servicePrincipal.Id -SubscriptionId $SubscriptionId
-      if ($newAzureAssignmentId) {
-        $azureRoleAssignmentIds += $newAzureAssignmentId
-        Write-Host "Granted Azure RBAC Reader to Azure DevOps workload identity at scope: $scope"
-      }
-      else {
-        Write-Host "Azure RBAC Reader already exists or was already satisfied at scope: $scope"
-      }
-      $succeededScopes++
-    }
-    catch {
-      $action = Resolve-StepFailureAction -StepName "Azure RBAC Reader assignment at scope $scope" -Message $_.Exception.Message
-      if ($action -eq 'Stop') {
-        throw
-      }
-      continue
-    }
-  }
-
-  $azureSetupStatus = if ($succeededScopes -gt 0) { 'configured' } else { 'skipped' }
-}
-
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'SETUP_EXCHANGE_STATUS' -Value $exchangeSetupStatus
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'SETUP_TEAMS_STATUS' -Value $teamsSetupStatus
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'SETUP_AZURE_STATUS' -Value $azureSetupStatus
-Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'EXO_APPROLE_ASSIGNMENT_IDS' -Values @($exoAppRoleAssignmentIds)
-Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'TEAMS_READER_ROLE_ASSIGNMENT_IDS' -Values @($teamsRoleAssignmentIds)
-Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name 'AZURE_ROLE_ASSIGNMENT_IDS' -Values @($azureRoleAssignmentIds)
-if ($exoServicePrincipalDisplayName) {
-  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'EXO_SERVICE_PRINCIPAL_DISPLAY_NAME' -Value $exoServicePrincipalDisplayName
-}
-$includeWebApp = [bool]$webAppResource
-if ($includeWebApp) {
-  $securityGroupSource = 'parameter'
-  if (-not $PSBoundParameters.ContainsKey('SecurityGroupObjectId') -and -not $PSBoundParameters.ContainsKey('SecurityGroupDisplayName')) {
-    if ($env:SECURITY_GROUP_OBJECT_ID -or $env:EASY_AUTH_SECURITY_GROUP_OBJECT_ID) {
-      $securityGroupSource = 'environment'
-    }
-  }
-
-  if (-not $SecurityGroupObjectId -and -not [string]::IsNullOrWhiteSpace($SecurityGroupDisplayName)) {
-    Assert-GraphAccess -TenantId $TenantId -Scopes 'Group.Read.All','Directory.Read.All'
-
-    $escapedDisplayName = [System.Uri]::EscapeDataString("'$SecurityGroupDisplayName'")
-    $groupsResponse = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/groups?`$filter=displayName eq $escapedDisplayName&`$select=id,displayName,description&`$top=25"
-    $groupMatches = @($groupsResponse.value)
-
-    if ($groupMatches.Count -eq 0) {
-      throw "No Entra security groups found with display name '$SecurityGroupDisplayName'."
-    }
-
-    if ($groupMatches.Count -eq 1) {
-      $SecurityGroupObjectId = $groupMatches[0].id
-      Write-Host "Resolved security group '$SecurityGroupDisplayName' to object ID '$SecurityGroupObjectId'."
-    }
-    else {
-      throw "Multiple Entra security groups matched '$SecurityGroupDisplayName'. Provide SecurityGroupObjectId to avoid ambiguity."
-    }
-  }
-
-  if (-not $SecurityGroupObjectId) {
-    throw 'SecurityGroupObjectId is required to configure Easy Auth when includeWebApp=true. Provide -SecurityGroupObjectId, set SECURITY_GROUP_OBJECT_ID, or set EASY_AUTH_SECURITY_GROUP_OBJECT_ID.'
-  }
-
-  Assert-GraphAccess -TenantId $TenantId -Scopes 'Application.ReadWrite.All','Directory.Read.All','DelegatedPermissionGrant.ReadWrite.All'
-
-  $webAppName = $webAppResource.name
-  $webAppHostName = $null
-
-  $webAppProperties = Get-OptionalPropertyValue -InputObject $webAppResource -PropertyNames @('properties')
-  if ($webAppProperties) {
-    $webAppHostName = [string](Get-OptionalPropertyValue -InputObject $webAppProperties -PropertyNames @('defaultHostName'))
-  }
-
-  if ([string]::IsNullOrWhiteSpace($webAppHostName)) {
-    $webAppDetailPath = "$($webAppResource.id)?api-version=2023-12-01"
-    $webAppDetailResponse = Invoke-AzRestMethod -Method GET -Path $webAppDetailPath
-    if ($webAppDetailResponse.StatusCode -in @(200, 201) -and -not [string]::IsNullOrWhiteSpace($webAppDetailResponse.Content)) {
-      $webAppDetail = $webAppDetailResponse.Content | ConvertFrom-Json
-      if ($webAppDetail -and $webAppDetail.properties -and $webAppDetail.properties.defaultHostName) {
-        $webAppHostName = [string]$webAppDetail.properties.defaultHostName
-      }
-    }
-  }
-
-  if ([string]::IsNullOrWhiteSpace($webAppHostName)) {
-    throw "Could not determine default host name for Web App '$webAppName'."
-  }
-
-  $redirectUri = "https://$webAppHostName/.auth/login/aad/callback"
-  $easyAuthDisplayName = "maester-easyauth-$webAppName"
-
-  $encodedDisplayName = [System.Uri]::EscapeDataString("'$easyAuthDisplayName'")
-  $existingAppResponse = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/applications?`$filter=displayName eq $encodedDisplayName"
-  $desiredRedirectUris = @($redirectUri)
-  $aadApp = if ($existingAppResponse.value -and $existingAppResponse.value.Count -gt 0) {
-    $existingApp = $existingAppResponse.value[0]
-
-    $existingRedirectUris = @()
-    if ($existingApp.web -and $existingApp.web.redirectUris) {
-      $existingRedirectUris = @($existingApp.web.redirectUris)
-    }
-
-    $mergedRedirectUris = @($existingRedirectUris + $desiredRedirectUris | Sort-Object -Unique)
-    $updateAppBody = @{
-      groupMembershipClaims = 'SecurityGroup'
-      web = @{
-        redirectUris = $mergedRedirectUris
-        implicitGrantSettings = @{
-          enableIdTokenIssuance = $true
-          enableAccessTokenIssuance = $false
-        }
-      }
-    } | ConvertTo-Json -Depth 10
-
-    Invoke-MgGraphRequest -Method PATCH -Uri "https://graph.microsoft.com/v1.0/applications/$($existingApp.id)" -Body $updateAppBody -ContentType 'application/json' | Out-Null
-    Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/applications/$($existingApp.id)?`$select=id,appId,displayName,groupMembershipClaims,web"
-  }
-  else {
-    $createAppBody = @{
-      displayName = $easyAuthDisplayName
-      signInAudience = 'AzureADMyOrg'
-      groupMembershipClaims = 'SecurityGroup'
-      web = @{
-        redirectUris = $desiredRedirectUris
-        implicitGrantSettings = @{
-          enableIdTokenIssuance = $true
-          enableAccessTokenIssuance = $false
-        }
-      }
-    } | ConvertTo-Json -Depth 10
-    Invoke-MgGraphRequest -Method POST -Uri 'https://graph.microsoft.com/v1.0/applications' -Body $createAppBody -ContentType 'application/json'
-  }
-
-  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'EASY_AUTH_ENTRA_APP_OBJECT_ID' -Value $aadApp.id
-  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'EASY_AUTH_ENTRA_APP_CLIENT_ID' -Value $aadApp.appId
-  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'EASY_AUTH_ENTRA_APP_DISPLAY_NAME' -Value $aadApp.displayName
-
-  $servicePrincipalResponse = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '$($aadApp.appId)'"
-  $easyAuthServicePrincipal = $null
-  if (-not $servicePrincipalResponse.value -or $servicePrincipalResponse.value.Count -eq 0) {
-    $spBody = @{ appId = $aadApp.appId } | ConvertTo-Json
-    $easyAuthServicePrincipal = Invoke-MgGraphRequest -Method POST -Uri 'https://graph.microsoft.com/v1.0/servicePrincipals' -Body $spBody -ContentType 'application/json'
-  }
-  else {
-    $easyAuthServicePrincipal = $servicePrincipalResponse.value[0]
-  }
-
-  $graphSpResponse = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'&`$select=id"
-  if (-not $graphSpResponse.value -or $graphSpResponse.value.Count -eq 0) {
-    throw 'Microsoft Graph service principal was not found while configuring Easy Auth admin consent.'
-  }
-
-  $graphSpId = $graphSpResponse.value[0].id
-  $consentScope = 'openid profile email User.Read'
-  $existingGrantResponse = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?`$filter=clientId eq '$($easyAuthServicePrincipal.id)' and resourceId eq '$graphSpId' and consentType eq 'AllPrincipals'"
-  if ($existingGrantResponse.value -and $existingGrantResponse.value.Count -gt 0) {
-    $existingGrant = $existingGrantResponse.value[0]
-    $currentScopes = @()
-    if ($existingGrant.scope) {
-      $currentScopes = @($existingGrant.scope -split '\s+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    }
-
-    $requiredScopes = @($consentScope -split '\s+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    $mergedScopes = @($currentScopes + $requiredScopes | Sort-Object -Unique)
-    $mergedScopeString = $mergedScopes -join ' '
-
-    if ($mergedScopeString -ne $existingGrant.scope) {
-      $patchGrantBody = @{ scope = $mergedScopeString } | ConvertTo-Json
-      Invoke-MgGraphRequest -Method PATCH -Uri "https://graph.microsoft.com/v1.0/oauth2PermissionGrants/$($existingGrant.id)" -Body $patchGrantBody -ContentType 'application/json' | Out-Null
-    }
-  }
-  else {
-    $grantBody = @{
-      clientId = $easyAuthServicePrincipal.id
-      consentType = 'AllPrincipals'
-      resourceId = $graphSpId
-      scope = $consentScope
-    } | ConvertTo-Json
-
-    Invoke-MgGraphRequest -Method POST -Uri 'https://graph.microsoft.com/v1.0/oauth2PermissionGrants' -Body $grantBody -ContentType 'application/json' | Out-Null
-  }
-
-  $authPayload = @{
-    properties = @{
-      platform = @{
-        enabled = $true
-      }
-      globalValidation = @{
-        requireAuthentication = $true
-        unauthenticatedClientAction = 'RedirectToLoginPage'
-      }
-      httpSettings = @{
-        requireHttps = $true
-      }
-      identityProviders = @{
-        azureActiveDirectory = @{
-          enabled = $true
-          registration = @{
-            clientId = $aadApp.appId
-            openIdIssuer = "https://login.microsoftonline.com/$TenantId/v2.0"
-          }
-          validation = @{
-            allowedAudiences = @("https://$webAppHostName")
-            defaultAuthorizationPolicy = @{
-              allowedPrincipals = @{
-                groups = @($SecurityGroupObjectId)
-              }
-            }
-          }
-        }
-      }
-      login = @{
-        routes = @{}
-      }
-    }
-  } | ConvertTo-Json -Depth 15
-
-  $authPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Web/sites/$webAppName/config/authsettingsV2?api-version=2023-12-01"
-  Invoke-AzRestMethod -Method PUT -Path $authPath -Payload $authPayload | Out-Null
-
-  Write-Host "Configured Easy Auth for Web App '$webAppName'."
-  Write-Host "Easy Auth security group: $SecurityGroupObjectId (source: $securityGroupSource)"
-}
 $pipelineTemplatePath = Join-Path -Path $projectRoot -ChildPath 'pipelines/template-maester.yml'
 if (-not (Test-Path -Path $pipelineTemplatePath)) {
   throw "Pipeline template was not found: $pipelineTemplatePath"
@@ -1488,7 +832,14 @@ $replacementMap = @{
   '__FAIL_ON_TEST_FAILURES__' = $FailOnTestFailures.ToString().ToLower()
 }
 
-$renderedPipeline = $templateContent
+foreach ($value in $replacementMap.Values) {
+  if ([string]$value -match '[\r\n\x22\x27\x60$]') { throw 'Pipeline settings must be literal single-line values without quotes, backticks or dollar-sign expansions.' }
+}
+$scheduledTemplateContent = $templateContent
+# Only the preparation publication omits the complete schedule block. CI and
+# PR triggers are already disabled by the production template.
+$inertTemplateContent = [regex]::Replace($templateContent, '(?ms)^schedules:\r?\n.*?(?=^pool:)', '')
+$renderedPipeline = if ($PreparePipeline -or -not $ScheduleCron) { $inertTemplateContent } else { $scheduledTemplateContent }
 foreach ($key in $replacementMap.Keys) {
   $renderedPipeline = $renderedPipeline.Replace($key, [string]$replacementMap[$key])
 }
@@ -1528,6 +879,146 @@ $pipelineFiles = @(
   }
 )
 
+# Local file evidence is included only for an approved publication stage.
+# Access-only plans bind the immutable remote commit instead.
+$fileEvidence = @($pipelineFiles | ForEach-Object {
+  [ordered]@{ path = $_.Path; sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_.Content))).ToLowerInvariant() }
+})
+$pipelineConfiguration = @{
+  repositoryId = $repositoryId; repositoryUrl = $repositoryUrl; pipelineName = $AdoPipelineName
+  yamlPath = $pipelineRepoPath; branch = $DefaultBranch; schedule = $(if ($PushPipelineFiles) { $ScheduleCron } else { '' })
+  scheduleAction = $(if (-not $PushPipelineFiles) { 'PreserveRemote' } elseif ($ScheduleCron) { 'PublishSchedule' } else { 'PublishWithoutSchedule' })
+  pushFiles = $PushPipelineFiles; validateRun = $ValidatePipelineRun; files = @(if ($PushPipelineFiles) { $fileEvidence })
+}
+$initialPipelineInventory = Get-MaesterAdoPipelineInventory -Identity $adoIdentity -Configuration $pipelineConfiguration -Parameters $adoParameters
+if ($PreparePipeline -or -not $initialPipelineInventory.pipeline) {
+  if ($Apply -or $ApprovedPlanHash) { throw 'Pipeline preparation and setup access are separate stages. Review -PreparePipeline, apply its exact hash with -ApplyPipeline -ApprovedPipelinePlanHash, then generate a fresh access plan.' }
+  # A fresh definition can only be prepared from these inert runtime files.
+  $inertPipeline = $inertTemplateContent
+  foreach ($key in $replacementMap.Keys) { $inertPipeline = $inertPipeline.Replace($key, [string]$replacementMap[$key]) }
+  if ($inertPipeline -match '(?m)^\s*schedules\s*:' -or
+      [regex]::Matches($inertPipeline, '(?m)^trigger:').Count -ne 1 -or $inertPipeline -cnotmatch '(?m)^trigger:\s*none\s*$' -or
+      [regex]::Matches($inertPipeline, '(?m)^pr:').Count -ne 1 -or $inertPipeline -cnotmatch '(?m)^pr:\s*none\s*$') {
+    throw 'Pipeline preparation requires a verified schedule-free template with CI and PR triggers disabled.'
+  }
+  $pipelineFiles[0].Content = $inertPipeline
+  $preparationConfiguration = @{} + $pipelineConfiguration
+  $preparationConfiguration.pushFiles = $PushPipelineFiles
+  $preparationConfiguration.validateRun = $false
+  $preparationConfiguration.schedule = ''
+  $preparationConfiguration.scheduleAction = 'PrepareWithoutSchedule'
+  $preparationConfiguration.requestedSchedule = $ScheduleCron
+  $preparationConfiguration.files = @($pipelineFiles | ForEach-Object {
+    [ordered]@{ path = $_.Path; sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($_.Content))).ToLowerInvariant() }
+  })
+  $preparationPlan = Get-MaesterAdoPipelinePreparationPlan -Identity $adoIdentity -Configuration $preparationConfiguration -Parameters $adoParameters
+  Write-Host ($preparationPlan | ConvertTo-Json -Depth 100)
+  if ($InteractiveConsent) { $ApprovedPipelinePlanHash = Confirm-MaesterConsentPlan -Plan $preparationPlan; $ApplyPipeline = $true }
+  if (-not $ApplyPipeline) { Write-Host 'Pipeline preparation plan only. Review and use -ApplyPipeline -ApprovedPipelinePlanHash. No access grants or run are included.'; return $preparationPlan }
+  if ($ApprovedPipelinePlanHash -cne $preparationPlan.planHash) { throw 'Pipeline preparation changed after review. Approve the fresh exact plan before any writes.' }
+  Assert-MaesterConsentPlanApproval -Plan $preparationPlan -ApprovedPlanHash $ApprovedPipelinePlanHash
+  $null = Get-ReviewedAdoSetupDeploymentValues
+  Register-MaesterExternalSetupStarted -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName | Out-Null
+  $ownershipSession = Open-MaesterOwnershipJournal -ProjectRoot $projectRoot -Binding (Get-MaesterAdoOwnershipBinding -Parameters $adoParameters -Snapshot $adoIdentity.snapshot)
+  Assert-MaesterOwnershipApplyReady -Session $ownershipSession
+  $lockedValues = Get-ReviewedAdoSetupDeploymentValues
+  $null = Resolve-MaesterDeploymentTargets -EnvironmentValues $lockedValues -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -GetResource {
+    param($path); (Invoke-AzRestMethod -Method GET -Path $path).Content | ConvertFrom-Json
+  }
+  $adoIdentity = Get-MaesterAdoIdentity @adoParameters
+  $freshPreparationPlan = Get-MaesterAdoPipelinePreparationPlan -Identity $adoIdentity -Configuration $preparationConfiguration -Parameters $adoParameters
+  if ($freshPreparationPlan.planHash -cne $ApprovedPipelinePlanHash) { throw 'Pipeline preparation inventory changed after review. No publication or pipeline creation was attempted.' }
+  $devOpsToken = Get-AzureDevOpsAccessToken -TenantId $TenantId
+  $publicationOwnership = @{ Key = "PreparationPublication:$repositoryId`:$DefaultBranch"; Kind = 'AdoRepositoryPublication'; Ownership = 'Mutation'; PlanHash = $preparationPlan.planHash
+    Expected = @{ organizationId = $adoIdentity.snapshot.organization.id; projectId = $adoIdentity.snapshot.project.id; repositoryId = $repositoryId; branch = "refs/heads/$DefaultBranch" } }
+  $publicationParent = Find-MaesterOwnedOperationId -Session $ownershipSession -Kind AdoRepository -IdField repositoryId -Id $repositoryId
+  if ($publicationParent) { $publicationOwnership.CoveredByOperationId = $publicationParent }
+  $pushResult = Push-RepositoryFiles -RepositoryUrl $repositoryUrl -Branch $DefaultBranch -BearerToken $devOpsToken -Files $pipelineFiles -ExpectedBranchObjectId $preparationPlan.details.pipelineInventory.branchObjectId -OwnershipSession $ownershipSession -PublicationOwnership $publicationOwnership
+  $publishedCommit = [string](Get-OptionalPropertyValue -InputObject $pushResult -PropertyNames 'CommitId')
+  if ($publishedCommit -cnotmatch '^[a-f0-9]{40}$') { throw 'Pipeline preparation publication returned no exact source commit.' }
+  $beforeCreate = Get-MaesterAdoPipelineInventory -Identity $adoIdentity -Configuration $preparationConfiguration -Parameters $adoParameters
+  if ($beforeCreate.pipeline -or $beforeCreate.branchObjectId -cne $publishedCommit) { throw 'Pipeline or published source changed before creation; review a fresh preparation plan.' }
+  $pipelineOperation = Start-MaesterOwnedOperation -Session $ownershipSession -Key (Get-MaesterOwnershipOperationKey -Kind Pipeline -Target "$($adoIdentity.snapshot.project.id):$AdoPipelineName") -Kind AdoPipeline -Ownership Created -PlanHash $preparationPlan.planHash -Expected @{
+    organizationId = $adoIdentity.snapshot.organization.id; projectId = $adoIdentity.snapshot.project.id; repositoryId = $repositoryId
+    yamlPath = "/$pipelineRepoPath"; branch = "refs/heads/$DefaultBranch"; pipelineName = $AdoPipelineName; serviceConnectionId = $serviceConnectionId
+  }
+  # Definition creation does not queue a run. The published YAML has no schedule,
+  # CI or PR trigger, and no access is granted during preparation.
+  $createdPipeline = Invoke-MaesterAdoPipelineCreation -Plan $preparationPlan -ApprovedPlanHash $ApprovedPipelinePlanHash -Parameters $adoParameters
+  $pipelineReceipt = @{ pipelineId = [string]$createdPipeline.id }
+  Complete-MaesterOwnedOperation -Session $ownershipSession -OperationId $pipelineOperation.operationId -ExactIds $pipelineReceipt | Out-Null
+  try {
+    $pipelineBinding = Assert-MaesterAdoPipelineBinding -Identity $adoIdentity -Configuration $preparationConfiguration -Parameters $adoParameters -CreatedPipelineId ([string]$createdPipeline.id)
+    if (@($pipelineBinding.triggers).Count) { throw 'Fresh pipeline unexpectedly has automatic triggers; no access grants or run are authorized.' }
+    $pipelineReceipt.pipelineRevision = [string]$pipelineBinding.revision
+    Complete-MaesterOwnedOperation -Session $ownershipSession -OperationId $pipelineOperation.operationId -ExactIds $pipelineReceipt | Out-Null
+    $afterCreate = Get-MaesterAdoPipelineInventory -Identity $adoIdentity -Configuration $preparationConfiguration -Parameters $adoParameters
+    if ($afterCreate.branchObjectId -cne $publishedCommit) { throw 'Prepared source changed during pipeline creation; review its exact state before granting access.' }
+  } catch {
+    Set-MaesterOwnedOperationState -Session $ownershipSession -OperationId $pipelineOperation.operationId -State conflict | Out-Null
+    throw
+  }
+  foreach ($entry in @(@('AZDO_PIPELINE_NAME', $AdoPipelineName), @('AZDO_PIPELINE_ID', [string]$pipelineBinding.id), @('AZDO_PIPELINE_FILES_PUSHED', $pushResult.Pushed.ToString().ToLower()))) {
+    Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name $entry[0] -Value $entry[1]
+  }
+  Write-Host 'Unrun pipeline preparation verified. Stop here and review a fresh setup access plan binding this exact pipeline ID, revision and immutable source commit. No schedule, grant or run was applied.'
+  return [pscustomobject]@{ AppliedPlan = $preparationPlan; Pipeline = $pipelineBinding; SourceCommit = $publishedCommit; NextStep = 'Review a fresh setup access plan. Preparation approval does not authorize any access grant, schedule or run.' }
+}
+$accessPlanParameters = @{
+  TenantId = $TenantId; SubscriptionId = $SubscriptionId; PrincipalObjectId = $servicePrincipal.id
+  ResourceId = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName"
+  StorageAccount = $storageResource; WebApp = $webAppResource; ArmHeaders = $armHeaders
+  AdoParameters = $adoParameters; PipelineConfiguration = $pipelineConfiguration
+  SecurityGroupObjectId = $SecurityGroupObjectId; SecurityGroupDisplayName = $SecurityGroupDisplayName
+  PermissionProfile = $PermissionProfile; IncludeMailSend = [bool]$IncludeMailSend; IncludeReportSettingsWrite = [bool]$IncludeReportSettingsWrite
+  IncludeExchange = $IncludeExchange; IncludeTeams = $IncludeTeams; IncludeAzure = $IncludeAzure; AzureScopes = $AzureScopes
+}
+if (-not (Get-Module -ListAvailable -Name ADOPS)) { throw 'Install the reviewed ADOPS setup dependency before applying pipeline configuration.' }
+Import-Module ADOPS -Force
+
+$accessPlan = Get-MaesterSetupAccessPlan @accessPlanParameters
+Write-Host ($accessPlan | ConvertTo-Json -Depth 100)
+if ($InteractiveConsent) { $ApprovedPlanHash = Confirm-MaesterConsentPlan -Plan $accessPlan; $Apply = $true }
+if (-not $Apply) { Write-Host 'Plan only. No grants, app changes, pipeline permissions, file pushes, runs or receipts were written.'; return $accessPlan }
+if ($ApprovedPlanHash -cne $accessPlan.planHash) { throw 'Setup access changed after review. Generate and approve the new plan before any writes.' }
+Assert-MaesterConsentPlanApproval -Plan $accessPlan -ApprovedPlanHash $ApprovedPlanHash
+$null = Get-ReviewedAdoSetupDeploymentValues
+Register-MaesterExternalSetupStarted -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName | Out-Null
+$ownershipSession = Open-MaesterOwnershipJournal -ProjectRoot $projectRoot -Binding (Get-MaesterAdoOwnershipBinding -Parameters $adoParameters -Snapshot $adoIdentity.snapshot)
+$lockedValues = Get-ReviewedAdoSetupDeploymentValues
+$lockedTargets = Resolve-MaesterDeploymentTargets -EnvironmentValues $lockedValues -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -GetResource {
+  param($path); (Invoke-AzRestMethod -Method GET -Path $path).Content | ConvertFrom-Json
+}
+$accessPlanParameters.StorageAccount = $lockedTargets.StorageAccount
+$accessPlanParameters.WebApp = $lockedTargets.WebApp
+$accessResult = Invoke-MaesterSetupAccessPlan -PlanParameters $accessPlanParameters -ApprovedPlanHash $ApprovedPlanHash -OwnershipSession $ownershipSession
+$approvedPipeline = $accessResult.Plan.details.pipelineInventory.pipeline
+# Rebind before publishing files or reusing a pipeline after access writes.
+$pipelineBinding = Assert-MaesterAdoPipelineBinding -Identity $adoIdentity -Configuration $pipelineConfiguration -Parameters $adoParameters -ExpectedPipeline $approvedPipeline
+$baseRoleAssignmentIds = @($accessResult.Receipts.AZDO_BASE_ROLE_ASSIGNMENT_IDS)
+$exoAppRoleAssignmentIds = @($accessResult.Receipts.EXO_APPROLE_ASSIGNMENT_IDS)
+$teamsRoleAssignmentIds = @($accessResult.Receipts.TEAMS_READER_ROLE_ASSIGNMENT_IDS)
+$azureRoleAssignmentIds = @($accessResult.Receipts.AZURE_ROLE_ASSIGNMENT_IDS)
+$exchangeSetupStatus = if ($IncludeExchange) { 'configured' } else { 'disabled' }
+$teamsSetupStatus = if ($IncludeTeams) { 'configured' } else { 'disabled' }
+$azureSetupStatus = if ($IncludeAzure) { 'configured' } else { 'disabled' }
+foreach ($name in $accessResult.Receipts.Keys) {
+  # Receipts from earlier successful runs remain valid and must not be discarded.
+  $existing = @(Get-EnvValue $envLines $name) -split ';' | Where-Object { $_ }
+  Set-MaesterAzdEnvJsonArray -EnvironmentName $EnvironmentName -Name $name -Values @($existing + $accessResult.Receipts[$name] | Sort-Object -Unique)
+}
+foreach ($entry in @(@('SETUP_EXCHANGE_STATUS', $exchangeSetupStatus), @('SETUP_TEAMS_STATUS', $teamsSetupStatus), @('SETUP_AZURE_STATUS', $azureSetupStatus))) {
+  Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name $entry[0] -Value $entry[1]
+}
+if ($accessResult.EasyAuth) {
+  foreach ($entry in @(@('EASY_AUTH_ENTRA_APP_OBJECT_ID', $accessResult.EasyAuth.objectId), @('EASY_AUTH_ENTRA_APP_CLIENT_ID', $accessResult.EasyAuth.clientId), @('EASY_AUTH_ENTRA_APP_DISPLAY_NAME', $accessResult.EasyAuth.displayName))) {
+    Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name $entry[0] -Value $entry[1]
+  }
+  $SecurityGroupObjectId = $accessResult.EasyAuth.securityGroupId
+}
+$devOpsToken = Get-AzureDevOpsAccessToken -TenantId $TenantId
+Connect-ADOPS -Organization $AdoOrganization -OAuthToken $devOpsToken -SkipVerification | Out-Null
+
 $pushResult = [pscustomobject]@{
   Pushed     = $false
   Changed    = $false
@@ -1537,8 +1028,12 @@ $pushResult = [pscustomobject]@{
 
 $manualFilesPath = $null
 if ($PushPipelineFiles) {
+  $publicationOwnership = @{ Key = "Publication:$repositoryId`:$DefaultBranch"; Kind = 'AdoRepositoryPublication'; Ownership = 'Mutation'; PlanHash = $accessResult.Plan.planHash
+    Expected = @{ organizationId = $adoIdentity.snapshot.organization.id; projectId = $adoIdentity.snapshot.project.id; repositoryId = $repositoryId; branch = "refs/heads/$DefaultBranch" } }
+  $publicationParent = Find-MaesterOwnedOperationId -Session $ownershipSession -Kind AdoRepository -IdField repositoryId -Id $repositoryId
+  if ($publicationParent) { $publicationOwnership.CoveredByOperationId = $publicationParent }
   try {
-    $pushResult = Push-RepositoryFiles -RepositoryUrl $repositoryUrl -Branch $DefaultBranch -BearerToken $devOpsToken -Files $pipelineFiles
+    $pushResult = Push-RepositoryFiles -RepositoryUrl $repositoryUrl -Branch $DefaultBranch -BearerToken $devOpsToken -Files $pipelineFiles -ExpectedBranchObjectId $accessResult.Plan.details.pipelineInventory.branchObjectId -OwnershipSession $ownershipSession -PublicationOwnership $publicationOwnership
     if ($pushResult.Pushed) {
       Write-Host "Pipeline files pushed to repository '$AdoRepositoryName' branch '$DefaultBranch'."
     }
@@ -1547,6 +1042,10 @@ if ($PushPipelineFiles) {
     }
   }
   catch {
+    if ($_.Exception.Data['MaesterPublicationBindingChanged']) { throw }
+    if (@((Get-MaesterOwnershipJournal -Session $ownershipSession).records | Where-Object { $_.kind -eq 'AdoRepositoryPublication' -and $_.state -eq 'pending' }).Count) {
+      throw 'Repository publication may have succeeded remotely. Inspect the pending exact ownership operation before retrying or creating a pipeline.'
+    }
     Write-Warning "Automatic pipeline file push failed. Falling back to manual instructions. Error: $($_.Exception.Message)"
 
     $manualFilesPath = Join-Path -Path $projectRoot -ChildPath ("outputs/{0}-pipeline-files" -f $EnvironmentName)
@@ -1561,16 +1060,14 @@ if ($PushPipelineFiles) {
       if (-not (Test-Path -Path $targetDir)) {
         New-Item -Path $targetDir -ItemType Directory -Force | Out-Null
       }
-      Set-Content -Path $target -Value $file.Content -Encoding utf8
+      Set-Content -LiteralPath $target -Value $file.Content -Encoding utf8 -NoNewline
     }
 
     Write-Warning "Manual pipeline files created at: $manualFilesPath"
   }
 }
 
-if (-not $PushPipelineFiles) {
-  Write-Host 'PushPipelineFiles=false, skipping automatic repository push.'
-}
+if (-not $PushPipelineFiles) { Write-Host 'PushPipelineFiles=false; remote runtime files and schedules are preserved.' }
 
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_FILES_PUSHED' -Value $pushResult.Pushed.ToString().ToLower()
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_FAIL_ON_TEST_FAILURES' -Value $FailOnTestFailures.ToString().ToLower()
@@ -1581,54 +1078,15 @@ else {
   Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_MANUAL_PIPELINE_FILES_PATH' -Value ''
 }
 
-$pipelineCreated = $false
-if (-not $pipeline) {
-  Write-Host "Creating pipeline '$AdoPipelineName'..."
-  try {
-    $pipeline = New-ADOPSPipeline -Project $AdoProject -Name $AdoPipelineName -Repository $AdoRepositoryName -YamlPath $expectedYamlPath -Organization $AdoOrganization
-  } catch {
-    if ($manualFilesPath) {
-      throw "Pipeline creation failed because the YAML file is not yet in repository '$AdoRepositoryName'. Upload files from '$manualFilesPath' and rerun Setup-PostDeploy.ps1. Error: $($_.Exception.Message)"
-    }
-    throw
-  }
-  $pipelineCreated = $true
-}
-$definition = Get-AdoPipelineDefinition -AdoBase $adoBase -PipelineId $pipeline.id -TenantId $TenantId
-Assert-MaesterPipelineDefinition -Definition $definition -PipelineId $pipeline.id -PipelineName $AdoPipelineName -ProjectId $projectId -RepositoryId $repositoryId -YamlPath $expectedYamlPath -Branch $expectedBranch
-$definitionRevision = ([int]$definition.revision).ToString([Globalization.CultureInfo]::InvariantCulture)
-if (-not $pipelineCreated) {
-  $ordinal = [StringComparison]::Ordinal
-  $ordinalIgnoreCase = [StringComparison]::OrdinalIgnoreCase
-  $pipelineCreated = [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_CREATED'), 'true', $ordinal) -and
-    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_ORGANIZATION'), $AdoOrganization, $ordinalIgnoreCase) -and
-    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PROJECT'), $AdoProject, $ordinalIgnoreCase) -and
-    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PROJECT_ID'), $projectId, $ordinalIgnoreCase) -and
-    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_ID'), [string]$definition.id, $ordinal) -and
-    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_REPOSITORY_ID'), $repositoryId, $ordinalIgnoreCase) -and
-    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_YAML_PATH'), $expectedYamlPath, $ordinal) -and
-    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_BRANCH'), $expectedBranch, $ordinal) -and
-    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_REVISION'), $definitionRevision, $ordinal)
-}
+# Re-read again after access and any explicitly approved schedule publication.
+$pipelineBinding = Assert-MaesterAdoPipelineBinding -Identity $adoIdentity -Configuration $pipelineConfiguration -Parameters $adoParameters -ExpectedPipeline $approvedPipeline
+$pipeline = $pipelineBinding
 
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_CREATED' -Value 'false'
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_ORGANIZATION' -Value $AdoOrganization
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PROJECT' -Value $AdoProject
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PROJECT_ID' -Value $projectId
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_NAME' -Value $AdoPipelineName
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_ID' -Value ([string]$definition.id)
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_REPOSITORY_ID' -Value $repositoryId
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_YAML_PATH' -Value $expectedYamlPath
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_BRANCH' -Value ([string]$definition.repository.defaultBranch)
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_REVISION' -Value $definitionRevision
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_CREATED' -Value $pipelineCreated.ToString().ToLowerInvariant()
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_ID' -Value ([string]$pipeline.id)
 
-$pipelineUrl = "https://dev.azure.com/$AdoOrganization/$AdoProject/_build?definitionId=$($definition.id)"
+$pipelineUrl = "https://dev.azure.com/$AdoOrganization/$AdoProject/_build?definitionId=$($pipeline.id)"
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_URL' -Value $pipelineUrl
-
-Grant-AdoSelectedPipelineAccess -AdoBase $adoBase -ResourceType repository -ResourceId "$projectId.$repositoryId" -PipelineId $definition.id -PipelineCreated $pipelineCreated -TenantId $TenantId
-Grant-AdoSelectedPipelineAccess -AdoBase $adoBase -ResourceType endpoint -ResourceId $serviceConnectionId -PipelineId $definition.id -PipelineCreated $pipelineCreated -TenantId $TenantId
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_SERVICE_CONNECTION_AUTHORIZED' -Value 'true'
 
 $validationResult = [pscustomobject]@{
   ValidationPassed = 'skipped'
@@ -1642,18 +1100,19 @@ $validationResult = [pscustomobject]@{
 }
 
 if ($ValidatePipelineRun) {
+  if ($manualFilesPath) { throw 'Pipeline files require manual publication. Review a fresh plan after upload before validation.' }
+  $pipelineBinding = Assert-MaesterAdoPipelineBinding -Identity $adoIdentity -Configuration $pipelineConfiguration -Parameters $adoParameters -ExpectedPipeline $pipelineBinding
+  $sourceVersion = if ($PushPipelineFiles) { [string](Get-OptionalPropertyValue -InputObject $pushResult -PropertyNames 'CommitId') } else { [string]$accessResult.Plan.details.pipelineInventory.branchObjectId }
+  if ($sourceVersion -cnotmatch '^[a-f0-9]{40}$') { throw 'An exact reviewed or published source commit is required before validation.' }
   Write-Host 'Starting and validating initial Azure DevOps pipeline run...'
   $validationResult = & "$PSScriptRoot\Invoke-PipelineValidation.ps1" `
     -AdoOrganization $AdoOrganization `
     -AdoProject $AdoProject `
     -PipelineName $AdoPipelineName `
-    -PipelineId $definition.id `
-    -PipelineRevision $definition.revision `
-    -ProjectId $projectId `
-    -RepositoryId $repositoryId `
-    -PipelineYamlPath $expectedYamlPath `
     -Branch $DefaultBranch `
     -TimeoutMinutes 30 `
+    -ExpectedPipelineBinding $pipelineBinding `
+    -ExpectedSourceVersion $sourceVersion `
     -SubscriptionId $SubscriptionId `
     -TenantId $TenantId `
     -PassThru
@@ -1695,7 +1154,8 @@ $summaryLines += "Pipeline validation enabled: $($ValidatePipelineRun.ToString()
 $summaryLines += "Fail pipeline step on Maester failed tests: $($FailOnTestFailures.ToString().ToLower())"
 $summaryLines += "Pipeline files push result: $($pushResult.Pushed.ToString().ToLower())"
 $summaryLines += "Manual pipeline files path: $(if ($manualFilesPath) { $manualFilesPath } else { 'n/a' })"
-$summaryLines += "Schedule cron: $ScheduleCron"
+$summaryLines += "Schedule action: $($pipelineConfiguration.scheduleAction)"
+$summaryLines += "Published schedule cron: $(if ($PushPipelineFiles -and $ScheduleCron) { $ScheduleCron } else { 'n/a' })"
 $summaryLines += "Default branch: $DefaultBranch"
 $summaryLines += "Include web app: $($includeWebApp.ToString().ToLower())"
 $summaryLines += "Include Exchange: $([bool]$IncludeExchange)"
@@ -1727,11 +1187,7 @@ $summaryLines += "- Validation completed at: $($validationResult.CompletedAt)"
 
 Set-Content -Path $summaryPath -Value ($summaryLines -join [Environment]::NewLine) -Encoding utf8
 Write-Host "Deployment summary written to: $summaryPath"
-
-
-
-
-
-
-
-
+}
+finally {
+  if ($ownershipSession) { $ownershipSession.Dispose() }
+}

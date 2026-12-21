@@ -1,7 +1,7 @@
 Describe 'Maester explicit target boundaries (offline)' {
   BeforeAll {
     $hooksRoot = Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/vendor/Azd.MaesterHooks'
-    Import-Module (Join-Path $hooksRoot 'Maester-PreUp.psm1') -Force
+    Import-Module (Join-Path $hooksRoot 'Maester-InfrastructureOwnership.psm1') -Force
     Import-Module (Join-Path $hooksRoot 'Maester-SetupHelpers.psm1') -Force
     # No Azure executable or authentication is used. These command doubles fail
     # on every unexpected command, including account set and unscoped requests.
@@ -36,8 +36,11 @@ Describe 'Maester explicit target boundaries (offline)' {
       throw "Unexpected az command: $($arguments -join ' ')"
     }
     function global:azd {
-      if (($args -join ' ') -eq 'env get-values --output json') { $global:LASTEXITCODE = 0; return ($global:MaesterTargetTest.AzdValues | ConvertTo-Json -Compress) }
+      if (($args -join ' ') -ceq 'env get-values -e selected --output json') { $global:LASTEXITCODE = 0; return ($global:MaesterTargetTest.AzdValues | ConvertTo-Json -Compress) }
       throw "Unexpected azd command: $($args -join ' ')"
+    }
+    function Invoke-SelectedInfrastructureInitialization {
+      Initialize-MaesterInfrastructureOwnership -ProjectRoot $global:MaesterTargetTest.Root -EnvironmentName 'selected' -SolutionName 'azure-devops'
     }
     function global:Connect-ExchangeOnline {
       param($AccessToken, $ShowBanner, $Organization)
@@ -45,19 +48,22 @@ Describe 'Maester explicit target boundaries (offline)' {
       $AccessToken | Should -Be 'offline-token'
     }
     $savedEnvironment = @{}
-    foreach ($name in 'AZURE_RESOURCE_GROUP', 'AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'AZURE_LOCATION') {
+    foreach ($name in 'AZURE_ENV_NAME', 'AZURE_RESOURCE_GROUP', 'AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'AZURE_LOCATION') {
       $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
     }
   }
   AfterAll {
     foreach ($name in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name]) }
-    Remove-Module Maester-PreUp, Maester-SetupHelpers -Force -ErrorAction SilentlyContinue
+    Remove-Module Maester-InfrastructureOwnership, Maester-SetupHelpers -Force -ErrorAction SilentlyContinue
     Remove-Item function:az, function:azd, function:Connect-ExchangeOnline
     Remove-Variable MaesterTargetTest -Scope Global
   }
   BeforeEach {
     Import-Module (Join-Path $hooksRoot 'Maester-SetupHelpers.psm1') -Force
     foreach ($name in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name, $null) }
+    $env:AZURE_ENV_NAME = 'selected'
+    $root = (New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))).FullName
+    Copy-Item -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'infra') -Destination $root -Recurse
     $subscription = '11111111-1111-4111-8111-111111111111'
     $selectedTenant = '22222222-2222-4222-8222-222222222222'
     $global:MaesterTargetTest = @{
@@ -65,24 +71,39 @@ Describe 'Maester explicit target boundaries (offline)' {
       Calls = [Collections.Generic.List[string]]::new(); ReadFailure = $false; Malformed = $false; TokenFailure = $false
       Token = 'offline-token'; TokenTenant = $selectedTenant; TokenSubscription = $subscription; Exists = 'false'
       Metadata = @{ id = "/subscriptions/$subscription"; subscriptionId = $subscription; tenantId = $selectedTenant; displayName = 'Selected subscription'; state = 'Enabled' }
-      AzdValues = @{ AZURE_RESOURCE_GROUP = 'selected-group'; AZURE_SUBSCRIPTION_ID = $subscription; AZURE_TENANT_ID = $selectedTenant; AZURE_LOCATION = 'westus' }
+      Root = $root; GroupStatus = 404; GroupCalls = [Collections.Generic.List[string]]::new()
+      AzdValues = @{ AZURE_ENV_NAME = 'selected'; AZURE_RESOURCE_GROUP = 'selected-group'; AZURE_SUBSCRIPTION_ID = $subscription; AZURE_TENANT_ID = $selectedTenant; AZURE_LOCATION = 'westus' }
+    }
+    Mock Set-MaesterInfrastructureResourceGroup -ModuleName Maester-InfrastructureOwnership {}
+    Mock Invoke-MaesterInfrastructureArm -ModuleName Maester-InfrastructureOwnership {
+      $f = $global:MaesterTargetTest
+      $id = "/subscriptions/$($f.Subscription)/resourceGroups/selected-group"
+      if ($Path -cne "${id}?api-version=2021-04-01" -or $Context.binding.tenantId -cne $f.Tenant) { throw 'Unexpected infrastructure target.' }
+      $f.GroupCalls.Add($Method)
+      if ($Method -ceq 'GET') {
+        return @{ StatusCode = $f.GroupStatus; Value = $(if ($f.GroupStatus -eq 200) { @{ id = $id } } else { @{ error = @{ code = 'ResourceGroupNotFound' } } }) }
+      }
+      if ($Method -cne 'PUT' -or $Body.location -cne 'westus' -or $Body.tags['azd-env-name'] -cne 'selected' -or
+          $Body.tags['maester-ownership-id'] -notmatch '^[a-f0-9-]{36}$') { throw 'Invalid infrastructure creation request.' }
+      $f.Creates++
+      return @{ StatusCode = 201; Value = @{ id = $id; tags = $Body.tags } }
     }
   }
 
-  It 'creates a missing group only after fresh validation despite a different cached/default account' {
-    & (Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Run-AzdPreUp.ps1')
+  It 'creates an exact missing group only through the ownership-aware initializer' {
+    $result = Invoke-SelectedInfrastructureInitialization
+    $result.State | Should -BeExactly 'Created'
+    $global:MaesterTargetTest.GroupCalls | Should -Be @('GET', 'PUT')
     $global:MaesterTargetTest.Creates | Should -Be 1
-    $global:MaesterTargetTest.Calls.Count | Should -Be 3
+    $global:MaesterTargetTest.Calls | Should -HaveCount 1
     $global:MaesterTargetTest.Calls[0] | Should -BeLike 'rest *'
-    $global:MaesterTargetTest.Calls[1] | Should -BeLike 'group exists *'
-    $global:MaesterTargetTest.Calls[2] | Should -BeLike 'group create *'
   }
 
   It 'respects an environment tenant override and refuses the actual preup write in another tenant' {
     $env:AZURE_TENANT_ID = '33333333-3333-4333-8333-333333333333'
-    { & (Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Run-AzdPreUp.ps1') } | Should -Throw '*not selected tenant*'
+    { & (Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Run-AzdPreUp.ps1') } | Should -Throw '*process AZURE_TENANT_ID differs*'
     $global:MaesterTargetTest.Creates | Should -Be 0
-    @($global:MaesterTargetTest.Calls | Where-Object { $_ -like 'group *' }).Count | Should -Be 0
+    $global:MaesterTargetTest.Calls | Should -HaveCount 0
   }
 
   It 'rejects <case> before the actual preup creation path' -ForEach @(
@@ -99,12 +120,14 @@ Describe 'Maester explicit target boundaries (offline)' {
     $global:MaesterTargetTest.Metadata[$field] = $value
     { & (Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Run-AzdPreUp.ps1') } | Should -Throw
     $global:MaesterTargetTest.Creates | Should -Be 0
+    @($global:MaesterTargetTest.Calls | Where-Object { $_ -like 'rest *' }) | Should -HaveCount 1
   }
 
   It 'fails closed on a failed or malformed metadata read' -ForEach @('ReadFailure', 'Malformed') {
     $global:MaesterTargetTest[$_] = $true
     { & (Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Run-AzdPreUp.ps1') } | Should -Throw
     $global:MaesterTargetTest.Creates | Should -Be 0
+    @($global:MaesterTargetTest.Calls | Where-Object { $_ -like 'rest *' }) | Should -HaveCount 1
   }
 
   It 'rejects missing or invalid expected context without invoking Azure' -ForEach @(
@@ -182,22 +205,23 @@ Describe 'Maester explicit target boundaries (offline)' {
   }
 
   It 'keeps an existing group without requiring a creation location' {
-    $global:MaesterTargetTest.Exists = 'true'
+    $global:MaesterTargetTest.GroupStatus = 200
     $global:MaesterTargetTest.AzdValues.AZURE_LOCATION = ''
-    & (Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Run-AzdPreUp.ps1')
+    (Invoke-SelectedInfrastructureInitialization).State | Should -BeExactly 'Existing'
     $global:MaesterTargetTest.Creates | Should -Be 0
-    $global:MaesterTargetTest.Calls.Count | Should -Be 2
+    $global:MaesterTargetTest.GroupCalls | Should -Be @('GET')
   }
 
   It 'does not create a group on an unknown existence response' {
-    $global:MaesterTargetTest.Exists = 'unknown'
-    { & (Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Run-AzdPreUp.ps1') } | Should -Throw '*Invalid existence response*'
+    $global:MaesterTargetTest.GroupStatus = 403
+    { Invoke-SelectedInfrastructureInitialization } | Should -Throw '*Could not prove the exact resource group was absent*'
     $global:MaesterTargetTest.Creates | Should -Be 0
+    $global:MaesterTargetTest.GroupCalls | Should -Be @('GET')
   }
 
-  It 'keeps the no-resource-group preup no-op' {
+  It 'fails closed on a missing named environment before any provider call' {
     $global:MaesterTargetTest.AzdValues = @{}
-    & (Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Run-AzdPreUp.ps1')
+    { & (Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Run-AzdPreUp.ps1') } | Should -Throw '*selected azd environment identity does not match*'
     $global:MaesterTargetTest.Calls.Count | Should -Be 0
   }
 

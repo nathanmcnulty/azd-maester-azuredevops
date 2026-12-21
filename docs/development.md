@@ -6,14 +6,16 @@ GitHub validation from the repository root:
 
 ```powershell
 Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force
+Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.0 -Scope CurrentUser -Force
 ./scripts/Test-Repository.ps1
 ```
 
 The runner imports exactly Pester 6.2.0, reports both selected versions, and
-writes results to `test-results/repository.xml`. The deployed assessment has a
-separate hash-verified runtime package lock that already selects Pester 6.2.0.
-Live pipeline execution, consent, and deployment verification have separate
-acceptance gates.
+writes results to `test-results/repository.xml`. Setup-session tests load
+Microsoft Graph Authentication 2.41.0 and simulate authentication and requests.
+CI installs the SDK through the hash-verified runtime lock installer. The
+deployed assessment uses the runtime package lock. Live pipeline execution,
+consent, and deployment verification have separate acceptance gates.
 
 The generated Azure DevOps pipeline checks the agent's PowerShell version before
 the Azure CLI service connection task. Use an agent with PowerShell 7.6 or newer.
