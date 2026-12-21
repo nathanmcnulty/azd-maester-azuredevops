@@ -131,6 +131,7 @@ Describe 'Azure DevOps setup entrypoint and reviewed planner integration (offlin
         AdoRepositoryName = 'repo'; AdoPipelineName = 'pipeline'; AdoServiceConnectionName = 'connection'
       }
       foreach ($key in $Overrides.Keys) { $parameters[$key] = $Overrides[$key] }
+      $global:AdoEntrypointFixture.SeedAccessOwnership = [bool]$Overrides['Apply'] -and $global:AdoEntrypointFixture.OwnAccessTargets
       if ($ActualFile) { & (Join-Path $script:entryScripts 'Setup-PostDeploy.ps1') @parameters }
       else { & $script:entryMain @parameters }
     }
@@ -195,6 +196,7 @@ if ($Apply) {
     $journalRoot = New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))
     $global:AdoEntrypointFixture = @{
       OwnershipRoot = $journalRoot.FullName;
+      OwnAccessTargets = $true; SeedAccessOwnership = $false
       ScriptsRoot = $script:entryScripts; GrantFixture = $script:grantFixture; Tenant = $tenant; Subscription = $subscription; Operator = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
       OrganizationId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; Project = $project; Repository = $repo; Endpoint = $endpoint; Application = $app; Principal = $principal; Federations = @($fic)
       NewRepository = $repo; NewEndpoint = $endpoint; NewApplication = $app; NewPrincipal = $principal; NewFederation = $fic
@@ -219,7 +221,24 @@ if ($Apply) {
       $f = $global:AdoEntrypointFixture
       if ($f.Events[-1] -cne 'ExternalSetupStarted') { throw 'Setup journal opened before its durable infrastructure setup marker.' }
       $f.Events.Add('OwnershipJournalOpen')
-      & $global:AdoEntrypointJournalOpen -ProjectRoot $f.OwnershipRoot -Binding $Binding
+      $session = & $global:AdoEntrypointJournalOpen -ProjectRoot $f.OwnershipRoot -Binding $Binding
+      if ($f.SeedAccessOwnership) {
+        $expected = @{organizationId=$f.OrganizationId;projectId=$f.Project.id}
+        $records = (Get-MaesterOwnershipJournal -Session $session).records
+        foreach ($target in @(
+          @{kind='AdoRepository';ids=@{repositoryId=$f.Repository.id}}
+          @{kind='AdoServiceConnection';ids=@{serviceConnectionId=$f.Endpoint.id}}
+          @{kind='AdoPipeline';ids=@{pipelineId=[string]$f.Pipeline.id;pipelineRevision=[string]$f.Pipeline.revision}}
+        )) {
+          if ($target.kind -cin @($records | ForEach-Object kind)) { continue }
+          $tuple = if ($target.kind -ceq 'AdoPipeline') {
+            $expected + @{repositoryId=$f.Repository.id;yamlPath=$f.Pipeline.process.yamlFilename;branch=$f.Pipeline.repository.defaultBranch}
+          } else { $expected }
+          $record = Start-MaesterOwnedOperation -Session $session -Key $target.kind -Kind $target.kind -Ownership Created -PlanHash ('a' * 64) -Expected $tuple
+          $null = Complete-MaesterOwnedOperation -Session $session -OperationId $record.operationId -ExactIds $target.ids
+        }
+      }
+      return $session
     }
     Mock Get-Module { [pscustomobject]@{ Name = $Name } } -ParameterFilter { $ListAvailable -and $Name -in @('ADOPS', 'ExchangeOnlineManagement') }
     Mock Set-Location { }
@@ -422,6 +441,15 @@ if ($Apply) {
     Assert-NoAdoEntrypointWrites
     Should -Invoke Register-MaesterExternalSetupStarted -Times 0 -Exactly
     Should -Invoke Open-MaesterOwnershipJournal -Times 0 -Exactly
+  }
+  It 'fails the real access entrypoint before Graph, ARM or ADO writes for a missing grant on adopted targets' {
+    $f = $global:AdoEntrypointFixture
+    $f.OwnAccessTargets = $false
+    $plan = Invoke-OfflineAdoEntrypoint -ActualFile
+    { Invoke-OfflineAdoEntrypoint @{ Apply=$true; ApprovedPlanHash=$plan.planHash } -ActualFile } | Should -Throw '*resource is adopted*'
+    Assert-NoAdoEntrypointWrites
+    $journal = Get-Content -LiteralPath (Join-Path $f.OwnershipRoot '.azure/offline/maester-setup-ownership.json') -Raw | ConvertFrom-Json -AsHashtable
+    $journal.records.Count | Should -Be 0
   }
   It 'rejects an aggregate approval after selected capability or publication input changes: <_>' -ForEach @('mail', 'report', 'profile', 'schedule', 'run', 'push', 'definition', 'branch') {
     $change = $_

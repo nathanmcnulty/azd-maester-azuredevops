@@ -514,6 +514,12 @@ function Invoke-MaesterAdoBootstrapPlan {
   $plan = Get-MaesterAdoBootstrapPlan -Parameters $Parameters
   if ($plan.planHash -cne $ApprovedPlanHash) { throw 'Bootstrap inventory changed. Review and approve a fresh bootstrap plan.' }
   Assert-MaesterConsentPlanApproval -Plan $plan -ApprovedPlanHash $ApprovedPlanHash
+  if (@($plan.details.operations | Where-Object kind -CEQ 'EndpointBinding').Count) {
+    $endpointId = [string]$plan.details.inventory.endpoint.id
+    if (-not (Find-MaesterOwnedOperationId -Session $OwnershipSession -Kind AdoServiceConnection -IdField serviceConnectionId -Id $endpointId)) {
+      throw 'The selected service endpoint is adopted. Binding updates are blocked because shared restoration is unqualified.'
+    }
+  }
   $receipts = [Collections.Generic.List[object]]::new()
   foreach ($op in $plan.details.operations) {
     $operationId = Start-MaesterAdoBootstrapOwnership -Session $OwnershipSession -Plan $plan -Operation $op
@@ -704,9 +710,39 @@ function Get-MaesterAdoAccessDelta {
   }
   [ordered]@{ pipelineId = $pipelineId; inventory = $inventory; resourceUris = $resourceUris; operations = $operations; consequence = 'Only the exact selected pipeline is authorized. Broad all-pipelines access is rejected and unrelated existing per-pipeline grants are preserved.' }
 }
+function Get-MaesterOwnedAdoAccessParents {
+  param([Parameter(Mandatory)]$Delta, [Parameter(Mandatory)]$OwnershipSession)
+  $parents = @{}
+  foreach ($op in $Delta.operations) {
+    $parent = switch -CaseSensitive ($op.resourceType) {
+      endpoint { Find-MaesterOwnedOperationId -Session $OwnershipSession -Kind AdoServiceConnection -IdField serviceConnectionId -Id $op.resourceId }
+      repository { Find-MaesterOwnedOperationId -Session $OwnershipSession -Kind AdoRepository -IdField repositoryId -Id $op.repositoryId }
+      default { throw 'Unknown Azure DevOps pipeline-permission resource kind.' }
+    }
+    if (-not $parent) { throw 'The selected pipeline-permission resource is adopted. New grants are blocked because shared restoration is unqualified.' }
+    $parents[$op.uri] = $parent
+  }
+  if ($parents.Count) {
+    $journal = Get-MaesterOwnershipJournal -Session $OwnershipSession
+    $definitions = @($journal.records | Where-Object {
+      $_.kind -ceq 'AdoPipeline' -and $_.ownership -ceq 'Created' -and
+      $_.state -ceq 'applied' -and $_.exactIds.pipelineId -ceq $Delta.pipelineId
+    })
+    if ($definitions.Count -ne 1) { throw 'The selected pipeline definition is adopted or unresolved. New grants require an exact owned definition receipt.' }
+    foreach ($op in $Delta.operations) {
+      if ($op.pipelineId -cne $Delta.pipelineId -or $op.organizationId -cne $definitions[0].expected.organizationId -or
+          $op.projectId -cne $definitions[0].expected.projectId -or $op.repositoryId -cne $definitions[0].expected.repositoryId) {
+        throw 'The selected pipeline permission request differs from the recorded owned definition.'
+      }
+    }
+  }
+  return $parents
+}
+
 function Invoke-MaesterAdoAccessDelta {
   param($Delta, [hashtable]$Parameters, $OwnershipSession, [string]$ApprovedPlanHash)
   if (-not $OwnershipSession) { throw 'An open ownership journal session is required before ADO authorization.' }
+  $parents = Get-MaesterOwnedAdoAccessParents -Delta $Delta -OwnershipSession $OwnershipSession
   # Recheck even already-authorized resources after Graph/ARM work. A no-op
   # grant does not permit later publication under newly broadened ADO access.
   foreach ($resourceType in $Delta.inventory.Keys) {
@@ -722,21 +758,19 @@ function Invoke-MaesterAdoAccessDelta {
     $args = @{ Session = $OwnershipSession; Key = "Authorization:$($op.resourceType):$($op.resourceId):$($op.pipelineId)"; Kind = 'AdoPipelineAuthorization'
       PlanHash = $ApprovedPlanHash; Ownership = 'Mutation'; Expected = @{ organizationId = $op.organizationId; projectId = $op.projectId; resourceType = $op.resourceType; resourceId = $op.resourceId; pipelineId = [string]$op.pipelineId }
       Before = @{ allPipelinesAuthorized = $false; pipelineIds = $beforeIds }; After = @{ allPipelinesAuthorized = $false; pipelineIds = $afterIds } }
-    $parent = if ($op.resourceType -eq 'endpoint') {
-      Find-MaesterOwnedOperationId -Session $OwnershipSession -Kind AdoServiceConnection -IdField serviceConnectionId -Id $op.resourceId
-    } else { Find-MaesterOwnedOperationId -Session $OwnershipSession -Kind AdoRepository -IdField repositoryId -Id $op.repositoryId }
-    if ($parent) { $args.CoveredByOperationId = $parent }
+    $args.CoveredByOperationId = $parents[$op.uri]
     $operationId = (Start-MaesterOwnedOperation @args).operationId
     $null = Invoke-MaesterAdoRequest -Uri $op.uri -TenantId $Parameters.TenantId -Method $op.method -Body $op.body
     Complete-MaesterOwnedOperation -Session $OwnershipSession -OperationId $operationId -ExactIds @{ resourceId = $op.resourceId } | Out-Null
     try {
       $readback = Get-MaesterAdoPermissionState (Invoke-MaesterAdoRequest -Uri $op.uri -TenantId $Parameters.TenantId)
-      $observedIds = @($readback.pipelines | Where-Object authorized | ForEach-Object { [string]$_.id } | Sort-Object -Unique)
-      if (($observedIds -join ',') -cne ($afterIds -join ',')) { throw 'Azure DevOps exact pipeline authorization could not be verified without changing unrelated grants.' }
+      $expectedEntries = @($old.pipelines | Where-Object id -CNE $op.pipelineId) + @(@{id=$op.pipelineId;authorized=$true})
+      $expected = @{pipelines=@($expectedEntries | Sort-Object { [long]$_.id })}
+      if (-not (Test-MaesterAdoPermissionStateEqual $readback $expected)) { throw 'Azure DevOps exact pipeline authorization could not be verified without changing unrelated grants.' }
     } catch {
       Set-MaesterOwnedOperationState -Session $OwnershipSession -OperationId $operationId -State conflict | Out-Null
       throw
     }
   }
 }
-Export-ModuleMember -Function Get-MaesterApplicationCreationBaseline, Assert-MaesterApplicationCreationState, Assert-MaesterOwnershipApplyReady, Get-MaesterOwnershipOperationKey, Get-MaesterAdoOwnershipBinding, Find-MaesterOwnedOperationId, Get-MaesterAdoBootstrapPlan, Invoke-MaesterAdoBootstrapPlan, Get-MaesterAdoIdentity, Get-MaesterAdoAccessDelta, Invoke-MaesterAdoAccessDelta, Get-MaesterAdoPipelineInventory, Assert-MaesterAdoPipelineBinding, Get-MaesterAdoPipelinePreparationPlan, Invoke-MaesterAdoPipelineCreation
+Export-ModuleMember -Function Get-MaesterApplicationCreationBaseline, Assert-MaesterApplicationCreationState, Assert-MaesterOwnershipApplyReady, Get-MaesterOwnershipOperationKey, Get-MaesterAdoOwnershipBinding, Find-MaesterOwnedOperationId, Get-MaesterAdoBootstrapPlan, Invoke-MaesterAdoBootstrapPlan, Get-MaesterAdoIdentity, Get-MaesterAdoAccessDelta, Get-MaesterOwnedAdoAccessParents, Invoke-MaesterAdoAccessDelta, Get-MaesterAdoPipelineInventory, Assert-MaesterAdoPipelineBinding, Get-MaesterAdoPipelinePreparationPlan, Invoke-MaesterAdoPipelineCreation
