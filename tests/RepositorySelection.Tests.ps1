@@ -27,6 +27,8 @@ Describe 'Azure DevOps postprovision repository selection' {
     $pipelineReceiptRegion = [scriptblock]::Create(($receiptWrites | Where-Object {
       $_.Extent.StartOffset -ge $firstWrite.Extent.StartOffset -and $_.Extent.EndOffset -le $lastWrite.Extent.EndOffset
     }).Extent.Text -join [Environment]::NewLine)
+    $retainedReceipt = $statements | Where-Object { $_.Extent.Text.StartsWith('if (-not $pipelineCreated)') }
+    $pipelineOwnershipRegion = [scriptblock]::Create($retainedReceipt.Extent.Text)
 
     function Get-EnvValue { param($Lines, $Name) $Lines[$Name] }
     function Assert-GraphAccess { param($TenantId, $Scopes) throw 'Unexpected Graph preflight.' }
@@ -203,6 +205,29 @@ Describe 'Azure DevOps postprovision repository selection' {
 
     Grant-AdoSelectedPipelineAccess -AdoBase 'https://example.invalid' -ResourceType repository -ResourceId 'project.repo' -PipelineId 15 -PipelineCreated $false -TenantId fixture
     Should -Invoke Invoke-AdoRestMethod -Exactly -Times 0 -ParameterFilter { $Method -ne 'GET' }
+  }
+
+  It 'retains existing pipeline deletion authority only for an ordinal receipt match (<Field>)' -ForEach @(
+    @{Field=$null; Owned=$true}
+    @{Field='AZDO_PIPELINE_CREATED'; Owned=$false}
+    @{Field='AZDO_PIPELINE_BRANCH'; Owned=$false}
+    @{Field='AZDO_PIPELINE_YAML_PATH'; Owned=$false}
+  ) {
+    $projectId = '33333333-3333-4333-8333-333333333333'
+    $repositoryId = '44444444-4444-4444-8444-444444444444'
+    $definition = [pscustomobject]@{ id = 15 }
+    $expectedYamlPath = '/azure-pipelines.yml'
+    $expectedBranch = 'refs/heads/main'
+    $definitionRevision = '9'
+    $envLines = @{
+      AZDO_PIPELINE_CREATED='true'; AZDO_ORGANIZATION=$AdoOrganization; AZDO_PROJECT=$AdoProject
+      AZDO_PROJECT_ID=$projectId; AZDO_PIPELINE_ID='15'; AZDO_PIPELINE_REPOSITORY_ID=$repositoryId
+      AZDO_PIPELINE_BRANCH=$expectedBranch; AZDO_PIPELINE_YAML_PATH=$expectedYamlPath; AZDO_PIPELINE_REVISION=$definitionRevision
+    }
+    if ($Field) { $envLines[$Field] = $envLines[$Field].Insert(2, [string][char]0x00ad) }
+    $pipelineCreated = $false
+    . $pipelineOwnershipRegion
+    $pipelineCreated | Should -Be $Owned
   }
 
   It 'clears old deletion authority before a partial ownership receipt update' {
