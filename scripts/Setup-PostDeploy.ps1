@@ -1587,15 +1587,17 @@ $definition = Get-AdoPipelineDefinition -AdoBase $adoBase -PipelineId $pipeline.
 Assert-MaesterPipelineDefinition -Definition $definition -PipelineId $pipeline.id -PipelineName $AdoPipelineName -ProjectId $projectId -RepositoryId $repositoryId -YamlPath $expectedYamlPath -Branch $expectedBranch
 $definitionRevision = ([int]$definition.revision).ToString([Globalization.CultureInfo]::InvariantCulture)
 if (-not $pipelineCreated) {
-  $pipelineCreated = (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_CREATED') -ceq 'true' -and
-    (Get-EnvValue -Lines $envLines -Name 'AZDO_ORGANIZATION') -ieq $AdoOrganization -and
-    (Get-EnvValue -Lines $envLines -Name 'AZDO_PROJECT') -ieq $AdoProject -and
-    (Get-EnvValue -Lines $envLines -Name 'AZDO_PROJECT_ID') -ieq $projectId -and
-    (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_ID') -eq [string]$definition.id -and
-    (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_REPOSITORY_ID') -ieq $repositoryId -and
-    (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_YAML_PATH') -ceq $expectedYamlPath -and
-    (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_BRANCH') -ceq $expectedBranch -and
-    (Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_REVISION') -ceq $definitionRevision
+  $ordinal = [StringComparison]::Ordinal
+  $ordinalIgnoreCase = [StringComparison]::OrdinalIgnoreCase
+  $pipelineCreated = [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_CREATED'), 'true', $ordinal) -and
+    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_ORGANIZATION'), $AdoOrganization, $ordinalIgnoreCase) -and
+    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PROJECT'), $AdoProject, $ordinalIgnoreCase) -and
+    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PROJECT_ID'), $projectId, $ordinalIgnoreCase) -and
+    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_ID'), [string]$definition.id, $ordinal) -and
+    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_REPOSITORY_ID'), $repositoryId, $ordinalIgnoreCase) -and
+    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_YAML_PATH'), $expectedYamlPath, $ordinal) -and
+    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_BRANCH'), $expectedBranch, $ordinal) -and
+    [string]::Equals((Get-EnvValue -Lines $envLines -Name 'AZDO_PIPELINE_REVISION'), $definitionRevision, $ordinal)
 }
 
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_CREATED' -Value 'false'
