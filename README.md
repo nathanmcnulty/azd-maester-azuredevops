@@ -109,6 +109,17 @@ and repository name. Teardown preserves that repository and its files unless
 the environment already recorded creating it. A repository created by the current environment is tracked and
 removed by `azd down`.
 
+Setup verifies the pipeline definition's project, repository, YAML path,
+branch and revision before granting access or starting a run. It grants
+access only to the owned pipeline definition and preserves existing grants.
+An adopted pipeline uses its existing authorization.
+
+Keep the original azd environment through teardown. The predown hook deletes
+a pipeline only when its saved creation receipt matches the current definition.
+If a DELETE has no recorded acknowledgement, the hook stops for exact-target
+reconciliation. The environment's deletion checkpoint is required to resume
+after a later cleanup failure.
+
 ## Permission lifecycle
 
 - Toggling an option from `Yes` to `No` in a later `azd up` run is additive only and does **not** revoke prior assignments.

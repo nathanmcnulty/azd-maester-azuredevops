@@ -4,10 +4,10 @@ Describe 'Reviewed canonical component and permission evidence' {
     $lock = Get-Content (Join-Path $root 'azd-components.lock.json') -Raw | ConvertFrom-Json
     $hooks = @($lock.components | Where-Object id -eq 'maester-azd-hooks')[0]
   }
-  It 'pins the reviewed pilot revision and validates all eight vendored hashes' {
-    $hooks.version | Should -Be '1.0.0'
+  It 'pins the reviewed maintenance revision and validates all eight vendored hashes' {
+    $hooks.version | Should -Be '1.0.2'
     $hooks.sourceRepository | Should -Be 'https://github.com/nathanmcnulty/azd-reference'
-    $hooks.sourceRevision | Should -Be 'c30bb99fbb89a0fa7b03c314fc52660579acf7cc'
+    $hooks.sourceRevision | Should -Be '5492cfd1818ef07ebc8fdd842992d489a3b0c155'
     $hooks.files.Count | Should -Be 8
     foreach ($file in $hooks.files) {
       (Get-FileHash -LiteralPath (Join-Path $root $file.target) -Algorithm SHA256).Hash.ToLowerInvariant() | Should -Be $file.sha256

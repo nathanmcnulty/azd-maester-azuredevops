@@ -208,7 +208,7 @@ Describe 'Azure DevOps postprovision repository selection' {
   It 'clears old deletion authority before a partial ownership receipt update' {
     $projectId = 'fixed-project'
     $repositoryId = 'selected-repo-id'
-    $definition = [pscustomobject]@{ id = 15 }
+    $definition = [pscustomobject]@{ id = 15; repository = [pscustomobject]@{ defaultBranch = 'refs/heads/main' } }
     $expectedYamlPath = '/azure-pipelines.yml'
     $expectedBranch = 'refs/heads/main'
     $definitionRevision = '9'
@@ -227,7 +227,7 @@ Describe 'Azure DevOps postprovision repository selection' {
   It 'writes confirmed branch and revision before the final true ownership flag' {
     $projectId = 'fixed-project'
     $repositoryId = 'selected-repo-id'
-    $definition = [pscustomobject]@{ id = 15 }
+    $definition = [pscustomobject]@{ id = 15; repository = [pscustomobject]@{ defaultBranch = 'refs/heads/main' } }
     $expectedYamlPath = '/azure-pipelines.yml'
     $expectedBranch = 'refs/heads/main'
     $definitionRevision = '9'

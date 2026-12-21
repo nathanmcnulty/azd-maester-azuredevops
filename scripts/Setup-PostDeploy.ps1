@@ -277,7 +277,7 @@ function Grant-AdoSelectedPipelineAccess {
 
   $prior = @($before.pipelines | Where-Object { $_.id -eq $PipelineId })
   if ($prior.Count -gt 1) { throw "Azure DevOps returned duplicate $ResourceType grants for pipeline $PipelineId." }
-  if (($before.allPipelines -and $before.allPipelines.authorized -eq $true) -or ($prior.Count -eq 1 -and $prior[0].authorized -eq $true)) { return }
+  if (($before['allPipelines'] -and $before['allPipelines']['authorized'] -eq $true) -or ($prior.Count -eq 1 -and $prior[0].authorized -eq $true)) { return }
   if (-not $PipelineCreated) { throw "Existing pipeline $PipelineId has no authorized access to the selected $ResourceType." }
 
   $patch = @{ pipelines = @(@{ id = $PipelineId; authorized = $true }) } | ConvertTo-Json -Depth 5
@@ -291,7 +291,7 @@ function Grant-AdoSelectedPipelineAccess {
   $acknowledged = @($after.pipelines | Where-Object { $_.id -eq $PipelineId -and $_.authorized -eq $true })
   if ($after.resource.id -ine $ResourceId -or $after.resource.type -ine $ResourceType -or
       $after.pipelines -isnot [System.Collections.IList] -or $acknowledged.Count -ne 1 -or
-      (ConvertTo-Json -InputObject $before.allPipelines -Depth 10 -Compress) -cne (ConvertTo-Json -InputObject $after.allPipelines -Depth 10 -Compress) -or
+      (ConvertTo-Json -InputObject $before['allPipelines'] -Depth 10 -Compress) -cne (ConvertTo-Json -InputObject $after['allPipelines'] -Depth 10 -Compress) -or
       (ConvertTo-Json -InputObject $beforeOther -Depth 10 -Compress) -cne (ConvertTo-Json -InputObject $afterOther -Depth 10 -Compress)) {
     throw "Azure DevOps $ResourceType permission readback did not match the selected grant."
   }
@@ -1606,7 +1606,7 @@ Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_NA
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_ID' -Value ([string]$definition.id)
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_REPOSITORY_ID' -Value $repositoryId
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_YAML_PATH' -Value $expectedYamlPath
-Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_BRANCH' -Value $expectedBranch
+Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_BRANCH' -Value ([string]$definition.repository.defaultBranch)
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_REVISION' -Value $definitionRevision
 Set-MaesterAzdEnvValue -EnvironmentName $EnvironmentName -Name 'AZDO_PIPELINE_CREATED' -Value $pipelineCreated.ToString().ToLowerInvariant()
 
