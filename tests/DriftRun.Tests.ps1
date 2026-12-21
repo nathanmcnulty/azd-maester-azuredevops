@@ -41,8 +41,7 @@ BeforeAll {
 '@
     $script:invokeBlock = [scriptblock]::Create($fixtureFunction + [Environment]::NewLine + $source.Substring($start, $end-$start))
     $ast = [Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$null, [ref]$null)
-    $discovery = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterAssessmentRequests'}, $true)
-    . ([scriptblock]::Create($discovery.Extent.Text))
+    Import-Module (Join-Path $PSScriptRoot '../scripts/Maester.AssessmentAuthorization.psm1') -Force
     $options = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-ApprovedDriftCliOptions'}, $true)
     . ([scriptblock]::Create($options.Extent.Text))
     $cleanup = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Remove-ApprovedDriftRunRoot'}, $true)

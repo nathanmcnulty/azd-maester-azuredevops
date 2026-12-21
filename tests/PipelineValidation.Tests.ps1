@@ -85,11 +85,7 @@ Describe 'Maester assessment outcome boundary' {
       $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-VerifiedMaesterFindingCount'
     }, $true)
     . ([scriptblock]::Create($functionAst.Extent.Text))
-    $discoveryAst = $ast.Find({
-      param($node)
-      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterAssessmentRequests'
-    }, $true)
-    . ([scriptblock]::Create($discoveryAst.Extent.Text))
+    Import-Module (Join-Path (Split-Path $runnerPath) 'Maester.AssessmentAuthorization.psm1') -Force
     $outputInitializer = $ast.Find({
       param($node)
       $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Initialize-MaesterPipelineOutputFolder'

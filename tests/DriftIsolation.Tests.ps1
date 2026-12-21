@@ -7,12 +7,7 @@ BeforeAll {
   $invokeEnd = $script:runner.IndexOf("Write-Host 'Maester execution completed.'", $invokeStart)
   if ($invokeStart -lt 0 -or $invokeEnd -lt $invokeStart) { throw 'Production Invoke-Maester isolation block was not found.' }
   $script:invokeBlock = [scriptblock]::Create($script:runner.Substring($invokeStart, $invokeEnd - $invokeStart))
-  $runnerAst = [Management.Automation.Language.Parser]::ParseInput($script:runner, [ref]$null, [ref]$null)
-  $discovery = $runnerAst.Find({
-    param($node)
-    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterAssessmentRequests'
-  }, $true)
-  . ([scriptblock]::Create($discovery.Extent.Text))
+  Import-Module (Join-Path $PSScriptRoot '../scripts/Maester.AssessmentAuthorization.psm1') -Force
   $parameterStart = $script:runner.IndexOf('$maesterInvokeParameters = @{')
   $script:invocationWithParameters = [scriptblock]::Create($script:runner.Substring($parameterStart, $invokeEnd - $parameterStart))
   $script:originalDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
