@@ -16,7 +16,8 @@ BeforeAll {
       $Path,
       $PesterConfiguration,
       $OutputFolder,
-      [switch]$NonInteractive
+      [switch]$NonInteractive,
+      [switch]$PassThru
     )
     $script:observedDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
     if ($script:throwDuringRun) { throw 'controlled Maester failure' }

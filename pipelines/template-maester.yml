@@ -78,5 +78,8 @@ jobs:
     condition: always()
     inputs:
       testResultsFormat: NUnit
-      testResultsFiles: '**/test-results.xml'
+      searchFolder: '$(System.DefaultWorkingDirectory)/test-results'
+      testResultsFiles: 'test-results.xml'
       failTaskOnFailedTests: false
+      failTaskOnFailureToPublishResults: true
+      failTaskOnMissingResultsFile: true
