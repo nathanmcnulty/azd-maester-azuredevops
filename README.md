@@ -20,6 +20,7 @@ After `azd init -t nathanmcnulty/azd-maester-azuredevops`, run from the template
 `azd up`
 
 For offline repository checks, see [the development validation guide](docs/development.md).
+For pipeline failures and report readback, see [assessment diagnostics](docs/assessment-diagnostics.md).
 
 ## Troubleshoot sign-in before provisioning
 
