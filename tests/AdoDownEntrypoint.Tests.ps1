@@ -8,6 +8,7 @@ BeforeAll {
   Import-Module (Join-Path $script:vendor 'Maester-OwnershipJournal.psm1')
   Import-Module (Join-Path $script:vendor 'Maester-InfrastructureOwnership.psm1')
   Import-Module (Join-Path $script:vendor 'Maester-PreDownCleanup.psm1')
+  Import-Module (Join-Path $script:vendor 'Maester-PreProvision.psm1')
 
   function Invoke-OfflineAdoDown {
     param([ValidateSet('PreDown','PostDown')][string]$Phase, [hashtable]$Options = @{})
@@ -28,14 +29,76 @@ BeforeAll {
     Complete-MaesterOwnedOperation -Session $Session -OperationId $record.operationId -ExactIds $ExactIds | Out-Null
     $record.operationId
   }
+  function Invoke-OfflineProvisionHooks {
+    $f = $global:AdoDownFixture
+    $env:AZURE_ENV_NAME = 'down-test'
+    function az {
+      if (($args -join ' ') -cne "account get-access-token --subscription $($f.Binding.subscriptionId) --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv") {
+        throw 'Unexpected Azure CLI request from the offline provision hooks.'
+      }
+      $global:LASTEXITCODE = 0
+      'synthetic-ado-token'
+    }
+    function azd {
+      if (($args -join ' ') -cnotin @('env get-values --output json', 'env get-values --output json -e down-test')) {
+        throw 'Unexpected azd request from the offline provision hooks.'
+      }
+      $global:LASTEXITCODE = 0
+      $f.Environment | ConvertTo-Json -Depth 12 -Compress
+    }
+    # Retain the already loaded modules' provider doubles. The optional setup
+    # deliberately stops at input validation, before it can use Az.Accounts.
+    function Import-Module {
+      [CmdletBinding()]
+      param([Parameter(Position = 0)][string]$Name, [switch]$Force)
+      if ($Name -eq 'Az.Accounts' -or $Name -match '[/\\]Maester-(PreProvision|InfrastructureOwnership)[.]psm1$') { return }
+      Microsoft.PowerShell.Core\Import-Module -Name $Name -Force:$Force -Global -ErrorAction Stop
+    }
+    Mock Invoke-MaesterPreProvision {} -ParameterFilter {
+      $SolutionName -ceq 'azure-devops' -and $SubscriptionId -eq $f.Binding.subscriptionId -and $TenantId -eq $f.Binding.tenantId
+    }
+    Mock Invoke-RestMethod {
+      @{ id = $global:AdoDownFixture.Project }
+    } -ParameterFilter { $Method -eq 'GET' -and "$Uri" -ceq 'https://dev.azure.com/org/_apis/projects/project?api-version=7.1' }
+    Mock Invoke-RestMethod {
+      @{ value = @(@{ id = $global:AdoDownFixture.Repo; name = 'repo' }) }
+    } -ParameterFilter { $Method -eq 'GET' -and "$Uri" -ceq 'https://dev.azure.com/org/project/_apis/git/repositories?api-version=7.1-preview.1' }
+    $f.Environment.AZDO_ORGANIZATION = 'org'
+    $f.Environment.AZDO_PROJECT = 'project'
+    $f.Environment.AZDO_REPOSITORY = 'repo'
+
+    & (Join-Path $script:consumerScripts 'Run-AzdPreProvision.ps1') -TenantId $f.Binding.tenantId -SubscriptionId $f.Binding.subscriptionId
+    Should -Invoke Invoke-MaesterPreProvision -Times 1 -Exactly
+    $receiptPath = Join-Path $f.Root '.azure/down-test/maester-infrastructure-ownership.json'
+    $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+    $receipt.state | Should -BeExactly 'Created'
+    $receipt.createStatus | Should -Be 201
+    $receipt.externalSetupStarted | Should -BeFalse
+    $f.Environment.MAESTER_INFRASTRUCTURE_OWNERSHIP_ID = $receipt.ownershipId
+    $f.Environment.MAESTER_OWNED_RESOURCE_IDS = ConvertTo-Json -InputObject @($f.ResourceId, $f.LockId) -Compress
+    $f.Environment.MAESTER_OWNED_LOCK_IDS = ConvertTo-Json -InputObject @($f.LockId) -Compress
+    $f.LockPresent = $true
+
+    # Real optional setup stops at its first missing selector, after postprovision records the deployment.
+    { & (Join-Path $script:consumerScripts 'Run-AzdPostProvision.ps1') -EnvironmentName 'down-test' -TenantId $f.Binding.tenantId -SubscriptionId $f.Binding.subscriptionId -ResourceGroupName 'rg-down-test' } |
+        Should -Throw '*AdoPipelineName*'
+    $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+    $receipt.state | Should -BeExactly 'Ready'
+    $receipt.lockIds | Should -Be @($f.LockId)
+    $receipt.externalSetupStarted | Should -BeFalse
+  }
   function Initialize-OfflineDownReceipts {
-    param([switch]$Adopted, [switch]$SharedMutation, [switch]$Draft, [switch]$PipelineScopedPermissions, [switch]$StagedPublications)
+    param([switch]$Adopted, [switch]$SharedMutation, [switch]$Draft, [switch]$PipelineScopedPermissions, [switch]$StagedPublications, [switch]$ThroughProvisionHooks)
     $f = $global:AdoDownFixture
     $f.PipelineScopedPermissions = [bool]$PipelineScopedPermissions
     $infraArgs = @{ ProjectRoot = $f.Root; EnvironmentName = 'down-test'; SolutionName = 'azure-devops'; TenantId = $f.Binding.tenantId; SubscriptionId = $f.Binding.subscriptionId; ResourceGroupName = 'rg-down-test' }
-    Initialize-MaesterInfrastructureOwnership @infraArgs | Out-Null
-    $f.Environment.MAESTER_INFRASTRUCTURE_OWNERSHIP_ID = $f.Group.tags['maester-ownership-id']
-    Complete-MaesterInfrastructureOwnership @infraArgs | Out-Null
+    if ($ThroughProvisionHooks) {
+      Invoke-OfflineProvisionHooks
+    } else {
+      Initialize-MaesterInfrastructureOwnership @infraArgs | Out-Null
+      $f.Environment.MAESTER_INFRASTRUCTURE_OWNERSHIP_ID = $f.Group.tags['maester-ownership-id']
+      Complete-MaesterInfrastructureOwnership @infraArgs | Out-Null
+    }
     Register-MaesterExternalSetupStarted @infraArgs | Out-Null
     $session = Open-MaesterOwnershipJournal -ProjectRoot $f.Root -Binding $f.Binding
     try {
@@ -90,12 +153,14 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
       Issuer = 'https://vstoken.dev.azure.com/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; Subject = 'sc://org/project/connection'
       Binding = @{ environmentName = 'down-test'; solutionName = 'azure-devops'; tenantId = $tenant; subscriptionId = $subscription; resourceGroupId = $group; setupClientId = '99999999-9999-4999-8999-999999999999'; organizationName = 'org'; organizationId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; projectName = 'project'; projectId = '33333333-3333-4333-8333-333333333333'; adoOrganizationUrl = 'https://dev.azure.com/org'; adoProjectId = '33333333-3333-4333-8333-333333333333' }
       Environment = @{ AZURE_ENV_NAME = 'down-test'; AZURE_TENANT_ID = $tenant; AZURE_SUBSCRIPTION_ID = $subscription; AZURE_RESOURCE_GROUP = 'rg-down-test'; AZURE_LOCATION = 'westeurope'; MAESTER_OWNED_RESOURCE_IDS = ('["' + "$group/providers/Microsoft.Storage/storageAccounts/storage" + '"]'); MAESTER_OWNED_LOCK_IDS = '[]' }
+      ResourceId = "$group/providers/Microsoft.Storage/storageAccounts/storage"; LockId = "$group/providers/Microsoft.Authorization/locks/offline-retention"
+      LockPresent = $false; LockDeletes = [Collections.Generic.List[string]]::new()
       Group = $null; ArmPresent = $false; Present = @{ Repository = $true; Endpoint = $true; Application = $true; Principal = $true; Federation = $true; Pipeline = $true; SetupClient = $true }
       Deletes = [Collections.Generic.List[string]]::new(); Reads = [Collections.Generic.List[string]]::new(); FailDeleteKind = ''; ForeignPipeline = $false; UnrelatedProjectPipeline = $false; ChangedRepo = $false; GraphSessions = 0; Draft = $false
       PipelineScopedPermissions = $false; EndpointAuthorizedPipelineIds = @('12'); RepositoryAuthorizedPipelineIds = @('12'); RetainDeletedPipelinePermissions = $false; CurrentCommit = ('a' * 40)
     }
     $script:savedAmbient = @{}
-    foreach ($name in @('AZURE_ENV_NAME','AZURE_TENANT_ID','AZURE_SUBSCRIPTION_ID','AZURE_RESOURCE_GROUP','CI','AZD_NON_INTERACTIVE')) { $script:savedAmbient[$name] = [Environment]::GetEnvironmentVariable($name); [Environment]::SetEnvironmentVariable($name, $null) }
+    foreach ($name in @('AZURE_ENV_NAME','AZURE_TENANT_ID','AZURE_SUBSCRIPTION_ID','AZURE_RESOURCE_GROUP','AZDO_ORGANIZATION','AZDO_PROJECT','AZDO_REPOSITORY','AZDO_PIPELINE_NAME','CI','AZD_NON_INTERACTIVE')) { $script:savedAmbient[$name] = [Environment]::GetEnvironmentVariable($name); [Environment]::SetEnvironmentVariable($name, $null) }
     Mock Split-Path { $global:AdoDownFixture.Root } -ParameterFilter { $Parent -and [string]$Path -ceq $global:AdoDownFixture.ScriptsRoot }
     Mock Write-Host {}
     Mock Write-Host -ModuleName Maester-PreDownCleanup {}
@@ -107,9 +172,22 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
       param($Context, $Method, $Path, $Body)
       $f = $global:AdoDownFixture
       if ($Method -eq 'PUT') { $f.Group = @{ id = $Context.binding.resourceGroupId; tags = $Body.tags; properties = @{ provisioningState = 'Succeeded' } }; $f.ArmPresent = $true; return @{ StatusCode = 201; Value = $f.Group } }
+      if ($Path -ceq "$($f.LockId)?api-version=2016-09-01") {
+        if ($Method -eq 'DELETE') {
+          if (-not $f.LockPresent -or -not $f.ArmPresent) { throw 'Unexpected deletion of an unobserved lock.' }
+          $f.LockDeletes.Add($f.LockId)
+          $f.LockPresent = $false
+          return @{ StatusCode = 204; Value = $null }
+        }
+        if ($Method -ne 'GET') { throw 'Unexpected scoped lock mutation.' }
+        if (-not $f.LockPresent) { return @{ StatusCode = 404; Value = $null } }
+        return @{ StatusCode = 200; Value = @{ id = $f.LockId; properties = @{ level = 'CanNotDelete' } } }
+      }
       if ($Method -ne 'GET') { throw 'Unexpected infrastructure mutation.' }
-      if ($Path -like '*/resources?*') { return @{ StatusCode = 200; Value = @{ value = @(@{ id = "$($f.Binding.resourceGroupId)/providers/Microsoft.Storage/storageAccounts/storage" }) } } }
-      if ($Path -like '*/Microsoft.Authorization/locks?*') { return @{ StatusCode = 200; Value = @{ value = @() } } }
+      if ($Path -like '*/resources?*') { return @{ StatusCode = 200; Value = @{ value = @(@{ id = $f.ResourceId }) } } }
+      if ($Path -like '*/Microsoft.Authorization/locks?*') {
+        return @{ StatusCode = 200; Value = @{ value = @(if ($f.LockPresent) { @{ id = $f.LockId; properties = @{ level = 'CanNotDelete' } } }) } }
+      }
       @{ StatusCode = $(if ($f.ArmPresent) { 200 } else { 404 }); Value = $f.Group }
     }
     Mock Invoke-MaesterCleanupArmRequest -ModuleName Maester-PreDownCleanup {
@@ -220,6 +298,41 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     (Invoke-OfflineAdoDown PostDown).Completed | Should -BeTrue
     $f.Deletes.Count | Should -Be 6
   }
+  It 'creates and captures ownership through actual hooks, unlocks only its approved lock, then retries partial cleanup' {
+    $f = $global:AdoDownFixture
+    Initialize-OfflineDownReceipts -ThroughProvisionHooks -PipelineScopedPermissions
+    $preview = Invoke-OfflineAdoDown PreDown @{ PlanOnly = $true }
+    $preview.SafeToDelete | Should -BeFalse
+    $preview.PresentOwnedLockIds | Should -Be @($f.LockId)
+    { Invoke-OfflineAdoDown PreDown @{ ApprovedUnlockPlanHash = ('0' * 64) } } | Should -Throw '*stale*'
+    $f.LockDeletes.Count | Should -Be 0
+    (Invoke-OfflineAdoDown PreDown @{ ApprovedUnlockPlanHash = $preview.UnlockPlanHash }).SafeToDelete | Should -BeTrue
+    $f.LockDeletes | Should -Be @($f.LockId)
+
+    # The subsequent azd deletion is cancelled. The exact lock is gone, Azure and external objects remain.
+    $f.ArmPresent | Should -BeTrue
+    { Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true } } | Should -Throw '*still exists*'
+    $f.GraphSessions | Should -Be 0
+    $f.Deletes.Count | Should -Be 0
+    (Invoke-OfflineAdoDown PreDown).SafeToDelete | Should -BeTrue
+    $f.LockDeletes.Count | Should -Be 1
+
+    # A later azd deletion succeeds. Fail one external delete and require a fresh exact plan.
+    $f.ArmPresent = $false
+    $first = Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true }
+    $f.FailDeleteKind = 'Endpoint'
+    { Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = $first.PlanHash } } | Should -Throw '*external cleanup is incomplete*'
+    (Get-OfflineDownJournal).records.Where({ $_.kind -eq 'AdoServiceConnection' }).state | Should -BeExactly 'deleting'
+    $f.FailDeleteKind = ''
+    $retry = Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true }
+    $retry.PlanHash | Should -Not -BeExactly $first.PlanHash
+    (Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = $retry.PlanHash }).Completed | Should -BeTrue
+    $f.Deletes | Should -Be @('Federation','Pipeline','Endpoint','Endpoint','Repository','Principal','Application')
+    $f.Present.SetupClient | Should -BeTrue
+    @((Get-OfflineDownJournal).records | Where-Object state -ne deleted).Count | Should -Be 0
+    (Invoke-OfflineAdoDown PostDown).Completed | Should -BeTrue
+    $f.Deletes.Count | Should -Be 7
+  }
   It 'stops an interactive predown request in CI before lock or cleanup changes' {
     Initialize-OfflineDownReceipts
     $f = $global:AdoDownFixture
@@ -268,8 +381,12 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     @((Get-OfflineDownJournal).records | Where-Object state -ne applied).Count | Should -Be 0
   }
   It 'preserves adopted parents and their existing all-pipeline permission while deleting only a new owned FIC' {
-    Initialize-OfflineDownReceipts -Adopted
-    $f = $global:AdoDownFixture; $f.ArmPresent = $false
+    Initialize-OfflineDownReceipts -Adopted -ThroughProvisionHooks
+    $f = $global:AdoDownFixture
+    $preview = Invoke-OfflineAdoDown PreDown @{ PlanOnly = $true }
+    (Invoke-OfflineAdoDown PreDown @{ ApprovedUnlockPlanHash = $preview.UnlockPlanHash }).SafeToDelete | Should -BeTrue
+    $f.LockDeletes | Should -Be @($f.LockId)
+    $f.ArmPresent = $false
     $plan = Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true }
     (Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = $plan.PlanHash }).Completed | Should -BeTrue
     $f.Deletes | Should -Be @('Federation')

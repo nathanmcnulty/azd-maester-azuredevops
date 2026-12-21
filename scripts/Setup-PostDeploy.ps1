@@ -216,6 +216,7 @@ function Invoke-AdoRestMethod {
 function Test-RequiredValue {
   param(
     [Parameter(Mandatory = $true)]
+    [AllowEmptyString()]
     [string]$Value,
 
     [Parameter(Mandatory = $true)]
