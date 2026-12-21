@@ -16,6 +16,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-PreProvision.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-SetupHelpers.psm1')
 
 function Get-AzdEnvironmentValues {
   param([string]$ProjectRoot, [string]$EnvironmentName, [string]$SubscriptionId, [string]$TenantId)
@@ -32,7 +33,7 @@ function Get-AzdEnvironmentValues {
     throw 'Could not read azd environment values for Azure DevOps preflight.'
   }
 
-  $values = ($json -join "`n") | ConvertFrom-Json -AsHashtable
+  $values = ConvertFrom-MaesterExactJsonObject ($json -join "`n")
   if ($values -isnot [System.Collections.IDictionary] -or $values['AZURE_ENV_NAME'] -isnot [string] -or
       -not [string]::Equals($values['AZURE_ENV_NAME'], $EnvironmentName, [StringComparison]::Ordinal)) {
     throw 'The Azure DevOps preflight response does not identify the selected azd environment.'
@@ -126,8 +127,16 @@ function Invoke-AzureDevOpsPreflight {
     throw "Azure DevOps Git CreateRepository permission could not be checked for project '$projectName'. HTTP $permissionStatus"
   }
 
-  $canCreateRepository = [bool](@($permissionResponse.value)[0])
-  if (-not $canCreateRepository) {
+  $results = $null
+  if ($permissionResponse -is [Collections.IDictionary]) {
+    $results = $permissionResponse['value']
+  } elseif ($null -ne $permissionResponse) {
+    $results = $permissionResponse.PSObject.Properties['value']?.Value
+  }
+  if ($results -isnot [Collections.IList] -or $results.Count -ne 1 -or $results[0] -isnot [bool]) {
+    throw 'Azure DevOps Git CreateRepository permission response did not contain one Boolean result.'
+  }
+  if (-not $results[0]) {
     throw "Azure DevOps preflight failed: the current identity cannot create Git repositories in project '$projectName'. Grant active Code access (Basic or a Visual Studio subscription) and the project-level 'Create repository' permission before running azd up."
   }
 

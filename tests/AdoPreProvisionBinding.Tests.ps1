@@ -3,6 +3,7 @@ BeforeAll {
   $vendor = Join-Path $scripts 'vendor/Azd.MaesterHooks'
   Import-Module (Join-Path $vendor 'Maester-InfrastructureOwnership.psm1') -Force
   Import-Module (Join-Path $vendor 'Maester-PreProvision.psm1') -Force
+  Import-Module (Join-Path $vendor 'Maester-SetupHelpers.psm1')
   $script:entrypoint = Join-Path $scripts 'Run-AzdPreProvision.ps1'
   $script:sourceScripts = $scripts
   $script:sharedOwnership = (Get-Command Invoke-MaesterPreProvision -Module Maester-PreProvision).Parameters.ContainsKey('BeforeOwnership')
@@ -21,6 +22,7 @@ BeforeAll {
       }
       if ((Get-Location).Path -cne $f.Root) { throw 'azd read did not use the consumer checkout.' }
       $global:LASTEXITCODE = 0
+      if ($f.RawPreflight -and $command -ceq 'env get-values --output json -e preflight-test') { return $f.RawPreflight }
       $values = @{} + $f.Values
       if ($command -ceq 'env get-values --output json') { $values.AZURE_ENV_NAME = $f.CurrentEnvironmentName }
       $values | ConvertTo-Json -Compress
@@ -38,7 +40,7 @@ BeforeAll {
     function Import-Module {
       [CmdletBinding()]
       param([Parameter(Position = 0)][string]$Name, [switch]$Force)
-      if ($Name -notmatch 'Maester-(PreProvision|InfrastructureOwnership)[.]psm1$') {
+      if ($Name -notmatch 'Maester-(PreProvision|InfrastructureOwnership|SetupHelpers)[.]psm1$') {
         throw "Unexpected entrypoint import: $Name"
       }
     }
@@ -82,6 +84,9 @@ Describe 'Actual Azure DevOps preprovision entrypoint target binding' {
       }
       Events = [Collections.Generic.List[string]]::new()
       DenyProject = $false
+      RepositoryExists = $true
+      PermissionResponse = $null
+      RawPreflight = ''
       CurrentEnvironmentName = 'preflight-test'
     }
     $script:ambient = @{}
@@ -142,7 +147,11 @@ Describe 'Actual Azure DevOps preprovision entrypoint target binding' {
         }
         'https://dev.azure.com/offline/fixture/_apis/git/repositories?api-version=7.1-preview.1' {
           $f.Events.Add('ado-repos')
-          return @{ value = @(@{ name = 'repo' }) }
+          return @{ value = @(if ($f.RepositoryExists) { @{ name = 'repo' } }) }
+        }
+        'https://dev.azure.com/offline/_apis/permissions/2e9eb7ed-3c0a-47d4-87c1-0ffdd275fd87/256?tokens=repoV2%2F33333333-3333-4333-8333-333333333333&alwaysAllowAdministrators=false&api-version=7.1' {
+          $f.Events.Add('ado-permission')
+          return $f.PermissionResponse
         }
         default { throw "Unexpected HTTP request: $Uri" }
       }
@@ -164,6 +173,44 @@ Describe 'Actual Azure DevOps preprovision entrypoint target binding' {
     $receipt.binding.resourceGroupId | Should -BeExactly $f.GroupId
     $receipt.state | Should -BeExactly 'Created'
     $receipt.createStatus | Should -Be 201
+  }
+
+  It 'rejects <name> create permission before ARM ownership' -ForEach @(
+    @{ name = 'string false'; response = [pscustomobject]@{ value = @('false') } }
+    @{ name = 'string true'; response = [pscustomobject]@{ value = @('true') } }
+    @{ name = 'scalar true'; response = [pscustomobject]@{ value = $true } }
+    @{ name = 'multiple values'; response = [pscustomobject]@{ value = @($true, $false) } }
+    @{ name = 'missing value'; response = [pscustomobject]@{} }
+    @{ name = 'null response'; response = $null }
+  ) {
+    $f = $global:AdoPreProvisionFixture
+    $f.RepositoryExists = $false
+    $f.PermissionResponse = $response
+    { Invoke-AdoPreProvisionFixture } | Should -Throw '*did not contain one Boolean result*'
+    $f.Events | Should -Be @('wizard','ado-token','ado-project','ado-repos','ado-permission')
+    Test-Path (Join-Path $f.Root '.azure/preflight-test/maester-infrastructure-ownership.json') | Should -BeFalse
+  }
+
+  It 'uses the explicit Boolean create permission <allowed>' -ForEach @($true, $false) {
+    $allowed = $_
+    $f = $global:AdoPreProvisionFixture
+    $f.RepositoryExists = $false
+    $f.PermissionResponse = [pscustomobject]@{ value = @($allowed) }
+    if ($allowed) {
+      Invoke-AdoPreProvisionFixture
+      $f.Events | Should -Be @('wizard','ado-token','ado-project','ado-repos','ado-permission','arm-GET','arm-PUT')
+    } else {
+      { Invoke-AdoPreProvisionFixture } | Should -Throw '*cannot create Git repositories*'
+      $f.Events | Should -Be @('wizard','ado-token','ado-project','ado-repos','ado-permission')
+    }
+  }
+
+  It 'rejects duplicate selected settings during ADO preflight before the token or ARM ownership' {
+    $f = $global:AdoPreProvisionFixture
+    $f.RawPreflight = ($f.Values | ConvertTo-Json -Compress).TrimEnd('}') + ',"azdo_organization":"other"}'
+    { Invoke-AdoPreProvisionFixture } | Should -Throw '*duplicate keys*'
+    $f.Events | Should -Be @('wizard')
+    Test-Path (Join-Path $f.Root '.azure/preflight-test/maester-infrastructure-ownership.json') | Should -BeFalse
   }
 
   It 'leaves no ownership receipt and performs no ARM request when ADO preflight is denied' {
