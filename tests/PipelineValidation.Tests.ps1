@@ -159,6 +159,51 @@ Describe 'Maester assessment outcome boundary' {
       Should -Throw '*execution error in an assessment row*'
   }
 
+  It 'checks completion detail for <Id> with <Detail>' -ForEach @(
+    @{ Id = 'MT.1024.synthetic'; Detail = 'operational'; Blocked = $true }
+    @{ Id = 'MT.1070'; Detail = 'operational'; Blocked = $true }
+    @{ Id = 'MT.1106'; Detail = 'missing'; Blocked = $true }
+    @{ Id = 'MT.1107'; Detail = 'missing'; Blocked = $true }
+    @{ Id = 'MT.1108'; Detail = 'missing'; Blocked = $true }
+    @{ Id = 'MT.1109'; Detail = 'missing'; Blocked = $true }
+    @{ Id = 'MT.1110'; Detail = 'missing'; Blocked = $true }
+    @{ Id = 'MT.1070'; Detail = 'ordinary'; Blocked = $false }
+    @{ Id = 'MT.1024.synthetic'; Detail = 'ordinary'; Blocked = $false }
+    @{ Id = 'MT.10240.synthetic'; Detail = 'missing'; Blocked = $false }
+    @{ Id = 'MT.11060'; Detail = 'missing'; Blocked = $false }
+    @{ Id = 'MT.1005'; Detail = 'missing'; Blocked = $false }
+  ) {
+    $assertion = [Management.Automation.ErrorRecord]::new([Exception]::new('Synthetic assertion'), 'PesterAssertionFailed', 'InvalidResult', $null)
+    $assessment.Result = 'Failed'
+    $assessment.PassedCount = 0
+    $assessment.FailedCount = 1
+    $assessment.Tests[0] = [pscustomobject]@{
+      Id = $Id
+      Result = 'Failed'
+      ErrorRecord = @($assertion)
+      ResultDetail = switch -CaseSensitive ($Detail) {
+        'operational' { @{
+          TestSkipped = 'Error'
+          SkippedReason = 'An error occurred while running the test. Status: 401 (Unauthorized)'
+          TestResult = 'Error. An error occurred while running the test.'
+        } }
+        'ordinary' { @{
+          TestSkipped = ''
+          SkippedReason = $null
+          TestResult = 'Policy permits unauthorized devices and a catalog name contains Forbidden.'
+        } }
+      }
+    }
+    Set-Content -LiteralPath $path -Value '<testsuites failures="1" errors="0" />'
+    if ($Blocked) {
+      { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path } |
+        Should -Throw '*lacked completed policy evidence*'
+    }
+    else {
+      Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path | Should -Be 1
+    }
+  }
+
   It 'reports only a bounded count when an otherwise clean result is accompanied by errors' {
     $provider = [Management.Automation.ErrorRecord]::new([Exception]::new('private synthetic response'), 'ProviderFailure', 'PermissionDenied', $null)
     { Get-VerifiedMaesterFindingCount -Output @($assessment, $provider) -PesterExitCode 0 -ResultPath $path } |
