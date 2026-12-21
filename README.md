@@ -45,6 +45,23 @@ azd auth login --tenant-id $tenantId
 az login --tenant $tenantId
 ```
 
+If you prefer one sign-in for this deployment, configure `azd` to use the
+Azure CLI session. Run this in a shell with `AZD_CONFIG_DIR` set to the
+configuration directory you want to use for this lab, then check the account
+and tenant before provisioning.
+
+```powershell
+az login --tenant $tenantId
+az account show --subscription $subscriptionId --query '{account:user.name,tenant:tenantId,state:state}' --output json
+azd config set auth.useAzCliAuth true
+azd auth status
+```
+
+This setting applies to every environment that uses that `azd` configuration.
+Run `azd config unset auth.useAzCliAuth` in the same shell to return to the
+built-in sign-in. Azure DevOps project access must still pass the template's
+preprovision check.
+
 If Azure sign-in succeeds but the project preflight still returns `TF400813`,
 `401` or `403`, verify that the signed-in operator can open the selected Azure
 DevOps organization and project. Project membership and permission to create
