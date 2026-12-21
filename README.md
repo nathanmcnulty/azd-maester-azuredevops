@@ -104,8 +104,9 @@ For non-interactive runs (`azd up --no-prompt`), if `AZURE_RESOURCE_GROUP` is se
 - Renders and pushes pipeline files to Azure Repos.
 - Creates or reuses pipeline and validates first run (default enabled).
 
-When an existing empty repository is reused, teardown preserves that repository
-and its files. A repository created by the current environment is tracked and
+Setup reuses an existing repository only when it matches the selected project
+and repository name. Teardown preserves that repository and its files unless
+the environment already recorded creating it. A repository created by the current environment is tracked and
 removed by `azd down`.
 
 ## Permission lifecycle
