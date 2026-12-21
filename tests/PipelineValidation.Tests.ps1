@@ -87,7 +87,7 @@ Describe 'Maester assessment outcome boundary' {
     . ([scriptblock]::Create($functionAst.Extent.Text))
     $discoveryAst = $ast.Find({
       param($node)
-      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterRecommendationDiscovery'
+      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterAssessmentRequests'
     }, $true)
     . ([scriptblock]::Create($discoveryAst.Extent.Text))
     $outputInitializer = $ast.Find({
@@ -113,15 +113,18 @@ Describe 'Maester assessment outcome boundary' {
   }
 
   It 'distinguishes the MT.1024 request from unrelated or empty discovery at <Site>' -ForEach @(
-    @{ Site = 'exact-401'; Folder = 'Maester/Entra'; Line = 3; Status = 401; Blocked = $true }
-    @{ Site = 'exact-403'; Folder = 'Maester/Entra'; Line = 3; Status = 403; Blocked = $true }
-    @{ Site = 'empty-foreach'; Folder = 'Maester/Entra'; Line = 11; Status = 0; Blocked = $false }
-    @{ Site = 'foreign-file'; Folder = 'Other/Entra'; Line = 3; Status = 401; Blocked = $false }
+    @{ Site = 'exact-401'; Expected = '*could not read the Entra recommendations*'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 3; Status = 401; Blocked = $true }
+    @{ Site = 'exact-403'; Expected = '*could not read the Entra recommendations*'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 3; Status = 403; Blocked = $true }
+    @{ Site = 'empty-foreach'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 11; Status = 0; Blocked = $false }
+    @{ Site = 'foreign-file'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Other/Entra'; Line = 3; Status = 401; Blocked = $false }
+    @{ Site = 'entitlement-403'; Expected = '*unauthorized or forbidden Graph read*'; Folder = 'Maester/Entra'; File = 'Test-MtEntitlementManagementValidResourceRoles.Tests.ps1'; Line = 3; Status = 403; Blocked = $true }
+    @{ Site = 'entitlement-404'; Folder = 'Maester/Entra'; File = 'Test-MtEntitlementManagementDeletedGroups.Tests.ps1'; Line = 3; Status = 404; Blocked = $false }
+    @{ Site = 'unrelated-403'; Folder = 'Maester/Entra'; File = 'Test-Unrelated.Tests.ps1'; Line = 3; Status = 403; Blocked = $false }
   ) {
     $testRoot = Join-Path $TestDrive $Site
     $directory = Join-Path $testRoot $Folder
     $null = New-Item -ItemType Directory -Path $directory -Force
-    $file = Join-Path $directory 'Test-EntraRecommendations.Tests.ps1'
+    $file = Join-Path $directory $File
     $failure = if ($Status) { 'throw [Net.Http.HttpRequestException]::new("Synthetic denial", $null, [Net.HttpStatusCode]{0})' -f $Status }
     else { 'throw [ArgumentException]::new("Empty ForEach", "ForEach")' }
     Set-Content -LiteralPath $file -Value (@('# Fixture') * ($Line - 1) + $failure)
@@ -133,11 +136,11 @@ Describe 'Maester assessment outcome boundary' {
     Invoke-DiscoveryFixture -Path $file -ErrorVariable capturedErrors
     @($capturedErrors).Count | Should -BeGreaterThan 0
     if ($Blocked) {
-      { Assert-MaesterRecommendationDiscovery -TestsPath $testRoot -InvocationErrors $capturedErrors } |
-        Should -Throw '*could not read the Entra recommendations*'
+      { Assert-MaesterAssessmentRequests -TestsPath $testRoot -InvocationErrors $capturedErrors } |
+        Should -Throw $Expected
     }
     else {
-      { Assert-MaesterRecommendationDiscovery -TestsPath $testRoot -InvocationErrors $capturedErrors } |
+      { Assert-MaesterAssessmentRequests -TestsPath $testRoot -InvocationErrors $capturedErrors } |
         Should -Not -Throw
     }
   }

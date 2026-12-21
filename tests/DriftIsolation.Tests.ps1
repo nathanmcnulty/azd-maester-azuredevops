@@ -10,7 +10,7 @@ BeforeAll {
   $runnerAst = [Management.Automation.Language.Parser]::ParseInput($script:runner, [ref]$null, [ref]$null)
   $discovery = $runnerAst.Find({
     param($node)
-    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterRecommendationDiscovery'
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterAssessmentRequests'
   }, $true)
   . ([scriptblock]::Create($discovery.Extent.Text))
   $script:originalDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')

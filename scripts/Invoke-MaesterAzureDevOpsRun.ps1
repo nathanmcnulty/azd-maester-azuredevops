@@ -307,18 +307,36 @@ function Initialize-MaesterPipelineOutputFolder {
   return $folder.FullName
 }
 
-function Assert-MaesterRecommendationDiscovery {
+function Assert-MaesterAssessmentRequests {
   param([string]$TestsPath, [object[]]$InvocationErrors)
 
   # Locked Maester 2.2.0 catches MT.1024's request error before discovering rows.
   # Match that request site only, leaving assertions and empty-ForEach errors to their existing gates.
-  $recommendationsSuite = [IO.Path]::GetFullPath((Join-Path $TestsPath 'Maester/Entra/Test-EntraRecommendations.Tests.ps1'))
+  $entraSuiteDirectory = [IO.Path]::GetFullPath((Join-Path $TestsPath 'Maester/Entra'))
   $regexOptions = if ($IsWindows) { '(?im)' } else { '(?m)' }
-  $requestSite = $regexOptions + [regex]::Escape(", ${recommendationsSuite}: line 3") + '\r?$'
+  $entraCallSite = $regexOptions + [regex]::Escape(", ${entraSuiteDirectory}$([IO.Path]::DirectorySeparatorChar)")
+  $requestSite = $entraCallSite + 'Test-EntraRecommendations\.Tests\.ps1: line 3\r?$'
   if (@($InvocationErrors | Where-Object {
     $_ -is [Management.Automation.ErrorRecord] -and $_.ScriptStackTrace -cmatch $requestSite
   }).Count -gt 0) {
     throw 'Maester could not read the Entra recommendations during MT.1024 discovery.'
+  }
+  # Some entitlement controls catch denied reads and still emit ordinary-looking details.
+  # Use the locked test call site and typed HTTP status, preserving actual not-found findings.
+  $entitlementCallSite = $entraCallSite + 'Test-MtEntitlementManagement(?:DeletedGroups|InactivePolicies|OrphanedResources|ValidApprovers|ValidResourceRoles)\.Tests\.ps1: line 3\r?$'
+  foreach ($requestError in $InvocationErrors) {
+    if ($requestError -isnot [Management.Automation.ErrorRecord] -or $requestError.ScriptStackTrace -cnotmatch $entitlementCallSite) {
+      continue
+    }
+    $exception = $requestError.Exception
+    if ($exception -isnot [Net.Http.HttpRequestException]) { continue }
+    $status = $exception.StatusCode
+    if ($null -eq $status -and $exception.GetType().FullName -ceq 'Microsoft.Graph.PowerShell.Authentication.Helpers.HttpResponseException') {
+      $status = $exception.Response?.StatusCode
+    }
+    if ($status -in [Net.HttpStatusCode]::Unauthorized, [Net.HttpStatusCode]::Forbidden) {
+      throw 'A locked Maester entitlement control encountered an unauthorized or forbidden Graph read.'
+    }
   }
 }
 
@@ -809,7 +827,7 @@ try {
     $restoreDriftRoot = if ($null -eq $previousDriftRoot) { [System.Management.Automation.Language.NullString]::Value } else { $previousDriftRoot }
     [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
     if ($null -eq $invocationException -or $invocationException.Message -cne 'drift.stagingCleanupFailed') {
-      Assert-MaesterRecommendationDiscovery -TestsPath $testsRoot -InvocationErrors $assessmentInvocationErrors
+      Assert-MaesterAssessmentRequests -TestsPath $testsRoot -InvocationErrors $assessmentInvocationErrors
     }
   }
   Write-Host 'Maester execution completed.'

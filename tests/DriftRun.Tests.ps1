@@ -41,7 +41,7 @@ BeforeAll {
 '@
     $script:invokeBlock = [scriptblock]::Create($fixtureFunction + [Environment]::NewLine + $source.Substring($start, $end-$start))
     $ast = [Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$null, [ref]$null)
-    $discovery = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterRecommendationDiscovery'}, $true)
+    $discovery = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterAssessmentRequests'}, $true)
     . ([scriptblock]::Create($discovery.Extent.Text))
     $options = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-ApprovedDriftCliOptions'}, $true)
     . ([scriptblock]::Create($options.Extent.Text))
