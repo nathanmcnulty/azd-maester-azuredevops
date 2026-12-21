@@ -223,4 +223,18 @@ Describe 'Approved custom assessment artifacts' {
       { Assert-AzureDevOpsCustomAssessment @($result) 0 $junit $report } | Should -Throw '*custom.assessmentInvalid*'
     } $TestDrive
   }
+
+  It 'rejects an authorization-sensitive failed row without completion evidence in the custom lane' {
+    & $customModule {
+      $assertion = [Management.Automation.ErrorRecord]::new(
+        [Exception]::new('synthetic assertion'), 'PesterAssertionFailed', [Management.Automation.ErrorCategory]::InvalidResult, $null)
+      $assessment = [pscustomobject]@{
+        CurrentVersion = [version]'2.2.0'; EndOfJson = 'EndOfJson'; Result = 'Failed'; ErrorCount = 0
+        PassedCount = 0; FailedCount = 1; InvestigateCount = 0; SkippedCount = 0; NotRunCount = 0; TotalCount = 1
+        Tests = @([pscustomobject]@{ Id = 'MT.1070'; Result = 'Failed'; ErrorRecord = @($assertion); ResultDetail = @{} })
+      }
+      { Assert-AzureDevOpsCustomAssessment @($assessment) 1 'unused.xml' 'unused.html' } |
+        Should -Throw '*lacked completed policy evidence*'
+    }
+  }
 }

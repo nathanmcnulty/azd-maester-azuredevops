@@ -1462,6 +1462,7 @@ $pipelineRepoPath = $pipelineRepoPath.TrimStart('/')
 
 $templateContent = Get-Content -Path $pipelineTemplatePath -Raw
 $runnerScriptContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Invoke-MaesterAzureDevOpsRun.ps1') -Raw
+$authorizationAssessmentContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Maester.AssessmentAuthorization.psm1') -Raw
 $customAssessmentContent = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Maester.CustomTests.psm1') -Raw
 $moduleInstallerContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Install-LockedModules.ps1') -Raw
 $driftInputsContent = Get-Content -Path (Join-Path -Path $PSScriptRoot -ChildPath 'Maester.DriftInputs.psm1') -Raw
@@ -1500,6 +1501,10 @@ $pipelineFiles = @(
   [pscustomobject]@{
     Path = 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'
     Content = $runnerScriptContent
+  },
+  [pscustomobject]@{
+    Path = 'scripts/Maester.AssessmentAuthorization.psm1'
+    Content = $authorizationAssessmentContent
   },
   [pscustomobject]@{
     Path = 'scripts/Maester.CustomTests.psm1'
