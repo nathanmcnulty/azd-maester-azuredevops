@@ -433,7 +433,7 @@
       "evidence": [
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "cc57bd07b85dcfc02785286d691c67665668405a386f9c173bd93d4bb6eef7d6"
+          "sha256": "808617835bf8e61318209113374ac3dd3c4ce1478213af52d0f0e8929139591b"
         },
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
@@ -450,6 +450,7 @@
     "Optional Teams setup is not inventoried: Teams Reader or fallback Teams Administrator, RoleManagement.ReadWrite.Directory used by the shared advanced-setup connection, and its cleanup authority.",
     "Optional Azure setup is not inventoried: workload Reader at operator-selected subscription or management-group scopes and the operator authority used to create and remove those assignments.",
     "Optional report web app setup is not inventoried: workload Website Contributor, Group.Read.All and Directory.Read.All for group resolution, Application.ReadWrite.All, Directory.Read.All and DelegatedPermissionGrant.ReadWrite.All for Easy Auth, the tenant-wide openid/profile/email/User.Read delegated grant, and cleanup authority.",
-    "Cleanup authority and ownership boundaries for Azure RBAC, Microsoft Graph, Azure DevOps, Exchange, Teams, and web-app objects require separate review before any removal workflow is authorized."
+    "Cleanup authority and ownership boundaries for Azure RBAC, Microsoft Graph, Azure DevOps, Exchange, Teams, and web-app objects require separate review before any removal workflow is authorized.",
+    "Manual approved drift comparison adds no permission or collector and reuses the existing workload Blob publication route. Input acquisition, normalization/privacy, private Blob reader/retention review, and any future source collection authority remain outside this manifest and require separate evidence; existing runtime validation gates are unchanged."
   ]
 }

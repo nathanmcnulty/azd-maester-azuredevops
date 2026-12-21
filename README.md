@@ -10,6 +10,9 @@ Deploys a production-style Maester monitoring solution using Azure DevOps Pipeli
 - [Approved custom tests](docs/approved-custom-tests.md) as an explicit, separately qualified manual run.
 - Optional App Service + Easy Auth portal in WebApp mode
 
+Local setup and pipeline execution require **PowerShell 7.6 or newer**. See
+[development validation](docs/development.md) for the test and agent requirements.
+
 ## Quickstart (existing Azure DevOps project)
 
 After `azd init -t nathanmcnulty/azd-maester-azuredevops`, run from the template root:
@@ -142,3 +145,7 @@ only a repository created by the current environment is removed.
 - Maester Azure DevOps guide: https://maester.dev/docs/monitoring/azure-devops
 - Azure DevOps pipeline schedule syntax: https://learn.microsoft.com/azure/devops/pipelines/process/scheduled-triggers
 - Azure Developer CLI hooks: https://learn.microsoft.com/azure/developer/azure-developer-cli/azd-extensibility
+
+Configuration drift remains disabled: the runner isolates inherited drift input
+from the ordinary assessment. See [drift isolation and remaining gates](docs/drift-isolation.md)
+(MADO-011 and MADO-012).

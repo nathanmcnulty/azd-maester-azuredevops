@@ -457,6 +457,9 @@ function Invoke-MaesterAzureDevOpsCustomAssessment {
     $parameters.PassThru = $true
     $parameters.SkipVersionCheck = $true
     $parameters.DisableTelemetry = $true
+    $configuration = $parameters.PesterConfiguration
+    $configuration.Run.ExcludePath = @($configuration.Run.ExcludePath.Value) +
+      (Join-Path $testsPath 'Maester/Drift/MT1060Drift.tests.ps1')
     $parameters.PesterConfiguration.TestResult.Enabled = $true
     $parameters.PesterConfiguration.TestResult.OutputFormat = 'JUnitXml'
     $parameters.PesterConfiguration.TestResult.OutputPath = $junit
