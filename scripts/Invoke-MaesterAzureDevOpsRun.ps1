@@ -71,6 +71,97 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'Maester.AssessmentAuthorization.psm1') -ErrorAction Stop
+
+function Repair-MaesterRecommendationDiscovery {
+  param([Parameter(Mandatory)][string]$TestsPath)
+  $ErrorActionPreference = 'Stop'
+  # The locked suite swallows denied discovery and can also lose flattened Graph results.
+  # Patch only the private copy and verify the complete source before and after.
+  $path = Join-Path $TestsPath 'Maester/Entra/Test-EntraRecommendations.Tests.ps1'
+  $file = Get-Item -LiteralPath $path
+  if ($file -isnot [IO.FileInfo] -or $file.LinkType) { throw 'assessment.recommendationSourceInvalid' }
+  $source = [IO.File]::ReadAllText($path).TrimStart([char]0xFEFF).Replace("`r`n", "`n")
+  $encoding = [Text.UTF8Encoding]::new($false)
+  $originalHash = '5EDD5EEF9CA44CFDB8CA3A7E874B412B2659F5C17E7C3AF08D1799E29F5F294D'
+  $patchedHash = '55223C90250D8BDEC6DA9AC1886092C4935CD7EC670CF19B8CBB9A0CF6BB073A'
+  $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($encoding.GetBytes($source)))
+  if ($hash -cne $originalHash) { throw 'assessment.recommendationSourceUnrecognized' }
+  $beforeDiscovery = @'
+BeforeDiscovery {
+    try {
+        $EntraRecommendationsResponse = Invoke-MtGraphRequest -DisableCache -ApiVersion beta -RelativeUri 'directory/recommendations?$expand=impactedResources' -OutputType Hashtable
+        $EntraRecommendations = @($EntraRecommendationsResponse.value)
+        Write-Verbose "Found $($EntraRecommendations.Count) Entra recommendations"
+    } catch {
+        Write-Verbose 'Authentication needed. Please call Connect-MgGraph.'
+    }
+}
+'@
+  $afterDiscovery = @'
+BeforeDiscovery {
+    $graph = [uri](Get-MgEnvironment -Name (Get-MgContext).Environment -ErrorAction Stop).GraphEndpoint
+    if (-not $graph.IsAbsoluteUri -or $graph.Scheme -cne 'https') {
+        throw 'assessment.recommendationEndpointInvalid'
+    }
+    $path = '/beta/directory/recommendations'
+    $uri = [uri]::new($graph, $path + '?$expand=impactedResources')
+    $seenPages = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $seenIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $EntraRecommendations = @(
+        do {
+            if (-not $seenPages.Add($uri.AbsoluteUri)) { throw 'assessment.recommendationPageRepeated' }
+            $page = Invoke-MgGraphRequest -Method GET -Uri $uri -OutputType Hashtable -ErrorAction Stop
+            if ($page -isnot [Collections.IDictionary] -or $page['value'] -isnot [array]) {
+                throw 'assessment.recommendationResponseInvalid'
+            }
+            foreach ($recommendation in $page['value']) {
+                if ($recommendation -isnot [Collections.IDictionary] -or
+                    $recommendation['id'] -isnot [string] -or
+                    [string]::IsNullOrWhiteSpace($recommendation['id']) -or
+                    -not $seenIds.Add($recommendation['id']) -or
+                    $recommendation['displayName'] -isnot [string] -or
+                    [string]::IsNullOrWhiteSpace($recommendation['displayName']) -or
+                    $recommendation['status'] -isnot [string] -or
+                    [string]::IsNullOrWhiteSpace($recommendation['status'])) {
+                    throw 'assessment.recommendationRecordInvalid'
+                }
+                $recommendation
+            }
+            $next = $page['@odata.nextLink']
+            $uri = $null
+            if ($page.Contains('@odata.nextLink') -and
+                ($next -isnot [string] -or -not [uri]::TryCreate($next, [UriKind]::Absolute, [ref]$uri) -or
+                 $uri.Scheme -cne 'https' -or $uri.Authority -ine $graph.Authority -or
+                 $uri.UserInfo -or $uri.Fragment -or $uri.AbsolutePath -cne $path)) {
+                throw 'assessment.recommendationContinuationInvalid'
+            }
+        } while ($uri)
+    )
+}
+'@
+  $source = $source.Replace($beforeDiscovery, $afterDiscovery).Replace(
+    '-ForEach $EntraRecommendations {', '-ForEach $EntraRecommendations -AllowNullOrEmptyForEach {')
+  if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($encoding.GetBytes($source))) -cne $patchedHash) {
+    throw 'assessment.recommendationPatchInvalid'
+  }
+  if ($file.IsReadOnly) { $file.IsReadOnly = $false }
+  [IO.File]::WriteAllText($path, $source, $encoding)
+}
+
+function Copy-MaesterRecommendationSuite {
+  param([Parameter(Mandatory)][string]$SourcePath, [Parameter(Mandatory)][string]$StageRoot)
+
+  $source = Get-Item -LiteralPath $SourcePath -ErrorAction Stop
+  if ($source.LinkType -or (Get-ChildItem -LiteralPath $SourcePath -Recurse -Force -ErrorAction Stop |
+      Where-Object LinkType | Select-Object -First 1)) {
+    throw 'assessment.recommendationSuiteContainsLink'
+  }
+  $testPath = Join-Path $StageRoot 'maester-tests'
+  Copy-Item -LiteralPath $SourcePath -Destination $testPath -Recurse -Force -ErrorAction Stop
+  Repair-MaesterRecommendationDiscovery -TestsPath $testPath
+  $testPath
+}
 
 function ConvertTo-Bool {
   param([Parameter(Mandatory = $true)][string]$Value)
@@ -366,6 +457,7 @@ function Get-VerifiedMaesterFindingCount {
     switch -CaseSensitive ($test.Result) {
       'Failed' {
         if ($errors.Count -eq 0) { throw 'Maester reported a failed test without a policy assertion.' }
+        Assert-MaesterAuthorizationSensitiveFinding -Test $test
         $findingCount++
       }
       'Passed' { $passedCount++ }
@@ -748,6 +840,7 @@ $approvedDriftRun = $null
 $approvedDriftReceipt = $null
 $approvedDriftRunResult = $null
 $approvedDriftPrimaryFailure = $null
+$recommendationStage = $null
 
 try {
   if ($EnableApprovedDrift) {
@@ -796,6 +889,8 @@ try {
     throw "Could not locate the embedded Maester 2.2.0 tests under module path '$expectedMaesterRoot'."
   }
 
+  $recommendationStage = [IO.Directory]::CreateTempSubdirectory('maester-recommendations-').FullName
+  $testsRoot = Copy-MaesterRecommendationSuite -SourcePath $testsRoot -StageRoot $recommendationStage
   Write-Host "Using embedded Maester 2.2.0 tests from '$testsRoot'."
 
   if ($EnableCustomTests) {
@@ -869,6 +964,8 @@ try {
   }
 
   Write-Host 'Running Maester tests...'
+  $assessmentInvocationErrors = @()
+  $invocationException = $null
   # Pipelines must stay non-interactive; never allow device-code/browser auth prompts.
   $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
   try {
@@ -881,11 +978,11 @@ try {
         -OutputParent $approvedDriftRun.OutputParent `
         -TestsPath $testsRoot `
         -SuitePath (Join-Path $testsRoot 'Maester/Drift/MT1060Drift.tests.ps1') `
-        -MaesterInvokeParameters $maesterInvokeParameters
+        -MaesterInvokeParameters $maesterInvokeParameters -ErrorVariable assessmentInvocationErrors
     }
     else {
       [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
-      $assessmentOutput = @(Invoke-Maester @maesterInvokeParameters -PassThru 2>&1)
+      $assessmentOutput = @(Invoke-Maester @maesterInvokeParameters -PassThru -ErrorVariable assessmentInvocationErrors 2>&1)
     }
     $assessmentExitCode = $global:LASTEXITCODE
   }
@@ -901,6 +998,9 @@ try {
   finally {
     $restoreDriftRoot = if ($null -eq $previousDriftRoot) { [System.Management.Automation.Language.NullString]::Value } else { $previousDriftRoot }
     [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
+    if ($null -eq $invocationException -or $invocationException.Message -cne 'drift.stagingCleanupFailed') {
+      Assert-MaesterAssessmentRequests -TestsPath $testsRoot -InvocationErrors $assessmentInvocationErrors
+    }
   }
   Write-Host 'Maester execution completed.'
 
@@ -985,16 +1085,23 @@ catch {
   throw
 }
 finally {
-  if ($EnableApprovedDrift -and $null -ne $approvedDriftRun) {
-    try {
-      Remove-ApprovedDriftRunRoot
+  try {
+    if ($null -ne $recommendationStage) {
+      Remove-Item -LiteralPath $recommendationStage -Recurse -Force -ErrorAction Stop
     }
-    catch {
-      $failure = [InvalidOperationException]::new('drift.runCleanupFailed')
-      $failure.Data['RunRoot'] = $approvedDriftRun.Root
-      $failure.Data['CleanupException'] = $_.Exception
-      if ($null -ne $approvedDriftPrimaryFailure) { $failure.Data['PrimaryException'] = $approvedDriftPrimaryFailure }
-      throw $failure
+  }
+  finally {
+    if ($EnableApprovedDrift -and $null -ne $approvedDriftRun) {
+      try {
+        Remove-ApprovedDriftRunRoot
+      }
+      catch {
+        $failure = [InvalidOperationException]::new('drift.runCleanupFailed')
+        $failure.Data['RunRoot'] = $approvedDriftRun.Root
+        $failure.Data['CleanupException'] = $_.Exception
+        if ($null -ne $approvedDriftPrimaryFailure) { $failure.Data['PrimaryException'] = $approvedDriftPrimaryFailure }
+        throw $failure
+      }
     }
   }
 }

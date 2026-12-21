@@ -1,6 +1,7 @@
 #Requires -Version 7.6
 # Adapted from azd-maester-containerappjob 947aa005, Maester.CustomTests.psm1.
 Set-StrictMode -Version Latest
+Import-Module (Join-Path $PSScriptRoot 'Maester.AssessmentAuthorization.psm1') -ErrorAction Stop
 $ErrorActionPreference = 'Stop'
 if (-not $IsLinux) { throw 'Custom package tools require Linux.' }
 $script:MaxArchive = 8MB
@@ -409,6 +410,7 @@ function Assert-AzureDevOpsCustomAssessment {
   foreach ($test in $tests) {
     if ($test.Result -isnot [string] -or $test.Result -cnotin @('Passed','Failed','Skipped','NotRun','Investigate')) { throw 'custom.assessmentInvalid' }
     $counts[$test.Result]++
+    if ($test.Result -ceq 'Failed') { Assert-MaesterAuthorizationSensitiveFinding -Test $test }
     $records = @($test.ErrorRecord | Where-Object { $null -ne $_ })
     $allowed = switch -CaseSensitive ($test.Result) {
       'Failed' { 'PesterAssertionFailed' }
@@ -504,10 +506,11 @@ function Invoke-MaesterAzureDevOpsCustomAssessment {
     $parameters.PesterConfiguration.TestResult.OutputFormat = 'JUnitXml'
     $parameters.PesterConfiguration.TestResult.OutputPath = $junit
     Assert-MaesterCustomComposite $testsPath $inventory
+    $invocationErrors = @()
     $savedExitCode = Get-Variable LASTEXITCODE -Scope Global -ValueOnly -ErrorAction Ignore
     try {
       $global:LASTEXITCODE = -1
-      $output = @(Invoke-Maester @parameters -ErrorAction Stop 2>&1)
+      $output = @(Invoke-Maester @parameters -ErrorAction Stop -ErrorVariable invocationErrors 2>&1)
       $pesterExitCode = $global:LASTEXITCODE
     }
     finally {
@@ -517,6 +520,7 @@ function Invoke-MaesterAzureDevOpsCustomAssessment {
     if ($output.Where({ $_ -is [Management.Automation.ErrorRecord] }, 'First').Count) {
       throw 'custom.assessmentExecutionFailed'
     }
+    Assert-MaesterAssessmentRequests -TestsPath $testsPath -InvocationErrors $invocationErrors
     $report = Assert-AzureDevOpsCustomAssessment $output $pesterExitCode $junit (Join-Path $parameters.OutputFolder 'assessment.html')
     [pscustomobject]@{
       ReportPath = $report.Path
