@@ -10,7 +10,9 @@ Describe 'Azure DevOps setup entrypoint and reviewed planner integration (offlin
     Import-Module (Join-Path $script:entryScripts 'vendor/Azd.MaesterHooks/Maester-OwnershipJournal.psm1')
     $global:AdoEntrypointJournalOpen = (Get-Command Open-MaesterOwnershipJournal).ScriptBlock
     Import-Module (Join-Path $script:entryScripts 'Maester-AdoBootstrap.psm1') -Force
+    $global:AdoEntrypointTransportRequest = & (Get-Module Maester-AdoBootstrap) { (Get-Command Invoke-MaesterAdoRequest).ScriptBlock }
     Import-Module (Join-Path $script:entryScripts 'Maester-SetupConsent.psm1') -Force
+    Import-Module (Join-Path $script:entryScripts 'PipelineValidation.Core.psm1') -Force
     $script:entryAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $script:entryScripts 'Setup-PostDeploy.ps1'), [ref]$null, [ref]$null)
     # Load unchanged helper definitions first, so script-local functions can be
     # mocked rather than shadowing Pester mocks when the entrypoint executes.
@@ -107,7 +109,11 @@ Describe 'Azure DevOps setup entrypoint and reviewed planner integration (offlin
       }
       if ($Uri -ceq 'https://dev.azure.com/org/_apis/connectionData?api-version=7.1-preview.1') { return [pscustomobject]@{ instanceId = $f.OrganizationId } }
       if ($Uri -like '*/projects/project?*') { return $f.Project }
-      if ($Uri.Contains('/git/repositories?')) { return [pscustomobject]@{ value = @($f.Repository | Where-Object { $_ }) } }
+      if ($Uri.Contains('/git/repositories?')) {
+        $inventory = [pscustomobject]@{ value = @($f.Repository | Where-Object { $_ }) + $f.OtherRepositories }
+        if ($f.RepositoryContinuation) { $inventory | Add-Member continuationToken 'next-page' }
+        return $inventory
+      }
       if ($Uri.Contains('/serviceendpoint/endpoints?')) { return [pscustomobject]@{ value = @($f.Endpoint | Where-Object { $_ }) } }
       if ($Uri -like '*/pipelinePermissions/*') { return [pscustomobject]@{ allPipelines = @{ authorized = [bool]$f.BroadAuthorization }; pipelines = @(if ($f.FullyGranted) { @(@{ id = $f.Pipeline.id; authorized = $true }) } elseif ($f.Authorized.ContainsKey($Uri)) { @($f.Authorized[$Uri]) } else { @() }) } }
       if ($Uri.Contains('/build/definitions?')) { return [pscustomobject]@{ value = @($f.Pipeline | Where-Object { $_ }) } }
@@ -131,6 +137,7 @@ Describe 'Azure DevOps setup entrypoint and reviewed planner integration (offlin
         AdoRepositoryName = 'repo'; AdoPipelineName = 'pipeline'; AdoServiceConnectionName = 'connection'
       }
       foreach ($key in $Overrides.Keys) { $parameters[$key] = $Overrides[$key] }
+      $global:AdoEntrypointFixture.SeedAccessOwnership = [bool]$Overrides['Apply'] -and $global:AdoEntrypointFixture.OwnAccessTargets
       if ($ActualFile) { & (Join-Path $script:entryScripts 'Setup-PostDeploy.ps1') @parameters }
       else { & $script:entryMain @parameters }
     }
@@ -195,6 +202,7 @@ if ($Apply) {
     $journalRoot = New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))
     $global:AdoEntrypointFixture = @{
       OwnershipRoot = $journalRoot.FullName;
+      OwnAccessTargets = $true; SeedAccessOwnership = $false
       ScriptsRoot = $script:entryScripts; GrantFixture = $script:grantFixture; Tenant = $tenant; Subscription = $subscription; Operator = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
       OrganizationId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; Project = $project; Repository = $repo; Endpoint = $endpoint; Application = $app; Principal = $principal; Federations = @($fic)
       NewRepository = $repo; NewEndpoint = $endpoint; NewApplication = $app; NewPrincipal = $principal; NewFederation = $fic
@@ -205,7 +213,8 @@ if ($Apply) {
       SubscriptionMetadata = @{ id = "/subscriptions/$subscription"; subscriptionId = $subscription; tenantId = $tenant; displayName = 'Offline subscription'; state = 'Enabled' }
       Context = [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = $subscription; Name = 'Offline subscription' }; Tenant = [pscustomobject]@{ Id = $tenant } }
       Storage = [pscustomobject]@{ id = "/subscriptions/$subscription/resourceGroups/rg-offline/providers/Microsoft.Storage/storageAccounts/offlineaccount"; name = 'offlineaccount'; type = 'Microsoft.Storage/storageAccounts'; tags = @{ workload = 'maester'; solution = 'azure-devops'; environment = 'offline'; managedBy = 'azd' } }
-      Pipeline = [pscustomobject]@{ id = 12; name = 'pipeline'; revision = 3; project = $project; repository = [pscustomobject]@{ id = $repo.id; defaultBranch = 'refs/heads/main' }; process = [pscustomobject]@{ yamlFilename = '/azure-pipelines.yml' } }
+      Pipeline = [pscustomobject]@{ id = 12; name = 'pipeline'; revision = 3; project = $project; repository = [pscustomobject]@{ id = $repo.id; type = 'TfsGit'; defaultBranch = 'refs/heads/main' }; process = [pscustomobject]@{ yamlFilename = '/azure-pipelines.yml' } }
+      OtherRepositories = @(); RepositoryContinuation = $false; OwnedDefinitionOverrides = @{}
     }
     $global:AdoEntrypointFixture.NewPipeline = $global:AdoEntrypointFixture.Pipeline | ConvertTo-Json -Depth 20 | ConvertFrom-Json
     $global:LASTEXITCODE = 0
@@ -219,7 +228,30 @@ if ($Apply) {
       $f = $global:AdoEntrypointFixture
       if ($f.Events[-1] -cne 'ExternalSetupStarted') { throw 'Setup journal opened before its durable infrastructure setup marker.' }
       $f.Events.Add('OwnershipJournalOpen')
-      & $global:AdoEntrypointJournalOpen -ProjectRoot $f.OwnershipRoot -Binding $Binding
+      $session = & $global:AdoEntrypointJournalOpen -ProjectRoot $f.OwnershipRoot -Binding $Binding
+      if ($f.SeedAccessOwnership) {
+        $expected = @{organizationId=$f.OrganizationId;projectId=$f.Project.id}
+        $records = (Get-MaesterOwnershipJournal -Session $session).records
+        foreach ($target in @(
+          @{kind='AdoRepository';ids=@{repositoryId=$f.Repository.id}}
+          @{kind='AdoServiceConnection';ids=@{serviceConnectionId=$f.Endpoint.id}}
+          @{kind='AdoPipeline';ids=@{pipelineId=[string]$f.Pipeline.id;pipelineRevision=[string]$f.Pipeline.revision}}
+        )) {
+          if ($target.kind -cin @($records | ForEach-Object kind)) { continue }
+          $tuple = if ($target.kind -ceq 'AdoPipeline') {
+            $expected + @{repositoryId=$f.Repository.id;yamlPath=$f.Pipeline.process.yamlFilename;branch=$f.Pipeline.repository.defaultBranch}
+          } else { $expected }
+          if ($target.kind -ceq 'AdoPipeline') {
+            foreach ($key in $f.OwnedDefinitionOverrides.Keys) {
+              if ($key -ceq 'pipelineRevision') { $target.ids[$key] = $f.OwnedDefinitionOverrides[$key] }
+              else { $tuple[$key] = $f.OwnedDefinitionOverrides[$key] }
+            }
+          }
+          $record = Start-MaesterOwnedOperation -Session $session -Key $target.kind -Kind $target.kind -Ownership Created -PlanHash ('a' * 64) -Expected $tuple
+          $null = Complete-MaesterOwnedOperation -Session $session -OperationId $record.operationId -ExactIds $target.ids
+        }
+      }
+      return $session
     }
     Mock Get-Module { [pscustomobject]@{ Name = $Name } } -ParameterFilter { $ListAvailable -and $Name -in @('ADOPS', 'ExchangeOnlineManagement') }
     Mock Set-Location { }
@@ -314,7 +346,7 @@ if ($Apply) {
   AfterAll {
     Remove-Module Maester-AdoBootstrap, Maester-SetupConsent, Maester-SetupHelpers, Maester-ConsentPlan -Force -ErrorAction SilentlyContinue
     Remove-Item function:az, function:azd, function:git, function:Invoke-AdoEntrypointGraphFixture, function:Invoke-AdoEntrypointAdoFixture -ErrorAction SilentlyContinue
-    Remove-Variable AdoEntrypointFixture -Scope Global -ErrorAction SilentlyContinue
+    Remove-Variable AdoEntrypointFixture, AdoEntrypointTransportRequest -Scope Global -ErrorAction SilentlyContinue
   }
 
   It 'runs the entire default entrypoint as a stable no-write aggregate plan' {
@@ -331,6 +363,83 @@ if ($Apply) {
     Should -Invoke Connect-ADOPS -Times 0 -Exactly
     Should -Invoke Register-MaesterExternalSetupStarted -Times 0 -Exactly
     Should -Invoke Open-MaesterOwnershipJournal -Times 0 -Exactly
+  }
+
+  It 'ignores an unrelated empty repository in both reuse and explicitly approved creation: <_>' -ForEach @('reuse','create') {
+    $f = $global:AdoEntrypointFixture
+    $f.OtherRepositories = @(@{ id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'; name = 'empty-unrelated'; project = $f.Project })
+    if ($_ -eq 'reuse') {
+      $plan = Invoke-OfflineAdoEntrypoint -ActualFile
+      $plan.details.pipelineInventory.pipeline.repositoryId | Should -BeExactly $f.Repository.id
+      Assert-NoAdoEntrypointWrites
+    } else {
+      $f.Repository = $null
+      $plan = Invoke-OfflineAdoEntrypoint @{ Bootstrap = $true } -ActualFile
+      $operation = @($plan.details.operations | Where-Object kind -CEQ 'Repository')[0]
+      $operation.body.name | Should -BeExactly 'repo'
+      $operation.body.project.id | Should -BeExactly $f.Project.id
+      $result = Invoke-OfflineAdoEntrypoint @{ ApplyBootstrap = $true; ApprovedBootstrapPlanHash = $plan.planHash } -ActualFile
+      $result.Snapshot.repository.name | Should -BeExactly 'repo'
+      @($f.Writes | Where-Object { $_.provider -ceq 'ADO' -and $_.uri -like '*/git/repositories?*' }) | Should -HaveCount 1
+    }
+  }
+
+  It 'blocks bootstrap on an ambiguous or incomplete selected repository inventory: <_>' -ForEach @('duplicate','continuation') {
+    $f = $global:AdoEntrypointFixture
+    if ($_ -eq 'duplicate') {
+      $f.OtherRepositories = @($f.Repository)
+      $message = '*inventory is ambiguous*'
+    } else {
+      $f.Repository = $null
+      $f.OtherRepositories = @()
+      $f.RepositoryContinuation = $true
+      $message = '*Paginated identity inventory*'
+    }
+    { Invoke-OfflineAdoEntrypoint @{ Bootstrap = $true } -ActualFile } | Should -Throw $message
+    Assert-NoAdoEntrypointWrites
+  }
+
+  It 'checkpoints a contradictory repository creation without granting access to it: <_>' -ForEach @('name','project') {
+    $f = $global:AdoEntrypointFixture
+    $f.Repository = $null
+    $plan = Invoke-OfflineAdoEntrypoint @{ Bootstrap = $true } -ActualFile
+    $f.NewRepository = $f.NewRepository | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    if ($_ -eq 'name') { $f.NewRepository.name = 'other-repo' }
+    else { $f.NewRepository.project.id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }
+    { Invoke-OfflineAdoEntrypoint @{ ApplyBootstrap = $true; ApprovedBootstrapPlanHash = $plan.planHash } -ActualFile } |
+      Should -Throw '*Repository creation returned a name or project outside*'
+    $journal = Get-Content -LiteralPath (Join-Path $f.OwnershipRoot '.azure/offline/maester-setup-ownership.json') -Raw | ConvertFrom-Json
+    $records = @($journal.records)
+    $records | Should -HaveCount 1
+    $records[0].exactIds.repositoryId | Should -BeExactly $f.NewRepository.id
+    $records[0].state | Should -BeExactly 'conflict'
+    @($f.Writes | Where-Object provider -CEQ 'ADO') | Should -HaveCount 1
+    $f.GraphApplied | Should -HaveCount 0
+  }
+
+  It 'preserves preexisting access when an Entra inventory read fails' {
+    $f = $global:AdoEntrypointFixture
+    $f.FullyGranted = $true
+    Mock Invoke-GraphRestRequest -ModuleName Maester-AdoBootstrap {
+      throw 'Synthetic Entra application inventory failure.'
+    } -ParameterFilter { $Method -ceq 'GET' -and $Uri -like '*/applications?*' }
+    { Invoke-OfflineAdoEntrypoint -ActualFile } | Should -Throw '*Synthetic Entra application inventory failure*'
+    Assert-NoAdoEntrypointWrites
+  }
+
+  It 'rejects new grants when an owned definition receipt has a mismatched <_>' -ForEach @('branch','yamlPath','pipelineRevision') {
+    $f = $global:AdoEntrypointFixture
+    $field = $_
+    $f.OwnAccessTargets = $true
+    $f.OwnedDefinitionOverrides[$field] = switch ($field) {
+      branch { "refs/heads/ma$([char]0x00ad)in" }
+      yamlPath { "/azure-pipe$([char]0x00ad)lines.yml" }
+      pipelineRevision { '2' }
+    }
+    $plan = Invoke-OfflineAdoEntrypoint -ActualFile
+    { Invoke-OfflineAdoEntrypoint @{ Apply = $true; ApprovedPlanHash = $plan.planHash } -ActualFile } |
+      Should -Throw '*differs from the exact owned definition receipt*'
+    Assert-NoAdoEntrypointWrites
   }
 
   It 'loads setup identity bootstrap scope choice and recipient from the verified named environment in a fresh shell' {
@@ -422,6 +531,72 @@ if ($Apply) {
     Assert-NoAdoEntrypointWrites
     Should -Invoke Register-MaesterExternalSetupStarted -Times 0 -Exactly
     Should -Invoke Open-MaesterOwnershipJournal -Times 0 -Exactly
+  }
+  It 'fails the real access entrypoint before Graph, ARM or ADO writes for a missing grant on adopted targets' {
+    $f = $global:AdoEntrypointFixture
+    $f.OwnAccessTargets = $false
+    $f.Environment.AZDO_PIPELINE_CREATED = 'true'
+    $f.Environment.AZDO_PIPELINE_ID = [string]$f.Pipeline.id
+    $f.Environment.AZDO_PIPELINE_REVISION = [string]$f.Pipeline.revision
+    $f.Environment.AZDO_PIPELINE_BRANCH = $f.Pipeline.repository.defaultBranch
+    $f.Environment.AZDO_PIPELINE_YAML_PATH = $f.Pipeline.process.yamlFilename
+    $plan = Invoke-OfflineAdoEntrypoint -ActualFile
+    { Invoke-OfflineAdoEntrypoint @{ Apply=$true; ApprovedPlanHash=$plan.planHash } -ActualFile } | Should -Throw '*resource is adopted*'
+    Assert-NoAdoEntrypointWrites
+    $journal = Get-Content -LiteralPath (Join-Path $f.OwnershipRoot '.azure/offline/maester-setup-ownership.json') -Raw | ConvertFrom-Json -AsHashtable
+    $journal.records.Count | Should -Be 0
+  }
+
+  It 'refuses a matching individual grant and synthetic ETag when all-pipelines inventory is <_>' -ForEach @(
+    'omitted', 'null object', 'scalar object', 'partial object', 'null flag', 'string flag', 'array flag'
+  ) {
+    $f = $global:AdoEntrypointFixture
+    $f.FullyGranted = $true
+    $parameters = @{ PushPipelineFiles = $false; ScheduleCron = ''; ValidatePipelineRun = $true }
+    $plan = Invoke-OfflineAdoEntrypoint $parameters -ActualFile
+    $inventory = @{ pipelines = @(@{ id = [int]$f.Pipeline.id; authorized = $true }) }
+    switch ($_) {
+      'null object' { $inventory.allPipelines = $null }
+      'scalar object' { $inventory.allPipelines = $false }
+      'partial object' { $inventory.allPipelines = @{} }
+      'null flag' { $inventory.allPipelines = @{ authorized = $null } }
+      'string flag' { $inventory.allPipelines = @{ authorized = 'false' } }
+      'array flag' { $inventory.allPipelines = @{ authorized = @($false) } }
+    }
+    $f.MalformedPermissionInventory = [pscustomobject]$inventory
+    Mock Invoke-AdoRestMethod -ModuleName Maester-AdoBootstrap {
+      [pscustomobject]@{
+        StatusCode = 200
+        Content = ($global:AdoEntrypointFixture.MalformedPermissionInventory | ConvertTo-Json -Depth 6 -Compress)
+        ContinuationToken = ''
+        ETag = '"synthetic-validator"'
+      }
+    } -ParameterFilter { $Uri -like '*/pipelinePermissions/repository/*' -and $Method -ceq 'GET' }
+    Mock Invoke-MaesterAdoRequest -ModuleName Maester-AdoBootstrap {
+      & $global:AdoEntrypointTransportRequest -Uri $Uri -TenantId $TenantId
+    } -ParameterFilter { $Uri -like '*/pipelinePermissions/repository/*' -and (!$Method -or $Method -ceq 'GET') }
+    $parameters.Apply = $true
+    $parameters.ApprovedPlanHash = $plan.planHash
+    { Invoke-OfflineAdoEntrypoint $parameters -ActualFile } | Should -Throw '*Unreadable Azure DevOps pipeline authorization inventory*'
+    Assert-NoAdoEntrypointWrites
+    Should -Invoke Invoke-AdoRestMethod -ModuleName Maester-AdoBootstrap -Times 1 -Exactly -ParameterFilter { $Uri -like '*/pipelinePermissions/repository/*' -and $Method -ceq 'GET' }
+    Should -Invoke Invoke-MaesterAdoRequest -ModuleName Maester-AdoBootstrap -Times 0 -Exactly -ParameterFilter { $Method -ceq 'PATCH' }
+    Should -Invoke Invoke-ADOPSRestMethod -Times 0 -Exactly -ParameterFilter { $Method -ceq 'POST' }
+    Should -Invoke Register-MaesterExternalSetupStarted -Times 0 -Exactly
+  }
+
+  It 'queues an approved validator with explicit Boolean false and a matching individual grant without changing permissions' {
+    $f = $global:AdoEntrypointFixture
+    $f.FullyGranted = $true
+    $parameters = @{ PushPipelineFiles = $false; ScheduleCron = ''; ValidatePipelineRun = $true }
+    $plan = Invoke-OfflineAdoEntrypoint $parameters -ActualFile
+    $plan.details.adoAccess.operations | Should -HaveCount 0
+    $parameters.Apply = $true
+    $parameters.ApprovedPlanHash = $plan.planHash
+    $null = Invoke-OfflineAdoEntrypoint $parameters -ActualFile
+    @($f.Writes | Where-Object provider -CEQ 'Run') | Should -HaveCount 1
+    Should -Invoke Invoke-MaesterAdoRequest -ModuleName Maester-AdoBootstrap -Times 0 -Exactly -ParameterFilter { $Method -ceq 'PATCH' }
+    @($plan.details.graphPlan.missing) | Should -HaveCount 0
   }
   It 'rejects an aggregate approval after selected capability or publication input changes: <_>' -ForEach @('mail', 'report', 'profile', 'schedule', 'run', 'push', 'definition', 'branch') {
     $change = $_
@@ -624,7 +799,12 @@ if ($Apply) {
     $null = Invoke-OfflineAdoEntrypoint @{ PushPipelineFiles = $false; ScheduleCron = ''; ValidatePipelineRun = $true; Apply = $true; ApprovedPlanHash = $plan.planHash } -ActualFile
     $global:AdoEntrypointFixture.GraphApplied.Count | Should -Be 1
     Should -Invoke Start-ADOPSPipeline -Times 0 -Exactly
-    Should -Invoke Invoke-ADOPSRestMethod -Times 1 -Exactly -ParameterFilter { $Method -ceq 'POST' -and $Uri -like 'https://dev.azure.com/org/project/_apis/pipelines/12/runs?*pipelineVersion=3*' }
+    Should -Invoke Invoke-ADOPSRestMethod -Times 1 -Exactly -ParameterFilter {
+      $Method -ceq 'POST' -and $Uri -ceq "https://dev.azure.com/org/$($global:AdoEntrypointFixture.Project.id)/_apis/pipelines/12/runs?pipelineVersion=3&api-version=7.1"
+    }
+    Should -Invoke Invoke-ADOPSRestMethod -Times 1 -Exactly -ParameterFilter {
+      $Method -ceq 'GET' -and $Uri -ceq "https://dev.azure.com/org/$($global:AdoEntrypointFixture.Project.id)/_apis/pipelines/12/runs/23?api-version=7.1-preview.1"
+    }
     $run = @($global:AdoEntrypointFixture.Writes | Where-Object provider -eq 'Run')[0]
     $body = if ($run.body -is [string]) { $run.body | ConvertFrom-Json } else { $run.body }
     $body.resources.repositories.self.refName | Should -BeExactly 'refs/heads/main'
@@ -889,6 +1069,12 @@ if ($Apply) {
     $prepared = Invoke-OfflineAdoEntrypoint @{ ApplyPipeline = $true; ApprovedPipelinePlanHash = $plan.planHash; ValidatePipelineRun = $true } -ActualFile
     $prepared.Pipeline.id | Should -Be 12
     $prepared.SourceCommit | Should -BeExactly ('a' * 40)
+    $journal = Get-Content -LiteralPath (Join-Path $f.OwnershipRoot '.azure/offline/maester-setup-ownership.json') -Raw | ConvertFrom-Json
+    $pipelineReceipt = @($journal.records | Where-Object kind -CEQ 'AdoPipeline')[0]
+    $pipelineReceipt.expected.branch | Should -BeExactly 'refs/heads/main'
+    $pipelineReceipt.expected.yamlPath | Should -BeExactly '/azure-pipelines.yml'
+    $pipelineReceipt.exactIds.pipelineRevision | Should -BeExactly '3'
+    $pipelineReceipt.state | Should -BeExactly 'applied'
     $f.GraphApplied.Count | Should -Be 0
     @($f.Writes | Where-Object { $_.provider -in @('ADO', 'ARM', 'Graph', 'Run') }).Count | Should -Be 0
     $yaml = ($f.PushedFiles | Where-Object Path -eq 'azure-pipelines.yml').Content

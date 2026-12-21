@@ -15,6 +15,12 @@ Import-Module (Join-Path $root 'scripts/Maester.DriftInputs.psm1') -Force
 Import-Module (Join-Path $root 'scripts/Maester.DriftRun.psm1') -Force
 Import-Module (Join-Path $root 'scripts/Maester.AssessmentEvidence.psm1') -Force
 $source = Get-Content (Join-Path $root 'scripts/Invoke-MaesterAzureDevOpsRun.ps1') -Raw
+$runnerAst = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$null)
+$findingGate = $runnerAst.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-VerifiedMaesterFindingCount'
+}, $true)
+. ([scriptblock]::Create($findingGate.Extent.Text))
 $start = $source.IndexOf('$pesterConfiguration = New-PesterConfiguration')
 $end = $source.IndexOf("Write-Host 'Running Maester tests...'", $start)
 $configBlock = [scriptblock]::Create($source.Substring($start, $end - $start))
@@ -78,6 +84,8 @@ try {
             . $invokeBlock
             $r = $approvedDriftRunResult.Result
             $health = Get-MaesterAssessmentEvidence -Output @($r) -JunitPath $approvedDriftRunResult.JunitPath -TestsPath $testsRoot -ReportPath $approvedDriftRunResult.OutputHtmlPath
+            $findingCount = Get-VerifiedMaesterFindingCount -Output @($r) -PesterExitCode $assessmentExitCode -ResultPath $approvedDriftRunResult.JunitPath
+            if ($findingCount -ne $health.Counts.FailedCount) { throw 'The drift Pester exit check and assessment evidence disagree.' }
             if ([string]$r.CurrentVersion -cne '2.3.0' -or $r.TotalCount -ne 11 -or $r.PassedCount -ne 9 -or $r.FailedCount -ne 2 -or $r.ErrorCount -ne 0) { throw 'Unexpected real 2.3.0 drift accounting.' }
             if (Test-Path $approvedDriftReceipt.StageRoot) { throw 'Prepared stage was not cleaned.' }
             $actualAmbient = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')

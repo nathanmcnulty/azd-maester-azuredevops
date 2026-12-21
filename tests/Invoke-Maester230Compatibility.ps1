@@ -20,6 +20,12 @@ if (@(Get-ChildItem $bundle -Recurse -File -Filter '*.Tests.ps1').Count -ne 519)
 $root = Split-Path $PSScriptRoot -Parent
 $runner = Get-Content (Join-Path $root 'scripts/Invoke-MaesterAzureDevOpsRun.ps1') -Raw
 Import-Module (Join-Path $root 'scripts/Maester.AssessmentEvidence.psm1') -Force
+$runnerAst = [Management.Automation.Language.Parser]::ParseInput($runner, [ref]$null, [ref]$null)
+$findingGate = $runnerAst.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-VerifiedMaesterFindingCount'
+}, $true)
+. ([scriptblock]::Create($findingGate.Extent.Text))
 $configStart = $runner.IndexOf('$pesterConfiguration = New-PesterConfiguration')
 $configEnd = $runner.IndexOf("Write-Host 'Running Maester tests...'", $configStart)
 $invokeStart = $configEnd
@@ -85,6 +91,8 @@ Describe 'Release compatibility' {
         try {
             . $invokeBlock
             $assessmentEvidence = Get-MaesterAssessmentEvidence -Output $maesterOutput -JunitPath $resultsXmlPath -TestsPath $testsRoot -ReportPath $outputHtmlPath
+            $findingCount = Get-VerifiedMaesterFindingCount -Output $maesterOutput -PesterExitCode $assessmentExitCode -ResultPath $resultsXmlPath
+            if ($findingCount -ne $assessmentEvidence.Counts.FailedCount) { throw 'The live Pester exit check and assessment evidence disagree.' }
         } catch { $failure = $_.Exception.Message }
         if ([Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process') -cne 'unapproved-inherited-fixture') { throw 'Ambient drift state was not restored.' }
         if ($mode -eq 'policy') {

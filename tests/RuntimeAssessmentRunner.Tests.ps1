@@ -79,6 +79,7 @@ Describe 'Complete Azure DevOps runner assessment boundary (offline)' {
       $errors = if ($global:RuntimeAssessmentHarness.Mode -eq 'engine-error') {1} else {0}
       $disabled = if ($global:RuntimeAssessmentHarness.Mode -eq 'core-skipped') {4} else {3}
       Set-Content $PesterConfiguration.TestResult.OutputPath.Value "<testsuites tests=`"5`" errors=`"$errors`" failures=`"1`" disabled=`"$disabled`" />"
+      $global:LASTEXITCODE = if ($global:RuntimeAssessmentHarness.Mode -eq 'invalid-exit') { 0 } else { 1 }
       $r
     }
   }
@@ -118,10 +119,11 @@ Describe 'Complete Azure DevOps runner assessment boundary (offline)' {
     $r.Permissions.DeclaredReadRoleCount | Should -Be 8
     $r.Assessment.Counts.TotalCount | Should -Be 5
   }
-  It 'rejects <_> before any publication, mail or successful receipt' -ForEach @('maester-error','permission-error','engine-error','core-skipped','no-report','duplicate-output') {
+  It 'rejects <_> before any publication, mail or successful receipt' -ForEach @('maester-error','permission-error','engine-error','core-skipped','no-report','duplicate-output','invalid-exit') {
     $global:RuntimeAssessmentHarness.Mode=$_
     $global:RuntimeAssessmentHarness.Scopes += 'Mail.Send'
-    { & (Join-Path $stagedScripts 'Invoke-MaesterAzureDevOpsRun.ps1') @run -IncludeMailSend true -MailRecipient 'recipient@example.invalid' -FailOnTestFailures false } | Should -Throw '*assessment.*'
+    $expectedError = if ($_ -eq 'invalid-exit') { '*do not reconcile with the completed Pester run*' } else { '*assessment.*' }
+    { & (Join-Path $stagedScripts 'Invoke-MaesterAzureDevOpsRun.ps1') @run -IncludeMailSend true -MailRecipient 'recipient@example.invalid' -FailOnTestFailures false } | Should -Throw $expectedError
     $global:RuntimeAssessmentHarness.Uploads | Should -Be 0
     $global:RuntimeAssessmentHarness.Mail | Should -Be 0
     Test-Path (Join-Path $working 'test-results/assessment-evidence.json') | Should -BeFalse

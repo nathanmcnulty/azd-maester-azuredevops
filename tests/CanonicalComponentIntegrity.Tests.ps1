@@ -5,9 +5,9 @@ Describe 'Reviewed canonical component and permission evidence' {
     $hooks = @($lock.components | Where-Object id -eq 'maester-azd-hooks')[0]
   }
   It 'pins the reviewed consent components and validates every vendored hash' {
-    $hooks.version | Should -Be '3.1.1'
+    $hooks.version | Should -Be '4.3.2'
     $hooks.sourceRepository | Should -Be 'https://github.com/nathanmcnulty/azd-reference'
-    $hooks.sourceRevision | Should -Be 'def75ea1d03636ebae234c5e0b9c0fda25f0f9bf'
+    $hooks.sourceRevision | Should -Be '0d7f4480b545f6e3a715d8f29a46c0ec539f010b'
     $hooks.files.Count | Should -Be 13
     $coordinator = @($lock.components | Where-Object id -eq 'graph-delegated-authentication')[0]
     $coordinator.version | Should -Be '1.1.0'

@@ -43,7 +43,8 @@ Describe 'Reviewed Maester 2.3.0 runtime contract' {
     foreach ($code in 'exchangeConnectionFailed','complianceConnectionFailed','teamsConnectionFailed') { $runner | Should -Match "throw 'assessment.$code'" }
   }
   It 'validates both ordinary and isolated approved-drift result health' {
-    $runner | Should -Match 'Get-MaesterAssessmentEvidence -Output @\(\$approvedDriftRunResult.Result\)'
+    $runner | Should -Match '\$maesterOutput = @\(\$approvedDriftRunResult.Result\)\s+\$assessmentEvidence = Get-MaesterAssessmentEvidence -Output \$maesterOutput'
+    $runner | Should -Match 'Get-VerifiedMaesterFindingCount -Output \$maesterOutput -PesterExitCode \$assessmentExitCode'
     $runner | Should -Match "throw 'drift.optionalCapabilitiesUnsupported'"
     $runner | Should -Match 'Assert-MaesterReportPrivacyRestored -Expected \$reportPrivacyBefore'
     $pipeline | Should -Not -Match 'EnableApprovedDrift|DriftInputRoot'

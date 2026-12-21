@@ -46,7 +46,19 @@ Describe 'Actual setup and pipeline target control flow (offline)' {
     function Connect-ADOPS { param($Organization, $OAuthToken, [switch]$SkipVerification) $global:AdoGuardFixture.AdoConnections++ }
     function Get-ADOPSPipeline { param($Project,$Name,$Organization) [pscustomobject]@{id=7} }
     function Start-ADOPSPipeline { param($Project,$Name,$Branch,$Organization) $global:AdoGuardFixture.Builds++; [pscustomobject]@{id=9;state='completed';result='succeeded'} }
-    function Invoke-ADOPSRestMethod { param($Method,$Uri) [pscustomobject]@{state='completed';result=$global:AdoGuardFixture.Result} }
+    function Invoke-ADOPSRestMethod {
+      param($Method,$Uri,$Body)
+      if ($Uri -like '*/build/definitions/7?*') { return $global:AdoGuardFixture.Definition }
+      if ($Method -eq 'POST') {
+        $global:AdoGuardFixture.Builds++
+        $global:AdoGuardFixture.QueueUri = $Uri
+        $global:AdoGuardFixture.QueueBody = $Body
+        if ($global:AdoGuardFixture.QueueResponse) { return $global:AdoGuardFixture.QueueResponse }
+        return [pscustomobject]@{ id=9; state='completed'; result='succeeded' }
+      }
+      $global:AdoGuardFixture.PollUri = $Uri
+      [pscustomobject]@{state='completed';result=$global:AdoGuardFixture.Result}
+    }
     function global:Connect-ExchangeOnline { param($AccessToken,$ShowBanner,$Organization) $global:AdoGuardFixture.ExchangeConnections++ }
     function Invoke-RestMethod { throw 'External HTTP tripwire.' }
     Import-Module (Join-Path $root 'scripts/PipelineValidation.Core.psm1') -Force
@@ -60,6 +72,7 @@ Describe 'Actual setup and pipeline target control flow (offline)' {
     $global:AdoGuardFixture = @{
       Subscription=$SubscriptionId; Tenant=$TenantId; ReadFailure=$false; NoCliToken=$false
       Calls=[Collections.Generic.List[string]]::new(); AuthCalls=0; Discoveries=0; Builds=0; AdoConnections=0; AzTokens=0; ExchangeConnections=0; Result='succeeded'
+      QueueResponse=$null; PollUri=$null
       Metadata=@{id="/subscriptions/$SubscriptionId";subscriptionId=$SubscriptionId;tenantId=$TenantId;displayName='Selected';state='Enabled'}
       Context=[pscustomobject]@{Subscription=[pscustomobject]@{Id=$SubscriptionId;Name='Selected'};Tenant=[pscustomobject]@{Id=$TenantId}}
     }
@@ -145,4 +158,108 @@ Describe 'Actual setup and pipeline target control flow (offline)' {
     $global:AdoGuardFixture.Result='canceled'
     { & $script:pipelinePath -SubscriptionId $SubscriptionId -TenantId $TenantId -AdoOrganization org -AdoProject project -PipelineName offline } | Should -Throw "*result 'canceled'*"
   }
+
+  It 'queues the exact verified definition revision and selected branch by ID' {
+    $project = '33333333-3333-4333-8333-333333333333'
+    $repo = '44444444-4444-4444-8444-444444444444'
+    $global:AdoGuardFixture.Definition = [pscustomobject]@{
+      id = 7; name = 'offline'; revision = 3
+      project = [pscustomobject]@{ id = $project }
+      repository = [pscustomobject]@{ id = $repo; type = 'TfsGit'; defaultBranch = 'refs/heads/main' }
+      process = [pscustomobject]@{ yamlFilename = 'azure-pipelines.yml' }
+    }
+    $result = & $script:pipelinePath -SubscriptionId $SubscriptionId -TenantId $TenantId -AdoOrganization org -AdoProject project -PipelineName offline -PipelineId 7 -PipelineRevision 3 -ProjectId $project -RepositoryId $repo -PipelineYamlPath '/azure-pipelines.yml' -Branch main -PassThru
+    $result.ValidationPassed | Should -BeTrue
+    $global:AdoGuardFixture.Builds | Should -Be 1
+    $global:AdoGuardFixture.QueueUri | Should -Be "https://dev.azure.com/org/$project/_apis/pipelines/7/runs?pipelineVersion=3&api-version=7.1"
+    ($global:AdoGuardFixture.QueueBody | ConvertFrom-Json).resources.repositories.self.refName | Should -Be 'refs/heads/main'
+  }
+
+  It 'does not queue a same-name definition after a <Mismatch> mismatch' -ForEach @(
+    @{ Mismatch = 'repository' }
+    @{ Mismatch = 'YAML path' }
+    @{ Mismatch = 'ordinal YAML path' }
+    @{ Mismatch = 'extra YAML separator' }
+    @{ Mismatch = 'branch' }
+    @{ Mismatch = 'ordinal branch' }
+    @{ Mismatch = 'revision' }
+  ) {
+    $project = '33333333-3333-4333-8333-333333333333'
+    $repo = '44444444-4444-4444-8444-444444444444'
+    $global:AdoGuardFixture.Definition = [pscustomobject]@{
+      id = 7; name = 'offline'; revision = 3
+      project = [pscustomobject]@{ id = $project }
+      repository = [pscustomobject]@{ id = $repo; type = 'TfsGit'; defaultBranch = 'refs/heads/main' }
+      process = [pscustomobject]@{ yamlFilename = 'azure-pipelines.yml' }
+    }
+    switch ($Mismatch) {
+      'repository' { $global:AdoGuardFixture.Definition.repository.id = '55555555-5555-4555-8555-555555555555' }
+      'YAML path' { $global:AdoGuardFixture.Definition.process.yamlFilename = 'Azure-pipelines.yml' }
+      'ordinal YAML path' { $global:AdoGuardFixture.Definition.process.yamlFilename = "azure-pipe$([char]0x00ad)lines.yml" }
+      'extra YAML separator' { $global:AdoGuardFixture.Definition.process.yamlFilename = '//azure-pipelines.yml' }
+      'branch' { $global:AdoGuardFixture.Definition.repository.defaultBranch = 'refs/heads/Main' }
+      'ordinal branch' { $global:AdoGuardFixture.Definition.repository.defaultBranch = "refs/heads/ma$([char]0x00ad)in" }
+      'revision' { $global:AdoGuardFixture.Definition.revision = 4 }
+    }
+    $message = if ($Mismatch -eq 'revision') { '*revision changed before queueing*' } else { '*does not match the selected project, repository, YAML path, and branch*' }
+    { & $script:pipelinePath -SubscriptionId $SubscriptionId -TenantId $TenantId -AdoOrganization org -AdoProject project -PipelineName offline -PipelineId 7 -PipelineRevision 3 -ProjectId $project -RepositoryId $repo -PipelineYamlPath '/azure-pipelines.yml' } |
+      Should -Throw $message
+    $global:AdoGuardFixture.Builds | Should -Be 0
+  }
+
+  It 'uses ordinal definition checks, pins the approved commit and validates the queue response: <Case>' -ForEach @(
+    @{ Case = 'exact' }
+    @{ Case = 'ordinal path mismatch' }
+    @{ Case = 'returned ref mismatch' }
+    @{ Case = 'returned source mismatch' }
+    @{ Case = 'returned revision mismatch' }
+  ) {
+    $project = '33333333-3333-4333-8333-333333333333'
+    $repo = '44444444-4444-4444-8444-444444444444'
+    $source = 'a' * 40
+    $binding = @{ id = 7; revision = 3; name = 'offline'; projectId = $project; repositoryId = $repo; yamlPath = '/azure-pipelines.yml'; branch = 'refs/heads/main' }
+    $f = $global:AdoGuardFixture
+    $f.Definition = [pscustomobject]@{
+      id = 7; name = 'offline'; revision = 3
+      project = [pscustomobject]@{ id = $project }
+      repository = [pscustomobject]@{ id = $repo; type = 'TfsGit'; defaultBranch = 'refs/heads/main' }
+      process = [pscustomobject]@{ yamlFilename = 'azure-pipelines.yml' }
+    }
+    $f.QueueResponse = [pscustomobject]@{
+      id = 9; state = 'completed'; result = 'succeeded'
+      pipeline = [pscustomobject]@{ id = 7; revision = 3 }
+      resources = [pscustomobject]@{ repositories = [pscustomobject]@{
+        self = [pscustomobject]@{ refName = 'refs/heads/main'; version = $source }
+      } }
+    }
+    switch ($Case) {
+      'ordinal path mismatch' { $f.Definition.process.yamlFilename = "azure-pipe$([char]0x00ad)lines.yml" }
+      'returned ref mismatch' { $f.QueueResponse.resources.repositories.self.refName = 'refs/heads/other' }
+      'returned source mismatch' { $f.QueueResponse.resources.repositories.self.version = 'b' * 40 }
+      'returned revision mismatch' { $f.QueueResponse.pipeline.revision = 4 }
+    }
+    $parameters = @{
+      SubscriptionId = $SubscriptionId; TenantId = $TenantId; AdoOrganization = 'org'; AdoProject = 'project'
+      PipelineName = 'offline'; ExpectedPipelineBinding = $binding; ExpectedSourceVersion = $source; PassThru = $true
+    }
+    if ($Case -eq 'ordinal path mismatch') {
+      { & $script:pipelinePath @parameters } | Should -Throw '*does not match the selected project, repository, YAML path, and branch*'
+      $f.Builds | Should -Be 0
+      return
+    }
+    if ($Case -eq 'exact') {
+      (& $script:pipelinePath @parameters).ValidationPassed | Should -BeTrue
+      $f.PollUri | Should -Be "https://dev.azure.com/org/$project/_apis/pipelines/7/runs/9?api-version=7.1-preview.1"
+    }
+    else {
+      { & $script:pipelinePath @parameters } | Should -Throw '*Pipeline was queued but its response*'
+      $f.PollUri | Should -BeNullOrEmpty
+    }
+    $f.Builds | Should -Be 1
+    $f.QueueUri | Should -Be "https://dev.azure.com/org/$project/_apis/pipelines/7/runs?pipelineVersion=3&api-version=7.1"
+    $self = ($f.QueueBody | ConvertFrom-Json).resources.repositories.self
+    $self.refName | Should -BeExactly $binding.branch
+    $self.version | Should -BeExactly $source
+  }
+
 }
