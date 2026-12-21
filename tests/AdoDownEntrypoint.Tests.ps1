@@ -155,7 +155,7 @@ AfterAll {
   if ($null -ne $script:originalAzd) {
     Set-Item -LiteralPath function:global:azd -Value $script:originalAzd
   } else {
-    Remove-Item -LiteralPath function:global:azd
+    Remove-Item -LiteralPath Function:\azd
   }
 }
 
