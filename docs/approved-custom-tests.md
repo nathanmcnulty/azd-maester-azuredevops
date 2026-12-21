@@ -21,7 +21,7 @@ Review the exact Azure Repos commit and the manifest digest. In a separately aut
 
 ## Reports and rollback
 
-The runner combines the locked built-in tests and the approved custom tests in a private temporary directory. A failed policy assertion is reportable. Missing, unaccounted or errored execution blocks publication.
+The runner combines the locked built-in tests and the approved custom tests in a private temporary directory. A failed policy assertion is reportable. The adapter requires an empty private output directory and checks the current JUnit and exact HTML report against the completed assessment. Missing artifacts, unaccounted tests and execution errors block publication.
 
 A verified assessment writes one compressed HTML report to the existing private archive with a unique name and manifest, archive and source revision metadata. It publishes neither a pipeline artifact nor a shared latest report for the custom run. The runner removes its private staging. Use the approved archive audience and retention rules to access or dispose of the report.
 

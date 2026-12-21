@@ -80,6 +80,14 @@ Describe 'Inert reviewed package' {
   $counts = Get-Content -LiteralPath $json.FullName -Raw | ConvertFrom-Json
   if ($counts.PassedCount -ne 2 -or $counts.TotalCount -ne 2) { throw 'Unexpected built-in and custom test accounting.' }
 
+  $originalReport = (Get-FileHash -LiteralPath $assessment.ReportPath).Hash
+  $staleFailure = $null
+  try { $null = Invoke-MaesterAzureDevOpsCustomAssessment $package $synthetic $options }
+  catch { $staleFailure = $_.Exception.Message }
+  if ($staleFailure -cne 'custom.reportInvalid' -or (Get-FileHash -LiteralPath $assessment.ReportPath).Hash -cne $originalReport) {
+    throw 'A prior output directory was accepted or the previous report was modified.'
+  }
+
   'function Get-FixtureNumber { 41 }' | Set-Content (Join-Path $source 'Arithmetic.ps1')
   $finding = New-MaesterCustomPackage $source (Join-Path $work 'finding') FIXTURE https://example.org/synthetic ('c' * 40) $tenant $subscription
   $options.OutputFolder = Join-Path $work 'finding-reports'
@@ -115,7 +123,7 @@ Describe 'Inert reviewed package' {
   'throw [IO.IOException]::new("offline synthetic discovery error")' | Set-Content $discoveryFixture
   $options.OutputFolder = Join-Path $work 'discovery-reports'
   $discoveryFailure = $null
-  try { $null = Invoke-MaesterAzureDevOpsCustomAssessment $package $synthetic $options }
+  try { $null = Invoke-MaesterAzureDevOpsCustomAssessment (Read-MaesterCustomPackage $finding.Path $finding.ManifestSha256) $synthetic $options }
   catch { $discoveryFailure = $_.Exception.Message }
   finally { Remove-Item -LiteralPath $discoveryFixture }
   if ($discoveryFailure -cnotin @('custom.assessmentExecutionFailed','custom.assessmentInvalid')) {
@@ -133,7 +141,8 @@ Describe 'Inert reviewed package' {
     PolicyFinding = $policyAssessment.Evidence.Cases['CUSTOM.FIXTURE.1']
     ExecutionFailure = $failure
     NonterminatingFailure = $nonterminatingFailure
-    DiscoveryFailure = $discoveryFailure
+    MixedDiscoveryFailure = $discoveryFailure
+    StaleOutput = $staleFailure
     TransportAttempts = $global:AdoCustomTransportAttempts
     CleanedPrivateStaging = $true
   } | ConvertTo-Json -Depth 7

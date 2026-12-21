@@ -187,3 +187,40 @@ Describe 'Inert fixture' {
   }
 
 }
+
+Describe 'Approved custom assessment artifacts' {
+  BeforeAll {
+    $root = Split-Path $PSScriptRoot -Parent
+    $customModule = Import-Module (Join-Path $root 'scripts/Maester.CustomTests.psm1') -Force -PassThru
+  }
+
+  It 'requires current, exact artifacts and reconciles structured counts' {
+    & $customModule {
+      param($OutputFolder)
+      $report = Join-Path $OutputFolder 'assessment.html'
+      $junit = Join-Path $OutputFolder 'pester.xml'
+      $foreign = Join-Path $OutputFolder 'foreign.html'
+      $result = [pscustomobject]@{
+        CurrentVersion = [version]'2.2.0'; EndOfJson = 'EndOfJson'; Result = 'Passed'; ErrorCount = 0
+        PassedCount = 1; FailedCount = 0; InvestigateCount = 0; SkippedCount = 0; NotRunCount = 0; TotalCount = 1
+        Tests = @([pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() })
+        OutputFiles = [pscustomobject]@{ OutputHtmlFile = $report }
+      }
+
+      { Assert-AzureDevOpsCustomAssessment @($result) 0 $junit $report } | Should -Throw '*custom.assessmentInvalid*'
+      '<testsuites tests="1" failures="0" errors="0" />' | Set-Content -LiteralPath $junit
+      '<html>Foreign output</html>' | Set-Content -LiteralPath $foreign
+      $result.OutputFiles.OutputHtmlFile = $foreign
+      { Assert-AzureDevOpsCustomAssessment @($result) 0 $junit $report } | Should -Throw '*custom.reportInvalid*'
+      $result.OutputFiles.OutputHtmlFile = $report
+      { Assert-AzureDevOpsCustomAssessment @($result) 0 $junit $report } | Should -Throw '*custom.reportInvalid*'
+      '<html>Exact output</html>' | Set-Content -LiteralPath $report
+
+      $accepted = Assert-AzureDevOpsCustomAssessment @($result) 0 $junit $report
+      $accepted.Path | Should -BeExactly $report
+      $accepted.FailedCount | Should -Be 0
+      $result.PassedCount = 0
+      { Assert-AzureDevOpsCustomAssessment @($result) 0 $junit $report } | Should -Throw '*custom.assessmentInvalid*'
+    } $TestDrive
+  }
+}

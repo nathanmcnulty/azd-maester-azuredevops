@@ -391,18 +391,24 @@ function Get-MaesterCustomEvidence {
 }
 
 function Assert-AzureDevOpsCustomAssessment {
-  param([object[]]$Output, [int]$PesterExitCode, [string]$JunitPath, [string]$OutputFolder)
-  $results = @($Output | Where-Object { $null -ne $_ -and $_.PSObject.Properties['Tests'] })
-  if ($results.Count -ne 1) { throw 'custom.resultMissingOrAmbiguous' }
-  $result = $results[0]
+  param([object[]]$Output, [int]$PesterExitCode, [string]$JunitPath, [string]$ExpectedReportPath)
+  if ($Output.Count -ne 1 -or $null -eq $Output[0] -or -not $Output[0].PSObject.Properties['Tests']) {
+    throw 'custom.resultMissingOrAmbiguous'
+  }
+  $result = $Output[0]
   $tests = @($result.Tests)
-  if ([string]$result.CurrentVersion -cne '2.2.0' -or $result.EndOfJson -cne 'EndOfJson' -or
-      $tests.Count -eq 0 -or $result.TotalCount -ne $tests.Count -or $result.ErrorCount -ne 0) {
+  if ($result.CurrentVersion -isnot [version] -or $result.CurrentVersion -ne [version]'2.2.0' -or
+      $result.EndOfJson -isnot [string] -or $result.EndOfJson -cne 'EndOfJson' -or
+      $result.Result -isnot [string] -or $result.Result -cnotin @('Passed','Failed') -or
+      $tests.Count -eq 0 -or $result.TotalCount -isnot [int] -or $result.TotalCount -ne $tests.Count -or
+      $result.ErrorCount -isnot [int] -or $result.ErrorCount -ne 0) {
     throw 'custom.assessmentInvalid'
   }
   $assertions = 0
+  $counts = @{ Passed = 0; Failed = 0; Skipped = 0; NotRun = 0; Investigate = 0 }
   foreach ($test in $tests) {
-    if ($test.Result -cnotin @('Passed','Failed','Skipped','NotRun','Investigate')) { throw 'custom.assessmentInvalid' }
+    if ($test.Result -isnot [string] -or $test.Result -cnotin @('Passed','Failed','Skipped','NotRun','Investigate')) { throw 'custom.assessmentInvalid' }
+    $counts[$test.Result]++
     $records = @($test.ErrorRecord | Where-Object { $null -ne $_ })
     $allowed = switch -CaseSensitive ($test.Result) {
       'Failed' { 'PesterAssertionFailed' }
@@ -417,8 +423,19 @@ function Assert-AzureDevOpsCustomAssessment {
       $assertions++
     }
   }
-  if ($PesterExitCode -ne $assertions) { throw 'custom.assessmentExecutionFailed' }
+  if ($PesterExitCode -ne $assertions -or ($counts.Passed + $assertions) -eq 0 -or
+      ($PesterExitCode -eq 0) -ne ($result.Result -ceq 'Passed')) {
+    throw 'custom.assessmentExecutionFailed'
+  }
+  foreach ($status in $counts.Keys) {
+    $reportedCount = $result.PSObject.Properties["${status}Count"]?.Value
+    if ($reportedCount -isnot [int] -or $reportedCount -ne $counts[$status]) { throw 'custom.assessmentInvalid' }
+  }
 
+  $junit = Get-Item -LiteralPath $JunitPath -Force -ErrorAction SilentlyContinue
+  if ($null -eq $junit -or $junit.PSIsContainer -or $junit.Length -le 0 -or ($junit.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'custom.assessmentInvalid'
+  }
   $settings = [Xml.XmlReaderSettings]::new()
   $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
   $settings.XmlResolver = $null
@@ -433,10 +450,14 @@ function Assert-AzureDevOpsCustomAssessment {
       $xml.DocumentElement.GetAttribute('tests') -cne [string]$tests.Count -or
       $xml.DocumentElement.GetAttribute('failures') -cne [string]$assertions) { throw 'custom.assessmentInvalid' }
 
-  $report = Get-Item -LiteralPath $result.OutputFiles.OutputHtmlFile -ErrorAction Stop
-  if ($report.PSIsContainer -or $report.Length -le 0 -or
-      $report.Directory.FullName -cne [IO.Path]::GetFullPath($OutputFolder)) { throw 'custom.reportInvalid' }
-  [pscustomobject]@{ Path = $report.FullName; FailedCount = @($tests | Where-Object Result -CEQ 'Failed').Count }
+  if (-not [string]::Equals($result.OutputFiles.OutputHtmlFile, $ExpectedReportPath, [StringComparison]::Ordinal)) {
+    throw 'custom.reportInvalid'
+  }
+  $report = Get-Item -LiteralPath $ExpectedReportPath -Force -ErrorAction SilentlyContinue
+  if ($null -eq $report -or $report.PSIsContainer -or $report.Length -le 0 -or ($report.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'custom.reportInvalid'
+  }
+  [pscustomobject]@{ Path = $report.FullName; FailedCount = $counts.Failed }
 }
 
 function Invoke-MaesterAzureDevOpsCustomAssessment {
@@ -451,6 +472,16 @@ function Invoke-MaesterAzureDevOpsCustomAssessment {
   if ($InvokeParameters['MailRecipient'] -or $InvokeParameters['TeamId'] -or $InvokeParameters['TeamChannelWebhookUri']) {
     throw 'custom.upstreamNotificationsNotAllowed'
   }
+  $outputFolder = $InvokeParameters['OutputFolder']
+  if ($outputFolder -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($outputFolder)) { throw 'custom.reportInvalid' }
+  if (-not (Test-Path -LiteralPath $outputFolder)) {
+    New-Item -Path $outputFolder -ItemType Directory -ErrorAction Stop | Out-Null
+  }
+  $outputDirectory = Get-Item -LiteralPath $outputFolder -Force -ErrorAction Stop
+  if (-not $outputDirectory.PSIsContainer -or ($outputDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+      (Get-ChildItem -LiteralPath $outputDirectory.FullName -Force | Select-Object -First 1)) {
+    throw 'custom.reportInvalid'
+  }
   $workspace = [IO.Directory]::CreateTempSubdirectory('maester-ado-custom-').FullName
   try {
     $testsPath = Join-Path $workspace 'tests'
@@ -461,6 +492,8 @@ function Invoke-MaesterAzureDevOpsCustomAssessment {
     $junit = Join-Path $workspace 'pester.xml'
     $parameters = $InvokeParameters.Clone()
     $parameters.Path = $testsPath
+    $parameters.OutputFolder = $outputDirectory.FullName
+    $parameters.OutputFolderFileName = 'assessment'
     $parameters.PassThru = $true
     $parameters.SkipVersionCheck = $true
     $parameters.DisableTelemetry = $true
@@ -484,7 +517,7 @@ function Invoke-MaesterAzureDevOpsCustomAssessment {
     if ($output.Where({ $_ -is [Management.Automation.ErrorRecord] }, 'First').Count) {
       throw 'custom.assessmentExecutionFailed'
     }
-    $report = Assert-AzureDevOpsCustomAssessment $output $pesterExitCode $junit $parameters.OutputFolder
+    $report = Assert-AzureDevOpsCustomAssessment $output $pesterExitCode $junit (Join-Path $parameters.OutputFolder 'assessment.html')
     [pscustomobject]@{
       ReportPath = $report.Path
       FailedCount = $report.FailedCount
