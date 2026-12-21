@@ -307,6 +307,21 @@ function Initialize-MaesterPipelineOutputFolder {
   return $folder.FullName
 }
 
+function Assert-MaesterRecommendationDiscovery {
+  param([string]$TestsPath, [object[]]$InvocationErrors)
+
+  # Locked Maester 2.2.0 catches MT.1024's request error before discovering rows.
+  # Match that request site only, leaving assertions and empty-ForEach errors to their existing gates.
+  $recommendationsSuite = [IO.Path]::GetFullPath((Join-Path $TestsPath 'Maester/Entra/Test-EntraRecommendations.Tests.ps1'))
+  $regexOptions = if ($IsWindows) { '(?im)' } else { '(?m)' }
+  $requestSite = $regexOptions + [regex]::Escape(", ${recommendationsSuite}: line 3") + '\r?$'
+  if (@($InvocationErrors | Where-Object {
+    $_ -is [Management.Automation.ErrorRecord] -and $_.ScriptStackTrace -cmatch $requestSite
+  }).Count -gt 0) {
+    throw 'Maester could not read the Entra recommendations during MT.1024 discovery.'
+  }
+}
+
 function Get-VerifiedMaesterFindingCount {
   param([object[]]$Output, [int]$PesterExitCode, [string]$ResultPath)
 
@@ -759,6 +774,8 @@ try {
   }
 
   Write-Host 'Running Maester tests...'
+  $assessmentInvocationErrors = @()
+  $invocationException = $null
   # Pipelines must stay non-interactive; never allow device-code/browser auth prompts.
   $previousDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
   try {
@@ -771,11 +788,11 @@ try {
         -OutputParent $approvedDriftRun.OutputParent `
         -TestsPath $testsRoot `
         -SuitePath (Join-Path $testsRoot 'Maester/Drift/MT1060Drift.tests.ps1') `
-        -MaesterInvokeParameters $maesterInvokeParameters
+        -MaesterInvokeParameters $maesterInvokeParameters -ErrorVariable assessmentInvocationErrors
     }
     else {
       [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
-      $assessmentOutput = @(Invoke-Maester @maesterInvokeParameters -PassThru 2>&1)
+      $assessmentOutput = @(Invoke-Maester @maesterInvokeParameters -PassThru -ErrorVariable assessmentInvocationErrors 2>&1)
     }
     $assessmentExitCode = $global:LASTEXITCODE
   }
@@ -791,6 +808,9 @@ try {
   finally {
     $restoreDriftRoot = if ($null -eq $previousDriftRoot) { [System.Management.Automation.Language.NullString]::Value } else { $previousDriftRoot }
     [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
+    if ($null -eq $invocationException -or $invocationException.Message -cne 'drift.stagingCleanupFailed') {
+      Assert-MaesterRecommendationDiscovery -TestsPath $testsRoot -InvocationErrors $assessmentInvocationErrors
+    }
   }
   Write-Host 'Maester execution completed.'
 

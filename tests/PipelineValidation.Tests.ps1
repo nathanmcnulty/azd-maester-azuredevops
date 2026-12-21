@@ -85,6 +85,11 @@ Describe 'Maester assessment outcome boundary' {
       $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-VerifiedMaesterFindingCount'
     }, $true)
     . ([scriptblock]::Create($functionAst.Extent.Text))
+    $discoveryAst = $ast.Find({
+      param($node)
+      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterRecommendationDiscovery'
+    }, $true)
+    . ([scriptblock]::Create($discoveryAst.Extent.Text))
     $outputInitializer = $ast.Find({
       param($node)
       $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Initialize-MaesterPipelineOutputFolder'
@@ -105,6 +110,36 @@ Describe 'Maester assessment outcome boundary' {
       Tests = @([pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() })
     }
     Set-Content -LiteralPath $path -Value '<test-results failures="0" errors="0" />'
+  }
+
+  It 'distinguishes the MT.1024 request from unrelated or empty discovery at <Site>' -ForEach @(
+    @{ Site = 'exact-401'; Folder = 'Maester/Entra'; Line = 3; Status = 401; Blocked = $true }
+    @{ Site = 'exact-403'; Folder = 'Maester/Entra'; Line = 3; Status = 403; Blocked = $true }
+    @{ Site = 'empty-foreach'; Folder = 'Maester/Entra'; Line = 11; Status = 0; Blocked = $false }
+    @{ Site = 'foreign-file'; Folder = 'Other/Entra'; Line = 3; Status = 401; Blocked = $false }
+  ) {
+    $testRoot = Join-Path $TestDrive $Site
+    $directory = Join-Path $testRoot $Folder
+    $null = New-Item -ItemType Directory -Path $directory -Force
+    $file = Join-Path $directory 'Test-EntraRecommendations.Tests.ps1'
+    $failure = if ($Status) { 'throw [Net.Http.HttpRequestException]::new("Synthetic denial", $null, [Net.HttpStatusCode]{0})' -f $Status }
+    else { 'throw [ArgumentException]::new("Empty ForEach", "ForEach")' }
+    Set-Content -LiteralPath $file -Value (@('# Fixture') * ($Line - 1) + $failure)
+    function Invoke-DiscoveryFixture {
+      [CmdletBinding()]
+      param([string]$Path)
+      try { & $Path } catch {}
+    }
+    Invoke-DiscoveryFixture -Path $file -ErrorVariable capturedErrors
+    @($capturedErrors).Count | Should -BeGreaterThan 0
+    if ($Blocked) {
+      { Assert-MaesterRecommendationDiscovery -TestsPath $testRoot -InvocationErrors $capturedErrors } |
+        Should -Throw '*could not read the Entra recommendations*'
+    }
+    else {
+      { Assert-MaesterRecommendationDiscovery -TestsPath $testRoot -InvocationErrors $capturedErrors } |
+        Should -Not -Throw
+    }
   }
 
   It 'accepts a completed clean assessment and its NUnit evidence' {

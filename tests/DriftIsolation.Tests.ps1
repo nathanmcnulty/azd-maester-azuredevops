@@ -7,6 +7,12 @@ BeforeAll {
   $invokeEnd = $script:runner.IndexOf("Write-Host 'Maester execution completed.'", $invokeStart)
   if ($invokeStart -lt 0 -or $invokeEnd -lt $invokeStart) { throw 'Production Invoke-Maester isolation block was not found.' }
   $script:invokeBlock = [scriptblock]::Create($script:runner.Substring($invokeStart, $invokeEnd - $invokeStart))
+  $runnerAst = [Management.Automation.Language.Parser]::ParseInput($script:runner, [ref]$null, [ref]$null)
+  $discovery = $runnerAst.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-MaesterRecommendationDiscovery'
+  }, $true)
+  . ([scriptblock]::Create($discovery.Extent.Text))
   $script:originalDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
   $script:originalMarker = [Environment]::GetEnvironmentVariable('DRIFT_TEST_MARKER', 'Process')
 
