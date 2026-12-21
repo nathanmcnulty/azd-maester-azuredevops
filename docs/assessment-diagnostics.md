@@ -5,8 +5,12 @@ file before it publishes a verified report. An emitted execution error, an
 error in a result row, missing assessment data or inconsistent counts fails the
 job. A policy finding requires an actual Pester assertion. The
 `FailOnTestFailures` setting controls the job result for verified policy
-findings. Both Azure DevOps publishing tasks also run when the assessment
-fails, so their success confirms diagnostic artifact handling only.
+findings. Hosted diagnostic publishers use the existing `test-results` path.
+The runner requires that directory to be empty before enabling diagnostics for
+the request. If you run the script again in the same checkout, move or remove
+the previous output before rerunning. A job that never establishes fresh
+output leaves the publishers disabled. Once the directory is initialized, the
+publishers can retain diagnostics even for a failed assessment.
 
 For verified assessments, the runner uploads the compressed archive before
 replacing `latest/latest.html`. Verify the archive and latest bytes through the

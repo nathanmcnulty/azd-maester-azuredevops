@@ -94,6 +94,28 @@ Describe 'Approved drift run boundary' {
         Test-Path -LiteralPath $stage | Should -BeFalse
     }
 
+    It 'does not accept a previous private report or NUnit XML as current drift evidence' {
+        $work = Join-Path $TestDrive 'stale-drift'
+        $stage = Join-Path $work ('staging/maester-drift-' + ('b' * 32))
+        $output = Join-Path $work 'output'
+        $tests = Join-Path $work 'tests'
+        $null = New-Item -ItemType Directory -Path $stage,$output,$tests -Force
+        Set-Content -LiteralPath (Join-Path $output 'pester-junit.xml') '<testsuites errors="0" failures="0" />'
+        Set-Content -LiteralPath (Join-Path $output 'approved-drift.html') 'stale report'
+        $caught = $null
+        try {
+            $null = Invoke-MaesterApprovedDrift -Receipt ([pscustomobject]@{StageRoot=$stage}) -RunRoot $work `
+                -OutputParent $output -TestsPath $tests -SuitePath (Join-Path $tests 'MT1060Drift.tests.ps1') `
+                -MaesterInvokeParameters @{PesterConfiguration=(New-PesterConfiguration)}
+        } catch {
+            $caught = $_.Exception
+        }
+        $caught.Message | Should -BeExactly 'drift.runFailed'
+        $caught.Data['InvocationException'].Message | Should -BeExactly 'drift.outputNotFresh'
+        Test-Path -LiteralPath $stage | Should -BeFalse
+        Get-Content -LiteralPath (Join-Path $output 'approved-drift.html') | Should -BeExactly 'stale report'
+    }
+
     It 'rejects JUnit container errors, extra IDs, and wrong suite files' {
         $receipt = [pscustomobject]@{ CaseCount=1; CaseIds=@('case-1') }
         $junit = Join-Path $TestDrive 'results.xml'

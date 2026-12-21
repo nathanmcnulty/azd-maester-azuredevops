@@ -293,11 +293,29 @@ function Compress-FileToGzip {
   }
 }
 
+function Initialize-MaesterPipelineOutputFolder {
+  param([Parameter(Mandatory)][string]$Path)
+
+  if (-not (Test-Path -LiteralPath $Path)) {
+    New-Item -Path $Path -ItemType Directory -ErrorAction Stop | Out-Null
+  }
+  $folder = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+  if (-not $folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+      (Get-ChildItem -LiteralPath $folder.FullName -Force -ErrorAction Stop | Select-Object -First 1)) {
+    throw 'The Maester test-results directory must be an empty, ordinary directory for this execution.'
+  }
+  return $folder.FullName
+}
+
 function Get-VerifiedMaesterFindingCount {
   param([object[]]$Output, [int]$PesterExitCode, [string]$ResultPath)
 
   if (-not (Test-Path -LiteralPath $ResultPath -PathType Leaf)) {
     throw 'The required Maester test result file was not generated.'
+  }
+  $xmlFile = Get-Item -LiteralPath $ResultPath -Force -ErrorAction Stop
+  if ($xmlFile.Length -eq 0 -or ($xmlFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'The current Maester test result file must be a nonempty, ordinary file.'
   }
   $streamErrorCount = @($Output | Where-Object { $_ -is [Management.Automation.ErrorRecord] }).Count
   if ($streamErrorCount -gt 0) {
@@ -649,9 +667,9 @@ try {
     $outputFolder = $approvedDriftRun.OutputParent
   }
   else {
-    $outputFolder = Join-Path -Path $workingDirectory -ChildPath 'test-results'
-    if (-not (Test-Path -Path $outputFolder)) {
-      New-Item -Path $outputFolder -ItemType Directory -Force | Out-Null
+    $outputFolder = Initialize-MaesterPipelineOutputFolder -Path (Join-Path $workingDirectory.Path 'test-results')
+    if ($env:TF_BUILD -eq 'true') {
+      Write-Host '##vso[task.setvariable variable=MaesterDiagnosticOutputReady;isReadOnly=true]true'
     }
   }
 
@@ -723,6 +741,7 @@ try {
     Path = $testsRoot
     PesterConfiguration = $pesterConfiguration
     OutputFolder = $outputFolder
+    OutputFolderFileName = 'assessment'
     NonInteractive = $true
     WarningAction = 'SilentlyContinue'
   }
@@ -775,15 +794,17 @@ try {
   }
   else {
     $failureCount = Get-VerifiedMaesterFindingCount -Output $assessmentOutput -PesterExitCode $assessmentExitCode -ResultPath $resultsXmlPath
-    $generatedHtml = Get-Item -LiteralPath $assessmentOutput[0].OutputFiles.OutputHtmlFile
-    if ($generatedHtml.PSIsContainer -or $generatedHtml.Length -eq 0 -or
-        $generatedHtml.Directory.FullName -ne [IO.Path]::GetFullPath($outputFolder)) {
-      throw 'Maester did not produce a nonempty HTML report in its output directory.'
+    $expectedHtml = Join-Path $outputFolder 'assessment.html'
+    $reportedHtml = [string]$assessmentOutput[0].OutputFiles.OutputHtmlFile
+    if (-not [string]::Equals($reportedHtml, $expectedHtml, $pathComparison) -or
+        -not (Test-Path -LiteralPath $expectedHtml -PathType Leaf)) {
+      throw 'Maester did not identify the exact HTML report for this execution.'
     }
-
-    if ($generatedHtml.FullName -ne $latestHtmlPath) {
-      Copy-Item -Path $generatedHtml.FullName -Destination $latestHtmlPath -Force
+    $generatedHtml = Get-Item -LiteralPath $expectedHtml -Force -ErrorAction Stop
+    if ($generatedHtml.Length -eq 0 -or ($generatedHtml.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw 'The current Maester HTML report must be a nonempty, ordinary file.'
     }
+    Copy-Item -LiteralPath $generatedHtml.FullName -Destination $latestHtmlPath -ErrorAction Stop
 
     Write-Host "Selected Maester HTML report: $($generatedHtml.Name)"
   }

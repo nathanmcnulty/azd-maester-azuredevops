@@ -85,6 +85,11 @@ Describe 'Maester assessment outcome boundary' {
       $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-VerifiedMaesterFindingCount'
     }, $true)
     . ([scriptblock]::Create($functionAst.Extent.Text))
+    $outputInitializer = $ast.Find({
+      param($node)
+      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Initialize-MaesterPipelineOutputFolder'
+    }, $true)
+    . ([scriptblock]::Create($outputInitializer.Extent.Text))
     $policyAst = $ast.Find({
       param($node)
       $node -is [Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith('if ($failureCount -gt 0)')
@@ -192,12 +197,24 @@ Describe 'Maester assessment outcome boundary' {
     { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath $path } | Should -Throw '*does not reconcile*'
   }
 
+  It 'accepts a fresh output directory and refuses stale XML or HTML before a new invocation' {
+    $output = Join-Path $TestDrive 'fresh-output'
+    Initialize-MaesterPipelineOutputFolder -Path $output | Should -BeExactly $output
+    Set-Content -LiteralPath (Join-Path $output 'test-results.xml') '<test-results failures="0" errors="0" />'
+    Set-Content -LiteralPath (Join-Path $output 'assessment.html') 'previous report'
+    { Initialize-MaesterPipelineOutputFolder -Path $output } | Should -Throw '*empty, ordinary directory*'
+    Get-Content -LiteralPath (Join-Path $output 'assessment.html') | Should -BeExactly 'previous report'
+  }
+
   It 'keeps task failures fatal and publishes only the exact current NUnit path' {
     $template = Get-Content (Join-Path $PSScriptRoot '../pipelines/template-maester.yml') -Raw
     $template | Should -Not -Match 'powerShellIgnoreLASTEXITCODE|continueOnError'
     $template | Should -Match "testResultsFiles: 'test-results\.xml'"
     $template | Should -Match 'failTaskOnMissingResultsFile: true'
     $template | Should -Match 'failTaskOnFailureToPublishResults: true'
+    $template | Should -Match "MaesterDiagnosticOutputReady: 'false'"
+    [regex]::Matches($template, [regex]::Escape("condition: and(always(), eq(variables['MaesterDiagnosticOutputReady'], 'true'))")).Count |
+      Should -Be 2
   }
 }
 

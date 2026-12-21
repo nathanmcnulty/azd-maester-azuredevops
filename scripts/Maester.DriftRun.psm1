@@ -136,7 +136,9 @@ function Assert-MaesterDriftSuite {
 
 function Read-DriftJunitErrors {
     param([Parameter(Mandatory)][string]$Path)
-    if (-not [IO.File]::Exists($Path) -or (Get-Item -LiteralPath $Path -Force).Length -eq 0) { throw (New-DriftSafeError 'drift.junitMissing') }
+    if (-not [IO.File]::Exists($Path)) { throw (New-DriftSafeError 'drift.junitMissing') }
+    $file = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($file.Length -eq 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw (New-DriftSafeError 'drift.junitInvalid') }
     $settings = [Xml.XmlReaderSettings]::new()
     $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
     $settings.XmlResolver = $null
@@ -218,6 +220,11 @@ function Invoke-MaesterApprovedDrift {
     $invokeError = $null
     try {
         if (-not (Test-DriftOwnedChildPath -Path $OutputParent -Parent $RunRoot -LeafPattern '^output\z')) { throw (New-DriftSafeError 'drift.outputScope') }
+        $outputDirectory = Get-Item -LiteralPath $OutputParent -Force -ErrorAction Stop
+        if (-not $outputDirectory.PSIsContainer -or ($outputDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            (Get-ChildItem -LiteralPath $outputDirectory.FullName -Force -ErrorAction Stop | Select-Object -First 1)) {
+            throw (New-DriftSafeError 'drift.outputNotFresh')
+        }
         $testsFullPath = Get-DriftFullPath $TestsPath
         $suiteFullPath = Get-DriftFullPath $SuitePath
         $scopePrefix = $testsFullPath.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
@@ -245,8 +252,10 @@ function Invoke-MaesterApprovedDrift {
         $result = Assert-MaesterDriftResults -MaesterResult $result -Receipt $Receipt -SuitePath $suite -JunitPath $junitPath
         foreach ($reportName in @('approved-drift.html', 'approved-drift.json', 'approved-drift.md', 'approved-drift-summary.md')) {
             $reportPath = Join-Path $OutputParent $reportName
-            if (-not [IO.File]::Exists($reportPath) -or (Get-Item -LiteralPath $reportPath -Force).Length -eq 0) {
-                throw (New-DriftSafeError 'drift.reportMissing')
+            if (-not [IO.File]::Exists($reportPath)) { throw (New-DriftSafeError 'drift.reportMissing') }
+            $report = Get-Item -LiteralPath $reportPath -Force -ErrorAction Stop
+            if ($report.Length -eq 0 -or ($report.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw (New-DriftSafeError 'drift.reportInvalid')
             }
         }
     }

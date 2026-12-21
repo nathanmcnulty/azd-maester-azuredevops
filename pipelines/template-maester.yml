@@ -26,6 +26,7 @@ variables:
   ClientId: '__CLIENT_ID__'
   MailRecipient: '__MAIL_RECIPIENT__'
   FailOnTestFailures: '__FAIL_ON_TEST_FAILURES__'
+  MaesterDiagnosticOutputReady: 'false'
 
 jobs:
 - job: MaesterRun
@@ -71,11 +72,11 @@ jobs:
   - publish: $(System.DefaultWorkingDirectory)/test-results
     displayName: Publish Maester Html Report
     artifact: TestResults
-    condition: always()
+    condition: and(always(), eq(variables['MaesterDiagnosticOutputReady'], 'true'))
 
   - task: PublishTestResults@2
     displayName: Publish Pester Test Results
-    condition: always()
+    condition: and(always(), eq(variables['MaesterDiagnosticOutputReady'], 'true'))
     inputs:
       testResultsFormat: NUnit
       searchFolder: '$(System.DefaultWorkingDirectory)/test-results'
