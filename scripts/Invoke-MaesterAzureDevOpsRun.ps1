@@ -293,23 +293,69 @@ function Compress-FileToGzip {
   }
 }
 
-function Get-NUnitFailureCount {
-  param([Parameter(Mandatory = $true)][string]$Path)
+function Get-VerifiedMaesterFindingCount {
+  param([object[]]$Output, [int]$PesterExitCode, [string]$ResultPath)
 
-  if (-not (Test-Path -Path $Path)) {
-    throw "Required Maester NUnit result file was not generated: $Path"
+  if (-not (Test-Path -LiteralPath $ResultPath -PathType Leaf)) {
+    throw 'The required Maester test result file was not generated.'
+  }
+  if ($Output.Count -ne 1 -or $Output[0] -is [Management.Automation.ErrorRecord]) {
+    throw 'Maester did not return a single structured assessment.'
+  }
+  $assessment = $Output[0]
+  $tests = @($assessment.Tests)
+  if ($assessment.Result -notin 'Passed', 'Failed' -or $assessment.ErrorCount -ne 0 -or
+      $tests.Count -eq 0 -or $tests.Count -ne $assessment.TotalCount) {
+    throw 'Maester returned an incomplete assessment or execution errors.'
   }
 
-  [xml]$xml = Get-Content -Path $Path -Raw
-  if ($xml.'test-results' -and $xml.'test-results'.failures) {
-    return [int]$xml.'test-results'.failures
+  $assertionCount = 0
+  $findingCount = 0
+  $passedCount = 0
+  foreach ($test in $tests) {
+    $errors = @($test.ErrorRecord | Where-Object { $null -ne $_ })
+    if ($errors.Count -gt 0) {
+      if ($test.Result -notin 'Failed', 'Investigate' -or
+          @($errors | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] -or $_.FullyQualifiedErrorId -cne 'PesterAssertionFailed' }).Count -gt 0) {
+        throw 'Maester encountered a test execution error.'
+      }
+      $assertionCount++
+    }
+    switch ($test.Result) {
+      'Failed' {
+        if ($errors.Count -eq 0) { throw 'Maester reported a failed test without a policy assertion.' }
+        $findingCount++
+      }
+      'Passed' { $passedCount++ }
+      { $_ -in 'Investigate', 'Skipped', 'NotRun' } { }
+      default { throw 'Maester returned an unsupported test outcome.' }
+    }
   }
 
-  if ($xml.testRun -and $xml.testRun.ResultSummary -and $xml.testRun.ResultSummary.Counters -and $xml.testRun.ResultSummary.Counters.failed) {
-    return [int]$xml.testRun.ResultSummary.Counters.failed
+  if ($PesterExitCode -ne $assertionCount -or $findingCount -ne $assessment.FailedCount -or
+      $passedCount -ne $assessment.PassedCount -or ($passedCount + $assertionCount) -eq 0 -or
+      ($PesterExitCode -eq 0) -ne ($assessment.Result -eq 'Passed')) {
+    throw 'Maester assessment counts do not reconcile with the completed Pester run.'
   }
 
-  throw "Maester NUnit result file has no recognized failure count: $Path"
+  $settings = [Xml.XmlReaderSettings]::new()
+  $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+  $settings.XmlResolver = $null
+  $reader = [Xml.XmlReader]::Create($ResultPath, $settings)
+  try {
+    $xml = [Xml.XmlDocument]::new()
+    $xml.XmlResolver = $null
+    $xml.Load($reader)
+  }
+  finally { $reader.Dispose() }
+
+  $result = $xml.DocumentElement
+  if ($result.LocalName -notin 'test-results', 'testsuites' -or
+      $result.GetAttribute('errors') -cne '0' -or
+      $result.GetAttribute('failures') -cne [string]$assertionCount) {
+    throw 'Pester result file does not reconcile with the verified Maester assessment.'
+  }
+  return $findingCount
 }
 
 $includeExchangeBool = ConvertTo-Bool -Value $IncludeExchange
@@ -644,6 +690,7 @@ try {
   $pesterConfiguration.Run.ExcludePath = @((Join-Path -Path $testsRoot -ChildPath 'Maester/Drift/MT1060Drift.tests.ps1'))
   if (-not $EnableApprovedDrift) {
     $pesterConfiguration.TestResult.Enabled = $true
+    $pesterConfiguration.TestResult.OutputFormat = 'NUnitXml'
     $pesterConfiguration.TestResult.OutputPath = $resultsXmlPath
   }
 
@@ -671,8 +718,10 @@ try {
     }
     else {
       [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
-      Invoke-Maester @maesterInvokeParameters
+      $global:LASTEXITCODE = -1
+      $assessmentOutput = @(Invoke-Maester @maesterInvokeParameters -PassThru 2>&1)
     }
+    $assessmentExitCode = $global:LASTEXITCODE
   }
   catch {
     $invocationException = $_.Exception
@@ -692,19 +741,19 @@ try {
   if ($EnableApprovedDrift) {
     $latestHtmlPath = $approvedDriftRunResult.OutputHtmlPath
     $resultsXmlPath = $approvedDriftRunResult.JunitPath
+    $assessmentOutput = @($approvedDriftRunResult.Result)
+    $failureCount = Get-VerifiedMaesterFindingCount -Output $assessmentOutput -PesterExitCode $assessmentExitCode -ResultPath $resultsXmlPath
     if (-not (Test-Path -LiteralPath $latestHtmlPath -PathType Leaf) -or (Get-Item -LiteralPath $latestHtmlPath).Length -eq 0) {
       throw 'No nonempty approved drift HTML report was generated.'
     }
     Write-Host 'Selected approved drift HTML report.'
   }
   else {
-    $generatedHtml = Get-ChildItem -Path $outputFolder -Filter 'TestResults*.html' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (-not $generatedHtml) {
-      $generatedHtml = Get-ChildItem -Path $outputFolder -Filter '*.html' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    }
-
-    if (-not $generatedHtml) {
-      throw "No Maester HTML report file was generated in '$outputFolder'."
+    $failureCount = Get-VerifiedMaesterFindingCount -Output $assessmentOutput -PesterExitCode $assessmentExitCode -ResultPath $resultsXmlPath
+    $generatedHtml = Get-Item -LiteralPath $assessmentOutput[0].OutputFiles.OutputHtmlFile
+    if ($generatedHtml.PSIsContainer -or $generatedHtml.Length -eq 0 -or
+        $generatedHtml.Directory.FullName -ne [IO.Path]::GetFullPath($outputFolder)) {
+      throw 'Maester did not produce a nonempty HTML report in its output directory.'
     }
 
     if ($generatedHtml.FullName -ne $latestHtmlPath) {
@@ -751,12 +800,6 @@ try {
     Write-Warning 'IncludeWebApp=true but WebAppName/WebAppResourceGroup was not provided. Skipping web app publish.'
   }
 
-  $failureCount = if ($EnableApprovedDrift) {
-    @($approvedDriftRunResult.Result.Tests | Where-Object Result -EQ 'Failed').Count
-  }
-  else {
-    Get-NUnitFailureCount -Path $resultsXmlPath
-  }
   if ($failureCount -gt 0) {
     $failureMessage = "$failureCount Maester test(s) failed."
     if ($failOnTestFailuresBool) {
@@ -790,3 +833,5 @@ finally {
     }
   }
 }
+
+exit 0
