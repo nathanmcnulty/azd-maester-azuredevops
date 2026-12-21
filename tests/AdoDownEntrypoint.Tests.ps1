@@ -9,7 +9,8 @@ BeforeAll {
   Import-Module (Join-Path $script:vendor 'Maester-InfrastructureOwnership.psm1')
   Import-Module (Join-Path $script:vendor 'Maester-PreDownCleanup.psm1')
   Import-Module (Join-Path $script:vendor 'Maester-PreProvision.psm1')
-  Import-Module (Join-Path $script:vendor 'Maester-PreProvision.psm1')
+  $script:originalAzd = (Get-Command azd -CommandType Function -ErrorAction SilentlyContinue)?.ScriptBlock
+  function global:azd { throw 'Unexpected azd call outside the offline cleanup fixture.' }
 
   function Invoke-OfflineAdoDown {
     param([ValidateSet('PreDown','PostDown')][string]$Phase, [hashtable]$Options = @{})
@@ -150,6 +151,14 @@ BeforeAll {
     $f.Deletes.Clear(); $f.Reads.Clear()
   }
 }
+AfterAll {
+  if ($null -ne $script:originalAzd) {
+    Set-Item -LiteralPath function:global:azd -Value $script:originalAzd
+  } else {
+    Remove-Item -LiteralPath function:global:azd
+  }
+}
+
 Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
   BeforeEach {
     $root = (New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))).FullName
