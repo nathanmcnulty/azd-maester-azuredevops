@@ -234,13 +234,17 @@ Describe 'Undiscovered fixture' {
         Export-MtTestResultXml -MaesterResults $Result -Path $Path -Format JUnitXml
     } $mixed $mixedJunitPath
     [xml]$mixedJunit = Get-Content -LiteralPath $mixedJunitPath -Raw
-    if ($mixedJunit.DocumentElement.SelectNodes('testsuite/testcase[failure]').Count -ne 1 -or
-        $mixedJunit.DocumentElement.SelectSingleNode('.//error')) {
+    $mixedCases = $mixedJunit.DocumentElement.SelectNodes('testsuite/testcase')
+    if ($mixedCases.Count -ne 1 -or $mixedCases[0].GetAttribute('name') -cnotlike '*ADO.9010:*' -or
+        -not $mixedCases[0].SelectSingleNode('failure') -or $mixedJunit.DocumentElement.SelectSingleNode('.//error')) {
         throw 'Expected converted JUnit to contain the policy finding and omit the discovery error.'
     }
     [xml]$engine = Get-Content -LiteralPath $enginePath -Raw
-    if ($engine.DocumentElement.get_Name() -cne 'test-run' -or
-        -not $engine.DocumentElement.SelectSingleNode('.//test-suite/failure')) {
+    $discovery = $engine.DocumentElement.SelectNodes("test-suite[@type='Assembly' and @name='Incomplete.Tests.ps1']")
+    if ($engine.DocumentElement.get_Name() -cne 'test-run' -or $discovery.Count -ne 1 -or
+        $discovery[0].GetAttribute('runstate') -cne 'NotRunnable' -or
+        $discovery[0].GetAttribute('result') -cne 'Failed' -or
+        -not $discovery[0].SelectSingleNode('failure') -or $discovery[0].SelectSingleNode('.//test-case')) {
         throw 'Expected raw NUnit3 to identify the failed Pester discovery suite.'
     }
 
