@@ -3,7 +3,8 @@
 param(
   [Parameter(Mandatory)][string]$PackageDirectory,
   [string]$RunnerPath = (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAzureDevOpsRun.ps1'),
-  [switch]$Baseline
+  [switch]$Baseline,
+  [switch]$ShadowingBaseline
 )
 $ErrorActionPreference = 'Stop'
 $PSDefaultParameterValues["Invoke-Maester:SkipVersionCheck"] = $true
@@ -95,7 +96,10 @@ try {
         }
         'mdi-malformed' { '{"value":null}' }
         'mdi-alias-next' { '{"value":[],"@odata.NextLink":"https://graph.microsoft.com/beta/security/identities/healthIssues?page=2"}' }
-        'mdi-alias-error' { '{"value":[],"Error":{"code":"SyntheticFailure"}}' }
+        'mdi-keys-only' { '{"value":[],"Keys":[]}' }
+        'mdi-keys-error' { '{"value":[],"Keys":[],"ERROR":{"code":"SyntheticFailure"}}' }
+        'mdi-keys-continuation' { '{"value":[],"Keys":[],"@odata.NextLink":"https://graph.microsoft.com/beta/security/identities/healthIssues?page=2"}' }
+        'mdi-alias-error' { '{"value":[],"ERROR":{"code":"SyntheticFailure"}}' }
         default { '{"value":[]}' }
       }
       if ($OutputType -eq 'Hashtable') { return (ConvertFrom-Json $json -AsHashtable) }
@@ -153,8 +157,8 @@ try {
   }
 
 
-  $names = if ($Baseline) { 'mdi-empty','resources-second-page','approvers-second-page' } else {
-    'mdi-empty','mdi-open','mdi-denied','mdi-unauthorized','mdi-malformed','mdi-denied-page','mdi-alias-next','mdi-alias-error','ordinary','no-license','objects-not-found',
+  $names = if ($ShadowingBaseline) { 'mdi-keys-only','mdi-keys-error','mdi-keys-continuation' } elseif ($Baseline) { 'mdi-empty','resources-second-page','approvers-second-page' } else {
+    'mdi-empty','mdi-open','mdi-denied','mdi-unauthorized','mdi-malformed','mdi-denied-page','mdi-alias-next','mdi-alias-error','mdi-keys-only','mdi-keys-error','mdi-keys-continuation','ordinary','no-license','objects-not-found',
     'service-forbidden','group-unauthorized','catalog-unavailable','policies-second-page','resources-second-page','approvers-second-page'
   }
   foreach ($case in $names) {
@@ -191,8 +195,9 @@ try {
     $assessmentInvocationErrors = @()
     $global:LASTEXITCODE = -1
     $decision = 'accepted'
+    $diagnostics = @()
     try {
-      . $invoke
+      $diagnostics = @(. $invoke 6>&1)
       $code = $global:LASTEXITCODE
       Assert-MaesterAssessmentRequests -TestsPath $testsPath -InvocationErrors $assessmentInvocationErrors
       $null = Get-VerifiedMaesterFindingCount -Output $assessmentOutput -PesterExitCode $code -ResultPath $resultsXmlPath
@@ -203,6 +208,8 @@ try {
     $expected = switch -Wildcard ($case) {
       'mdi-empty' { if ($Baseline) { 'failed' } else { 'accepted' }; break }
       'mdi-open' { 'accepted'; break }
+      'mdi-keys-only' { 'accepted'; break }
+      'mdi-keys-*' { if ($ShadowingBaseline) { 'accepted' } else { 'failed' }; break }
       'mdi-*' { 'failed' }
       { $_ -in 'resources-second-page', 'approvers-second-page' } { if ($Baseline) { 'accepted' } else { 'assessment.entitlementReadIncomplete' } }
       { $_ -in 'service-forbidden', 'group-unauthorized', 'policies-second-page' } { 'failed' }
@@ -226,6 +233,13 @@ try {
       Write-Output "custom $case $customDecision"
     }
     if ($case -ceq 'mdi-empty' -and -not $Baseline -and 'MT.1059=Skipped' -cnotin $rows) { throw 'Missing confirmed empty result' }
+    if ($case -clike 'mdi-keys-*' -and
+        (@($global:EntitlementReadRequests -clike '/beta/security/identities/healthIssues*').Count -ne 1 -or
+         ($expected -eq 'accepted' -and 'MT.1059=Skipped' -cnotin $rows))) { throw "Unexpected MDI request or row for $case." }
+    if ($case -cin 'mdi-keys-error', 'mdi-keys-continuation' -and -not $ShadowingBaseline -and
+        'custom.mdiDiagnostic reason=invalidCollection' -cnotin @($diagnostics | ForEach-Object ToString)) {
+      throw "Missing invalid collection diagnostic for $case."
+    }
     if ($case -ceq 'mdi-open' -and -not ($rows -cmatch '^MT\.1059\..+=Failed$')) { throw 'Missing populated policy finding' }
     if ($case -ceq 'objects-not-found' -and ('MT.1106=Failed' -cnotin $rows -or 'MT.1107=Failed' -cnotin $rows -or 'MT.1109=Failed' -cnotin $rows)) { throw 'Legitimate 404 findings lost' }
     if ($case -ceq 'no-license' -and ($global:EntitlementReadRequests -match '/entitlementManagement/')) {

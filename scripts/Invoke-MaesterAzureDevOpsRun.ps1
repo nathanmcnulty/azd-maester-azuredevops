@@ -155,7 +155,7 @@ function Repair-Maester22MdiDiscovery {
   # Patch only the reviewed Maester 2.2.0 test in the invocation-owned copy.
   $mdi = 'Maester/Defender/Test-MtMdiHealthIssues.Tests.ps1'
   $original = '178842316bd94c8ef400a0a7f3a64ad8f04664c84085bdd46ae49ec8d8983395'
-  $effective = 'bae8376b8df6dd0f10e44acfcdc393b8808722500a1d2d68c96201b66a4eaad1'
+  $effective = '88daa4ec3546de41c434e0b59c025cd088baae56b02ad0ec75ccbc6b94016729'
   $mdiPath = Join-Path $TestsPath $mdi
   $file = Get-Item -LiteralPath $mdiPath
   if ($file -isnot [IO.FileInfo] -or $file.LinkType -or $file.Length -gt 1MB) { throw 'assessment.mdiSourceInvalid' }
@@ -246,7 +246,9 @@ BeforeDiscovery {
         if ($page -isnot [System.Collections.IDictionary] -or $page['value'] -isnot [array]) {
             Stop-MdiDiscovery 'invalidCollection'
         }
-        foreach ($key in $page.Keys) {
+        # A wire property named Keys can shadow the dictionary property.
+        foreach ($property in $page.GetEnumerator()) {
+            $key = $property.Key
             if ([string]::Equals($key, 'error', [StringComparison]::OrdinalIgnoreCase) -or
                 ([string]::Equals($key, '@odata.nextLink', [StringComparison]::OrdinalIgnoreCase) -and
                  -not [string]::Equals($key, '@odata.nextLink', [StringComparison]::Ordinal))) {
