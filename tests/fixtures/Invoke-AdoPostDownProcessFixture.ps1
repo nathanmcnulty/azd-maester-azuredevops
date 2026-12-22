@@ -8,6 +8,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$PSStyle.OutputRendering = 'PlainText'
 function global:az { throw 'Unexpected Azure CLI transport in offline postdown.' }
 function global:azd { throw 'Unexpected azd transport in offline postdown.' }
 function global:Invoke-WebRequest { throw 'Unexpected HTTP transport in offline postdown.' }

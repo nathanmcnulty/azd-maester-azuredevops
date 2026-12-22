@@ -611,7 +611,7 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     $failed = Invoke-PostDownProcessFixture -ApprovedPlanHash $plan.PlanHash
     $failed.Code | Should -Be 1 -Because $failed.Output
     $failed.Output | Should -Match 'external cleanup is incomplete'
-    $failed.Output | Should -Match 'Synthetic Endpoint\s+delete failure'
+    $failed.Output | Should -Match 'Synthetic\s+Endpoint\s+delete\s+failure'
     $records = (Get-OfflineDownJournal).records
     $pipeline = $records | Where-Object kind -eq AdoPipeline
     $pipeline.state | Should -BeExactly deleted
