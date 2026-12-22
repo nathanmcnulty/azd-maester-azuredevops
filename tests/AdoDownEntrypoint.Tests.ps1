@@ -181,6 +181,7 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
       PipelineDeleteStatus = 204; DelayPipelineAbsence = $false; RetryPauses = 0
       PipelineRevision = 3
     }
+    $script:downProviderDoubles = @{}
     $script:savedAmbient = @{}
     foreach ($name in @('AZURE_ENV_NAME','AZURE_TENANT_ID','AZURE_SUBSCRIPTION_ID','AZURE_RESOURCE_GROUP','AZDO_ORGANIZATION','AZDO_PROJECT','AZDO_REPOSITORY','AZDO_PIPELINE_NAME','CI','AZD_NON_INTERACTIVE')) { $script:savedAmbient[$name] = [Environment]::GetEnvironmentVariable($name); [Environment]::SetEnvironmentVariable($name, $null) }
     Mock Split-Path { $global:AdoDownFixture.Root } -ParameterFilter { $Parent -and [string]$Path -ceq $global:AdoDownFixture.ScriptsRoot }
@@ -190,7 +191,7 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     Mock Set-MaesterInfrastructureResourceGroup -ModuleName Maester-InfrastructureOwnership {}
     Mock Get-AzCliSubscriptionContext -ModuleName Maester-InfrastructureOwnership { @{ id = $SubscriptionId; tenantId = $TenantId; state = 'Enabled' } }
     Mock Get-AzCliSubscriptionContext -ModuleName Maester-PreDownCleanup { @{ id = $SubscriptionId; tenantId = $TenantId; state = 'Enabled' } }
-    Mock Invoke-MaesterInfrastructureArm -ModuleName Maester-InfrastructureOwnership {
+    $script:downProviderDoubles['Invoke-MaesterInfrastructureArm'] = {
       param($Context, $Method, $Path, $Body)
       $f = $global:AdoDownFixture
       if ($Method -eq 'PUT') { $f.Group = @{ id = $Context.binding.resourceGroupId; tags = $Body.tags; properties = @{ provisioningState = 'Succeeded' } }; $f.ArmPresent = $true; return @{ StatusCode = 201; Value = $f.Group } }
@@ -213,7 +214,8 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
       if ($f.ArmPresent) { return @{ StatusCode = 200; Value = $f.Group } }
       @{ StatusCode = 404; Value = @{ error = @{ code = 'ResourceGroupNotFound' } } }
     }
-    Mock Invoke-MaesterCleanupArmRequest -ModuleName Maester-PreDownCleanup {
+    Mock Invoke-MaesterInfrastructureArm -ModuleName Maester-InfrastructureOwnership $script:downProviderDoubles['Invoke-MaesterInfrastructureArm']
+    $script:downProviderDoubles['Invoke-MaesterCleanupArmRequest'] = {
       param($Binding, $Method, $ResourceId, $ApiVersion, $Query)
       $f = $global:AdoDownFixture; $f.Reads.Add("ARM:$ResourceId")
       if ($Method -ne 'GET') { throw 'Unexpected ARM cleanup mutation.' }
@@ -222,10 +224,12 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
       if ($ResourceId -cne $f.Binding.resourceGroupId) { throw "Unexpected cleanup ARM target $ResourceId" }
       @{ StatusCode = $(if ($f.ArmPresent) { 200 } else { 404 }); Value = $f.Group }
     }
-    Mock Initialize-MaesterCleanupGraph -ModuleName Maester-PreDownCleanup {
+    Mock Invoke-MaesterCleanupArmRequest -ModuleName Maester-PreDownCleanup $script:downProviderDoubles['Invoke-MaesterCleanupArmRequest']
+    $script:downProviderDoubles['Initialize-MaesterCleanupGraph'] = {
       $f = $global:AdoDownFixture; $f.GraphSessions++
       @{ clientIds = @($f.Binding.setupClientId); objectIds = @() }
     }
+    Mock Initialize-MaesterCleanupGraph -ModuleName Maester-PreDownCleanup $script:downProviderDoubles['Initialize-MaesterCleanupGraph']
     Mock Test-MaesterCleanupCanPrompt -ModuleName Maester-PreDownCleanup { $true }
     Mock Read-Host -ModuleName Maester-PreDownCleanup { '' }
     Mock Start-Sleep -ModuleName Maester-PreDownCleanup {
@@ -233,7 +237,7 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
       if (-not $f.DelayPipelineAbsence) { throw 'Unexpected retry delay; offline deletes should read absent immediately.' }
       $f.RetryPauses++
     }
-    Mock Invoke-MaesterCleanupGraphRequest -ModuleName Maester-PreDownCleanup {
+    $script:downProviderDoubles['Invoke-MaesterCleanupGraphRequest'] = {
       param($Binding, $Method, $Path)
       $f = $global:AdoDownFixture; $f.Reads.Add("Graph:$Method`:$Path")
       $kind = if ($Path -like "*/federatedIdentityCredentials/$($f.Fic)*") { 'Federation' } elseif ($Path -like "/v1.0/applications/$($f.App)*" -and $Path -notlike '*/owners?*' -and $Path -notlike '*/federatedIdentityCredentials') { 'Application' } elseif ($Path -like "/v1.0/servicePrincipals/$($f.Principal)*" -and $Path -notmatch '/(owners|memberOf|ownedObjects|appRoleAssignments|appRoleAssignedTo)(\?|$)') { 'Principal' } else { '' }
@@ -255,7 +259,8 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
       elseif ($Path -notmatch '/(memberOf|ownedObjects|appRoleAssignments|appRoleAssignedTo|oauth2PermissionGrants|roleAssignments)(\?|$)') { throw "Unexpected Graph inventory $Path" }
       @{ StatusCode = 200; Value = @{ value = $values } }
     }
-    Mock Invoke-MaesterCleanupAdoRequest -ModuleName Maester-PreDownCleanup {
+    Mock Invoke-MaesterCleanupGraphRequest -ModuleName Maester-PreDownCleanup $script:downProviderDoubles['Invoke-MaesterCleanupGraphRequest']
+    $script:downProviderDoubles['Invoke-MaesterCleanupAdoRequest'] = {
       param($Binding, $Method, $Path)
       $f = $global:AdoDownFixture; $f.Reads.Add("ADO:$Method`:$Path")
       if ($Binding.adoOrganizationUrl -cne 'https://dev.azure.com/org') { throw 'Wrong ADO organization transport binding.' }
@@ -309,6 +314,7 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
       elseif ($Path -notlike '*/pullrequests?*') { throw "Unexpected ADO inventory $Path" }
       @{ StatusCode = 200; Value = @{ value = $values } }
     }
+    Mock Invoke-MaesterCleanupAdoRequest -ModuleName Maester-PreDownCleanup $script:downProviderDoubles['Invoke-MaesterCleanupAdoRequest']
     Mock Invoke-RestMethod { throw 'Network tripwire.' }
     Mock Invoke-WebRequest { throw 'Network tripwire.' }
   }
@@ -566,6 +572,72 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     $f.Deletes.Count | Should -Be 0
     $f.Present.Repository | Should -BeTrue
     @((Get-OfflineDownJournal).records | Where-Object { $_.kind -eq 'AdoRepositoryPublication' -and $_.state -eq 'applied' }).Count | Should -Be 2
+  }
+  It 'returns exit 1 with a retained checkpoint and exit 0 after a fresh approved retry of registered postdown' {
+    Initialize-OfflineDownReceipts
+    $f = $global:AdoDownFixture
+    $f.ArmPresent = $false
+    Copy-Item -LiteralPath $script:consumerScripts -Destination $f.Root -Recurse
+    $registeredHook = [regex]::Match(
+      (Get-Content -LiteralPath (Join-Path $script:consumerRoot 'azure.yaml') -Raw),
+      '(?m)^  postdown:\r?\n    shell: pwsh\r?\n    run: (?<command>[^\r\n]+)\r?\n    interactive: true\r?\n    continueOnError: false\r?$')
+    $registeredHook.Success | Should -BeTrue
+    $registeredHook.Groups['command'].Value | Should -BeExactly './scripts/Run-AzdPostDown.ps1 -InteractiveConsent'
+    $statePath = Join-Path $f.Root 'offline-postdown-state.xml'
+    $doublesPath = Join-Path $f.Root 'offline-postdown-doubles.xml'
+    $definitions = @{}
+    foreach ($entry in $script:downProviderDoubles.GetEnumerator()) { $definitions[$entry.Key] = $entry.Value.ToString() }
+    $definitions | Export-Clixml -LiteralPath $doublesPath
+
+    function Invoke-PostDownProcessFixture {
+      param([string]$ApprovedPlanHash, [switch]$PlanOnly)
+
+      $f | Export-Clixml -Depth 20 -LiteralPath $statePath
+      $childArguments = @('-NoProfile', '-NonInteractive', '-File', (Join-Path $PSScriptRoot 'fixtures/Invoke-AdoPostDownProcessFixture.ps1'),
+        '-ProjectRoot', $f.Root, '-RegisteredCommand', $registeredHook.Groups['command'].Value)
+      if ($PlanOnly) { $childArguments += '-PlanOnly' }
+      else { $childArguments += @('-ApprovedPlanHash', $ApprovedPlanHash) }
+      $output = @(& (Join-Path $PSHOME ('pwsh' + $(if ($IsWindows) { '.exe' }))) @childArguments 2>&1)
+      $code = $LASTEXITCODE
+      $saved = Import-Clixml -LiteralPath $statePath
+      foreach ($key in 'Present','Deletes','Reads','GraphSessions','EndpointAuthorizedPipelineIds','RepositoryAuthorizedPipelineIds') {
+        $f[$key] = $saved[$key]
+      }
+      [pscustomobject]@{ Code = $code; Output = ($output -join "`n") }
+    }
+
+    $plan = Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true }
+    $f.FailDeleteKind = 'Endpoint'
+    $failed = Invoke-PostDownProcessFixture -ApprovedPlanHash $plan.PlanHash
+    $failed.Code | Should -Be 1 -Because $failed.Output
+    $failed.Output | Should -Match 'external cleanup is incomplete'
+    $failed.Output | Should -Match 'Synthetic\s+Endpoint\s+delete\s+failure'
+    $records = (Get-OfflineDownJournal).records
+    $pipeline = $records | Where-Object kind -eq AdoPipeline
+    $pipeline.state | Should -BeExactly deleted
+    $pipeline.deleteStatusCode | Should -Be 204
+    ($records | Where-Object kind -eq AdoServiceConnection).state | Should -BeExactly deleting
+    $f.Deletes | Should -Be @('Federation','Pipeline','Endpoint')
+
+    $f.FailDeleteKind = ''
+    $preview = Invoke-PostDownProcessFixture -PlanOnly
+    $preview.Code | Should -Be 0 -Because $preview.Output
+    $f.Deletes | Should -Be @('Federation','Pipeline','Endpoint')
+    $retryHash = ([regex]::Match($preview.Output, '(?m)^OFFLINE_PLAN_HASH=([a-f0-9]{64})\r?$')).Groups[1].Value
+    $retryHash | Should -Match '^[a-f0-9]{64}$'
+    $retryHash | Should -Not -BeExactly $plan.PlanHash
+    $retry = Invoke-PostDownProcessFixture -ApprovedPlanHash $retryHash
+    $retry.Code | Should -Be 0 -Because $retry.Output
+    $retry.Output | Should -Match 'OFFLINE_COMPLETED=True'
+    @($f.Deletes | Where-Object { $_ -ceq 'Pipeline' }).Count | Should -Be 1
+    @($f.Deletes | Where-Object { $_ -ceq 'Federation' }).Count | Should -Be 1
+    @($f.Deletes | Where-Object { $_ -ceq 'Endpoint' }).Count | Should -Be 2
+    @((Get-OfflineDownJournal).records | Where-Object state -ne deleted).Count | Should -Be 0
+    $deleteCount = $f.Deletes.Count
+    $repeat = Invoke-PostDownProcessFixture -ApprovedPlanHash $retryHash
+    $repeat.Code | Should -Be 0 -Because $repeat.Output
+    $repeat.Output | Should -Match 'OFFLINE_COMPLETED=True'
+    $f.Deletes.Count | Should -Be $deleteCount
   }
   It 'retains partial cleanup receipts and retries only remaining exact objects with a fresh approval' {
     Initialize-OfflineDownReceipts
