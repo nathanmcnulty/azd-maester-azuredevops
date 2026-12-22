@@ -38,6 +38,19 @@ Describe 'Drift output stays outside pipeline publication' {
         $alias = (New-Item -ItemType $aliasType -Path (Join-Path $TestDrive 'external-alias') -Target $temporary).FullName
         { Assert-ApprovedDriftOutputScope -RunRoot $alias -WorkspaceRoots @($workspace) } | Should -Not -Throw
     }
+    if (-not $IsWindows) {
+        It 'resolves a relative link parent after following the preceding link' {
+            $workspace = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'chain-workspace')).FullName
+            $nested = (New-Item -ItemType Directory -Path (Join-Path $workspace 'nested')).FullName
+            $hop = Join-Path $TestDrive 'chain-hop'
+            $null = New-Item -ItemType SymbolicLink -Path $hop -Target $nested
+            $alias = Join-Path $TestDrive 'chain-alias'
+            # Use the native API so the fixture retains the exact relative target.
+            $null = [IO.Directory]::CreateSymbolicLink($alias, 'chain-hop/..')
+            { Assert-ApprovedDriftOutputScope -RunRoot $alias -WorkspaceRoots @($workspace) } |
+                Should -Throw '*drift.outputInsideWorkspace*'
+        }
+    }
     It 'rejects actual allocation inside the workspace through <Layout> before input/report writes' -ForEach @(
         @{ Layout = 'direct TEMP' }
         @{ Layout = 'TEMP alias' }

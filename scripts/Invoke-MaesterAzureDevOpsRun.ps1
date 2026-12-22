@@ -388,20 +388,43 @@ function Assert-ApprovedDriftOutputScope {
     [Parameter(Mandatory = $true)][AllowEmptyString()][AllowNull()][string[]]$WorkspaceRoots
   )
   function Resolve-DriftPhysicalPath {
-    param([string]$Path, [int]$LinkDepth = 0)
+    param([string]$Path, [string]$Base, [int]$LinkDepth = 0)
 
-    $parent = [IO.Path]::GetDirectoryName($Path)
-    if (-not $parent) { return $Path }
-    $candidate = [IO.Path]::Combine((Resolve-DriftPhysicalPath $parent $LinkDepth), [IO.Path]::GetFileName($Path))
-    # Existing parents may be links even when the final directory has not been
-    # created. Resolve each component before comparing physical boundaries.
-    try { $attributes = [IO.File]::GetAttributes($candidate) }
-    catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return $candidate }
-    if (-not ($attributes -band [IO.FileAttributes]::ReparsePoint)) { return $candidate }
-    if ($LinkDepth -ge 40) { throw 'drift.outputPathUnresolved' }
-    $target = [IO.Directory]::ResolveLinkTarget($candidate, $false)
-    if (-not $target) { throw 'drift.outputPathUnresolved' }
-    return Resolve-DriftPhysicalPath ([IO.Path]::TrimEndingDirectorySeparator($target.FullName)) ($LinkDepth + 1)
+    $pathRoot = [IO.Path]::GetPathRoot($Path)
+    if ($pathRoot) {
+      if (-not [IO.Path]::IsPathFullyQualified($Path)) { throw 'drift.outputPathUnresolved' }
+      $current = $pathRoot
+      $Path = $Path.Substring($pathRoot.Length)
+    } else {
+      $current = $Base
+    }
+
+    $separators = [char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    foreach ($part in $Path.Split($separators, [StringSplitOptions]::RemoveEmptyEntries)) {
+      if ($part -ceq '.') { continue }
+      if ($part -ceq '..') {
+        $parent = [IO.Path]::GetDirectoryName($current)
+        if ($parent) { $current = $parent }
+        continue
+      }
+
+      $candidate = [IO.Path]::Combine($current, $part)
+      try { $attributes = [IO.File]::GetAttributes($candidate) }
+      catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        $current = $candidate
+        continue
+      }
+      if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+        # Read the raw link target. Normalizing '..' before following earlier
+        # links can change the directory reached by the filesystem.
+        $target = [IO.DirectoryInfo]::new($candidate).LinkTarget
+        if (-not $target -or $LinkDepth -ge 40) { throw 'drift.outputPathUnresolved' }
+        $current = Resolve-DriftPhysicalPath -Path $target -Base $current -LinkDepth ($LinkDepth + 1)
+      } else {
+        $current = $candidate
+      }
+    }
+    return $current
   }
 
   $root = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($RunRoot))
