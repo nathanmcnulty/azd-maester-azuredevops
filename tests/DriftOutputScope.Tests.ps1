@@ -31,10 +31,45 @@ Describe 'Drift output stays outside pipeline publication' {
             { Assert-ApprovedDriftOutputScope -RunRoot $root -WorkspaceRoots @($workspace,'','') } | Should -Not -Throw
         }
     }
-    It 'rejects actual allocation under TEMP in the workspace before input/report writes' {
-        $workspace = Join-Path $TestDrive 'workspace'
-        $temporary = Join-Path $workspace 'test-results'
-        $null = New-Item -ItemType Directory -Path $temporary
+    It 'allows an alias to temporary storage physically outside the workspace' {
+        $workspace = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'external-workspace')).FullName
+        $temporary = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'external-temp')).FullName
+        $aliasType = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+        $alias = (New-Item -ItemType $aliasType -Path (Join-Path $TestDrive 'external-alias') -Target $temporary).FullName
+        { Assert-ApprovedDriftOutputScope -RunRoot $alias -WorkspaceRoots @($workspace) } | Should -Not -Throw
+    }
+    if (-not $IsWindows) {
+        It 'resolves a relative link parent after following the preceding link' {
+            $workspace = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'chain-workspace')).FullName
+            $nested = (New-Item -ItemType Directory -Path (Join-Path $workspace 'nested')).FullName
+            $hop = Join-Path $TestDrive 'chain-hop'
+            $null = New-Item -ItemType SymbolicLink -Path $hop -Target $nested
+            $alias = Join-Path $TestDrive 'chain-alias'
+            # Use the native API so the fixture retains the exact relative target.
+            $null = [IO.Directory]::CreateSymbolicLink($alias, 'chain-hop/..')
+            { Assert-ApprovedDriftOutputScope -RunRoot $alias -WorkspaceRoots @($workspace) } |
+                Should -Throw '*drift.outputInsideWorkspace*'
+        }
+    }
+    It 'rejects actual allocation inside the workspace through <Layout> before input/report writes' -ForEach @(
+        @{ Layout = 'direct TEMP' }
+        @{ Layout = 'TEMP alias' }
+        @{ Layout = 'workspace alias' }
+    ) {
+        $physicalWorkspace = Join-Path $TestDrive $Layout
+        $physicalTemp = Join-Path $physicalWorkspace 'test-results'
+        $null = New-Item -ItemType Directory -Path $physicalTemp
+        $workspace = $physicalWorkspace
+        $temporary = $physicalTemp
+        $aliasType = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+        if ($Layout -ceq 'TEMP alias') {
+            $temporary = Join-Path $TestDrive 'temp-alias'
+            $null = New-Item -ItemType $aliasType -Path $temporary -Target $physicalTemp
+        }
+        elseif ($Layout -ceq 'workspace alias') {
+            $workspace = Join-Path $TestDrive 'workspace-alias'
+            $null = New-Item -ItemType $aliasType -Path $workspace -Target $physicalWorkspace
+        }
         $oldTemp = $env:TEMP; $oldTmp = $env:TMP; $oldTmpDir = $env:TMPDIR
         $oldSources = $env:BUILD_SOURCESDIRECTORY; $oldDefault = $env:SYSTEM_DEFAULTWORKINGDIRECTORY
         $approvedDriftRun = $null

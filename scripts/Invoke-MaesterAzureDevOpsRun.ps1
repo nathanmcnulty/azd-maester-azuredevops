@@ -387,13 +387,57 @@ function Assert-ApprovedDriftOutputScope {
     [Parameter(Mandatory = $true)][string]$RunRoot,
     [Parameter(Mandatory = $true)][AllowEmptyString()][AllowNull()][string[]]$WorkspaceRoots
   )
+  function Resolve-DriftPhysicalPath {
+    param([string]$Path, [string]$Base, [int]$LinkDepth = 0)
+
+    $pathRoot = [IO.Path]::GetPathRoot($Path)
+    if ($pathRoot) {
+      if (-not [IO.Path]::IsPathFullyQualified($Path)) { throw 'drift.outputPathUnresolved' }
+      $current = $pathRoot
+      $Path = $Path.Substring($pathRoot.Length)
+    } else {
+      $current = $Base
+    }
+
+    $separators = [char[]]@([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    foreach ($part in $Path.Split($separators, [StringSplitOptions]::RemoveEmptyEntries)) {
+      if ($part -ceq '.') { continue }
+      if ($part -ceq '..') {
+        $parent = [IO.Path]::GetDirectoryName($current)
+        if ($parent) { $current = $parent }
+        continue
+      }
+
+      $candidate = [IO.Path]::Combine($current, $part)
+      try { $attributes = [IO.File]::GetAttributes($candidate) }
+      catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        $current = $candidate
+        continue
+      }
+      if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+        # Read the raw link target. Normalizing '..' before following earlier
+        # links can change the directory reached by the filesystem.
+        $target = [IO.DirectoryInfo]::new($candidate).LinkTarget
+        if (-not $target -or $LinkDepth -ge 40) { throw 'drift.outputPathUnresolved' }
+        $current = Resolve-DriftPhysicalPath -Path $target -Base $current -LinkDepth ($LinkDepth + 1)
+      } else {
+        $current = $candidate
+      }
+    }
+    return $current
+  }
+
   $root = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($RunRoot))
+  $physicalRoot = Resolve-DriftPhysicalPath $root
   $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
   foreach ($workspace in $WorkspaceRoots) {
     if ([string]::IsNullOrWhiteSpace($workspace)) { continue }
     $boundary = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($workspace))
     $prefix = $boundary.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-    if ([string]::Equals($root, $boundary, $comparison) -or $root.StartsWith($prefix, $comparison)) {
+    $physicalBoundary = Resolve-DriftPhysicalPath $boundary
+    $physicalPrefix = $physicalBoundary.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    if ([string]::Equals($root, $boundary, $comparison) -or $root.StartsWith($prefix, $comparison) -or
+        [string]::Equals($physicalRoot, $physicalBoundary, $comparison) -or $physicalRoot.StartsWith($physicalPrefix, $comparison)) {
       throw 'drift.outputInsideWorkspace'
     }
   }
