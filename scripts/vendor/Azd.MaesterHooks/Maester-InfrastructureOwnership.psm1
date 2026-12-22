@@ -671,6 +671,11 @@ function Initialize-MaesterInfrastructureOwnership {
       Assert-MaesterInfrastructureGroup $group $receipt $context
       return [pscustomobject]@{ Owned = $true; State = $receipt.state; ResourceGroupId = $context.binding.resourceGroupId }
     }
+    $observationPath = "$($session.path).create-observation"
+    Assert-MaesterInfrastructurePath $observationPath
+    if (Test-Path -LiteralPath $observationPath) {
+      throw 'A resource-group create observation exists without its original receipt. Reconcile the evidence before provisioning.'
+    }
     $group = Invoke-MaesterInfrastructureArm $context GET "$($context.binding.resourceGroupId)?api-version=2021-04-01"
     if ($session.generation) {
       if ($session.predecessorSourceHash -cne (Get-MaesterInfrastructureSourceHash $context.root)) { throw 'Infrastructure sources changed after generation approval.' }
@@ -697,13 +702,25 @@ function Initialize-MaesterInfrastructureOwnership {
       createdAt = [DateTimeOffset]::UtcNow.ToString('o'); resourceIds = @(); lockIds = @(); lockStates = @{}; externalSetupStarted = $false
     }
     Write-MaesterInfrastructureReceipt $session $receipt
+    $pendingSnapshot = Read-MaesterInfrastructureSnapshot $session.path 256KB
     # https://learn.microsoft.com/rest/api/resources/resource-groups/create-or-update?view=rest-resources-2021-04-01
     # Azure's documented RG create/update operation has 201 Created and 200 OK.
     # It has no documented atomic create-only/If-None-Match contract. A concurrent
     # creator may therefore receive an update; that outcome is NEVER adopted.
     $created = Invoke-MaesterInfrastructureArm $context PUT "$($context.binding.resourceGroupId)?api-version=2021-04-01" @{ location = $location; tags = @{ $script:InfrastructureMarker = $receipt.ownershipId; 'azd-env-name' = $EnvironmentName } }
-    if ($created.StatusCode -ne 201 -or -not (Test-MaesterInfrastructureGroupId $created.Value $context.binding.resourceGroupId) -or
-        -not (Test-MaesterInfrastructureGroupMarker $created.Value $receipt.ownershipId)) {
+    $idMatches = Test-MaesterInfrastructureGroupId $created.Value $context.binding.resourceGroupId
+    $markerMatches = $idMatches -and (Test-MaesterInfrastructureGroupMarker $created.Value $receipt.ownershipId)
+    if ($created.StatusCode -isnot [int] -or $created.StatusCode -ne 201 -or -not $markerMatches) {
+      # Retain bounded observations without adding any ownership proof to the Pending receipt.
+      $status = if ($created.StatusCode -is [int] -and $created.StatusCode -ge 100 -and $created.StatusCode -le 599) { $created.StatusCode }
+      try {
+        Write-MaesterInfrastructureJson $observationPath ([ordered]@{
+          schemaVersion = 1; pendingSha256 = $pendingSnapshot.Sha256; httpStatus = $status
+          returnedExactGroupId = $idMatches; returnedExactOwnershipMarker = $markerMatches
+        })
+      } catch {
+        throw 'Resource-group creation did not return exact 201 Created proof and its observation could not be saved. The pending receipt remains unresolved; automatic down is blocked.'
+      }
       throw 'Resource-group creation did not return exact 201 Created proof. Its pending receipt remains unresolved; automatic down is blocked.'
     }
     $receipt.state = 'Created'; $receipt.createStatus = 201

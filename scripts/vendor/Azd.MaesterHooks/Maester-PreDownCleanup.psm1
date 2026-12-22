@@ -67,17 +67,31 @@ function Assert-MaesterCleanupArmId {
 }
 
 function Invoke-MaesterCleanupArmRequest {
-  param($Binding, [ValidateSet('GET','DELETE')][string]$Method, [string]$ResourceId, [string]$ApiVersion, [string]$Query = '')
+  param($Binding, [ValidateSet('GET','DELETE')][string]$Method, [string]$ResourceId, [string]$ApiVersion, [string]$Query = '', [switch]$ReadAbsenceProof)
   Assert-MaesterCleanupArmId $ResourceId
   if ($ApiVersion -notmatch '^20[0-9]{2}-[0-9]{2}-[0-9]{2}(?:-preview)?$' -or ($Query -and $Query -notmatch '^&\$filter=principalId%20eq%20%27[0-9a-f-]{36}%27$')) { throw 'Unsafe cleanup ARM query.' }
   $targetSubscription=$Binding.subscriptionId
   if ($ResourceId -match '^/subscriptions/([0-9a-f-]{36})(?:/|$)') { $targetSubscription=$Matches[1] }
   $token = Get-AzCliAccessToken -Resource 'https://management.azure.com/' -SubscriptionId $targetSubscription -TenantId $Binding.tenantId
   if (-not $token) { throw 'Current tenant-bound ARM authentication is required for cleanup.' }
-  $status = 0
-  $value = Invoke-RestMethod -Method $Method -Uri "https://management.azure.com${ResourceId}?api-version=$ApiVersion$Query" -Headers @{Authorization="Bearer $token"} -SkipHttpErrorCheck -StatusCodeVariable status -ResponseHeadersVariable responseHeaders -MaximumRedirection 0 -ErrorAction Stop
-  if ($status -eq 404) { return @{StatusCode=404; Value=$null} }
+  $request = @{Method=$Method; Uri="https://management.azure.com${ResourceId}?api-version=$ApiVersion$Query"; Headers=@{Authorization="Bearer $token"}; SkipHttpErrorCheck=$true; MaximumRedirection=0; ErrorAction='Stop'}
+  if ($ReadAbsenceProof) {
+    if ($Method -cne 'GET' -or $Query) { throw 'Cleanup absence proof requires an exact ARM GET.' }
+    $response = Invoke-WebRequest @request
+    $status = $response.StatusCode
+    $responseHeaders = $response.Headers
+    $value = $null
+    if ($status -is [int] -and $status -eq 404) {
+      try { $value = ConvertFrom-MaesterExactJsonObject $response.Content }
+      catch { throw 'ARM cleanup absence response is missing or malformed.' }
+    }
+  } else {
+    $status = 0
+    $value = Invoke-RestMethod @request -StatusCodeVariable status -ResponseHeadersVariable responseHeaders
+    if ($status -eq 404) { return @{StatusCode=404; Value=$null} }
+  }
   if ($null -ne $responseHeaders -and $responseHeaders.ContainsKey('x-ms-continuationtoken') -and @($responseHeaders['x-ms-continuationtoken']).Count -gt 0) { throw 'Cleanup inventory has an unhandled continuation token; refusing incomplete verification.' }
+  if ($ReadAbsenceProof) { return @{StatusCode=$status; Value=$value} }
   if ($status -lt 200 -or $status -ge 300) { throw "ARM cleanup request failed with HTTP $status; absence was not established." }
   return @{StatusCode=[int]$status; Value=$value}
 }
@@ -196,16 +210,41 @@ function Assert-MaesterCleanupJournal {
   }
 }
 
+function Test-MaesterCleanupArmAbsence {
+  param($Response, [string]$ResourceId, [string]$GroupId)
+  if ($Response.StatusCode -isnot [int] -or $Response.StatusCode -ne 404 -or
+      $Response.Value -isnot [Collections.IDictionary] -or
+      $Response.Value.Keys -cnotcontains 'error' -or $Response.Value.Count -ne 1) { return $false }
+  $failure = $Response.Value['error']
+  if ($failure -isnot [Collections.IDictionary] -or $failure.Keys -cnotcontains 'code') { return $false }
+  $code = $failure['code']
+  $isGroup = [string]::Equals($ResourceId, $GroupId, [StringComparison]::OrdinalIgnoreCase)
+  $groupMissing = [object]::Equals($code, 'ResourceGroupNotFound') -and
+    ($isGroup -or $ResourceId.StartsWith("$GroupId/providers/", [StringComparison]::OrdinalIgnoreCase))
+  if (-not $groupMissing -and ($isGroup -or -not [object]::Equals($code, 'ResourceNotFound'))) { return $false }
+
+  # The exact request URI binds standard ARM errors that omit an echoed target.
+  # An explicit target must match that URI's resource or its proven missing group.
+  if ($failure.Keys -inotcontains 'target') { return $true }
+  if ($failure.Keys -cnotcontains 'target' -or $failure['target'] -isnot [string]) { return $false }
+  return ([string]::Equals($failure['target'], $ResourceId, [StringComparison]::OrdinalIgnoreCase) -or
+    ($groupMissing -and [string]::Equals($failure['target'], $GroupId, [StringComparison]::OrdinalIgnoreCase)))
+}
+
 function Assert-MaesterCleanupArmAuthority {
   param($Binding, [switch]$RequireAbsent)
   $null = Get-AzCliSubscriptionContext -SubscriptionId $Binding.subscriptionId -TenantId $Binding.tenantId
-  $group = Invoke-MaesterCleanupArmRequest -Binding $Binding -Method GET -ResourceId $Binding.resourceGroupId -ApiVersion '2021-04-01'
+  $group = Invoke-MaesterCleanupArmRequest -Binding $Binding -Method GET -ResourceId $Binding.resourceGroupId -ApiVersion '2021-04-01' -ReadAbsenceProof:$RequireAbsent
   if ($RequireAbsent) {
-    if ($group.StatusCode -ne 404) { throw 'The bound Azure resource group still exists. External cleanup is forbidden until azd has genuinely removed Azure resources.' }
+    if (-not (Test-MaesterCleanupArmAbsence $group $Binding.resourceGroupId $Binding.resourceGroupId)) {
+      throw 'The bound Azure resource group still exists or its exact absence could not be verified. External cleanup is forbidden.'
+    }
     $runtimeId = [string](Get-MaesterCleanupField $Binding 'runtimeResourceId')
     if ($runtimeId) {
-      $runtime = Invoke-MaesterCleanupArmRequest -Binding $Binding -Method GET -ResourceId $runtimeId -ApiVersion (Get-MaesterCleanupRuntimeApiVersion $runtimeId)
-      if ($runtime.StatusCode -ne 404) { throw 'The exact bound runtime resource still exists; external cleanup is forbidden.' }
+      $runtime = Invoke-MaesterCleanupArmRequest -Binding $Binding -Method GET -ResourceId $runtimeId -ApiVersion (Get-MaesterCleanupRuntimeApiVersion $runtimeId) -ReadAbsenceProof
+      if (-not (Test-MaesterCleanupArmAbsence $runtime $runtimeId $Binding.resourceGroupId)) {
+        throw 'The exact bound runtime resource still exists or its exact absence could not be verified. External cleanup is forbidden.'
+      }
     }
     return
   }
