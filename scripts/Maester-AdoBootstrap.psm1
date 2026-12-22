@@ -625,8 +625,10 @@ function Invoke-MaesterAdoBootstrapPlan {
     if ($op.kind -eq 'Repository') {
       $responseName = Get-MaesterAdoProperty $response 'name'
       $responseProject = Get-MaesterAdoProperty (Get-MaesterAdoProperty $response 'project') 'id'
-      if (($null -ne $responseName -and -not [string]::Equals($responseName, $op.body.name, [StringComparison]::Ordinal)) -or
-          ($null -ne $responseProject -and -not [string]::Equals($responseProject, $op.body.project.id, [StringComparison]::OrdinalIgnoreCase))) {
+      if (($null -ne $responseName -and ($responseName -isnot [string] -or
+            -not [string]::Equals($responseName, $op.body.name, [StringComparison]::Ordinal))) -or
+          ($null -ne $responseProject -and ($responseProject -isnot [string] -or
+            -not [string]::Equals($responseProject, $op.body.project.id, [StringComparison]::OrdinalIgnoreCase)))) {
         Set-MaesterOwnedOperationState -Session $OwnershipSession -OperationId $operationId -State conflict | Out-Null
         throw 'Repository creation returned a name or project outside the approved target. Its exact response ID is retained for reconciliation.'
       }

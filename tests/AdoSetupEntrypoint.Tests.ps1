@@ -413,13 +413,17 @@ if ($Apply) {
     Assert-NoAdoEntrypointWrites
   }
 
-  It 'checkpoints a contradictory repository creation without granting access to it: <_>' -ForEach @('name','project') {
+  It 'checkpoints a contradictory repository creation without granting access to it: <_>' -ForEach @('name','project','name array','project array') {
     $f = $global:AdoEntrypointFixture
     $f.Repository = $null
     $plan = Invoke-OfflineAdoEntrypoint @{ Bootstrap = $true } -ActualFile
     $f.NewRepository = $f.NewRepository | ConvertTo-Json -Depth 8 | ConvertFrom-Json
-    if ($_ -eq 'name') { $f.NewRepository.name = 'other-repo' }
-    else { $f.NewRepository.project.id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }
+    switch ($_) {
+      'name' { $f.NewRepository.name = 'other-repo' }
+      'project' { $f.NewRepository.project.id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }
+      'name array' { $f.NewRepository.name = @($f.NewRepository.name) }
+      'project array' { $f.NewRepository.project.id = @($f.NewRepository.project.id) }
+    }
     { Invoke-OfflineAdoEntrypoint @{ ApplyBootstrap = $true; ApprovedBootstrapPlanHash = $plan.planHash } -ActualFile } |
       Should -Throw '*Repository creation returned a name or project outside*'
     $journal = Get-Content -LiteralPath (Join-Path $f.OwnershipRoot '.azure/offline/maester-setup-ownership.json') -Raw | ConvertFrom-Json
