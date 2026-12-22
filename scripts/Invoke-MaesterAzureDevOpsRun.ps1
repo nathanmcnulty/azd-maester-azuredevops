@@ -387,13 +387,34 @@ function Assert-ApprovedDriftOutputScope {
     [Parameter(Mandatory = $true)][string]$RunRoot,
     [Parameter(Mandatory = $true)][AllowEmptyString()][AllowNull()][string[]]$WorkspaceRoots
   )
+  function Resolve-DriftPhysicalPath {
+    param([string]$Path, [int]$LinkDepth = 0)
+
+    $parent = [IO.Path]::GetDirectoryName($Path)
+    if (-not $parent) { return $Path }
+    $candidate = [IO.Path]::Combine((Resolve-DriftPhysicalPath $parent $LinkDepth), [IO.Path]::GetFileName($Path))
+    # Existing parents may be links even when the final directory has not been
+    # created. Resolve each component before comparing physical boundaries.
+    try { $attributes = [IO.File]::GetAttributes($candidate) }
+    catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return $candidate }
+    if (-not ($attributes -band [IO.FileAttributes]::ReparsePoint)) { return $candidate }
+    if ($LinkDepth -ge 40) { throw 'drift.outputPathUnresolved' }
+    $target = [IO.Directory]::ResolveLinkTarget($candidate, $false)
+    if (-not $target) { throw 'drift.outputPathUnresolved' }
+    return Resolve-DriftPhysicalPath ([IO.Path]::TrimEndingDirectorySeparator($target.FullName)) ($LinkDepth + 1)
+  }
+
   $root = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($RunRoot))
+  $physicalRoot = Resolve-DriftPhysicalPath $root
   $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
   foreach ($workspace in $WorkspaceRoots) {
     if ([string]::IsNullOrWhiteSpace($workspace)) { continue }
     $boundary = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($workspace))
     $prefix = $boundary.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-    if ([string]::Equals($root, $boundary, $comparison) -or $root.StartsWith($prefix, $comparison)) {
+    $physicalBoundary = Resolve-DriftPhysicalPath $boundary
+    $physicalPrefix = $physicalBoundary.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    if ([string]::Equals($root, $boundary, $comparison) -or $root.StartsWith($prefix, $comparison) -or
+        [string]::Equals($physicalRoot, $physicalBoundary, $comparison) -or $physicalRoot.StartsWith($physicalPrefix, $comparison)) {
       throw 'drift.outputInsideWorkspace'
     }
   }
