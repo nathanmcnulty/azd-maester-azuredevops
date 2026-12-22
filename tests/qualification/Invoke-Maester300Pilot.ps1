@@ -198,6 +198,52 @@ try {
             JUnitSHA256 = (Get-FileHash -LiteralPath $junit).Hash
         }
     }
+    # A failed discovery container can disappear from both the typed result and
+    # Maester's converted JUnit while a genuine policy assertion still runs.
+    $mixedFixtures = (New-Item -ItemType Directory -Path (Join-Path $temp.FullName 'mixed-fixtures')).FullName
+    $mixedCustom = (New-Item -ItemType Directory -Path (Join-Path $mixedFixtures 'Custom')).FullName
+    @'
+Describe 'Mixed discovery qualification' {
+    It 'ADO.9010: Genuine policy finding' { $false | Should -BeTrue }
+}
+'@ | Set-Content -LiteralPath (Join-Path $mixedCustom 'Finding.Tests.ps1')
+    @'
+throw [IO.IOException]::new('Synthetic fixture discovery failure.')
+Describe 'Undiscovered fixture' {
+    It 'ADO.9011: Missing discovery row' { $true | Should -BeTrue }
+}
+'@ | Set-Content -LiteralPath (Join-Path $mixedCustom 'Incomplete.Tests.ps1')
+
+    $mixedOutput = (New-Item -ItemType Directory -Path (Join-Path $output 'mixed-discovery')).FullName
+    $enginePath = Join-Path $mixedOutput 'pester-engine.xml'
+    $pester = New-PesterConfiguration
+    $pester.TestResult.Enabled = $true
+    $pester.TestResult.OutputFormat = 'NUnit3'
+    $pester.TestResult.OutputPath = $enginePath
+    $mixed = Get-TypedResult @(Invoke-Maester @common -SkipBuiltIn -Path $mixedFixtures `
+        -PesterConfiguration $pester -OutputFolder $mixedOutput -OutputFolderFileName 'assessment')
+    $null = Assert-TestOutcome $mixed 'ADO.9010' 'Failed'
+    if ($mixed.TotalCount -ne 1 -or $mixed.ErrorCount -ne 0 -or
+        (Get-Item -LiteralPath (Join-Path $mixedOutput 'assessment.html')).Length -eq 0) {
+        throw 'Mixed discovery fixture no longer demonstrates an incomplete run with a healthy-looking report.'
+    }
+
+    $mixedJunitPath = Join-Path $mixedOutput 'assessment-junit.xml'
+    & $module {
+        param($Result, $Path)
+        Export-MtTestResultXml -MaesterResults $Result -Path $Path -Format JUnitXml
+    } $mixed $mixedJunitPath
+    [xml]$mixedJunit = Get-Content -LiteralPath $mixedJunitPath -Raw
+    if ($mixedJunit.DocumentElement.SelectNodes('testsuite/testcase[failure]').Count -ne 1 -or
+        $mixedJunit.DocumentElement.SelectSingleNode('.//error')) {
+        throw 'Expected converted JUnit to contain the policy finding and omit the discovery error.'
+    }
+    [xml]$engine = Get-Content -LiteralPath $enginePath -Raw
+    if ($engine.DocumentElement.get_Name() -cne 'test-run' -or
+        -not $engine.DocumentElement.SelectSingleNode('.//test-suite/failure')) {
+        throw 'Expected raw NUnit3 to identify the failed Pester discovery suite.'
+    }
+
     if ($transport.Count) { throw "Offline transport attempted: $($transport -join ', ')" }
     [ordered]@{
         Mode = 'OfflinePilot'; Version = [string]$module.Version; SHA256 = $maesterPin.sha256
@@ -206,6 +252,11 @@ try {
             ExcludedTags = $catalog.Selection.ExcludeTag
         }
         TransportAttempts = $transport.Count; Checks = @($checks)
+        MixedDiscovery = [ordered]@{
+            StructuredFailures = $mixed.FailedCount; StructuredErrors = $mixed.ErrorCount
+            RawNUnit3SuiteFailure = $true
+            RawNUnit3SHA256 = (Get-FileHash -LiteralPath $enginePath).Hash
+        }
     } | ConvertTo-Json -Depth 8
 } finally {
     $env:MAESTER_FOLDER_DRIFT = $oldDrift
