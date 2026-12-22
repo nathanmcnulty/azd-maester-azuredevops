@@ -80,18 +80,14 @@ function Invoke-MaesterCleanupArmRequest {
     $response = Invoke-WebRequest @request
     $status = $response.StatusCode
     $responseHeaders = $response.Headers
-    $value = $null
-    if ($status -is [int] -and $status -eq 404) {
-      try { $value = ConvertFrom-MaesterExactJsonObject $response.Content }
-      catch { throw 'ARM cleanup absence response is missing or malformed.' }
-    }
+    $absenceBody = if ($status -is [int] -and $status -eq 404) { $response.Content }
   } else {
     $status = 0
     $value = Invoke-RestMethod @request -StatusCodeVariable status -ResponseHeadersVariable responseHeaders
     if ($status -eq 404) { return @{StatusCode=404; Value=$null} }
   }
   if ($null -ne $responseHeaders -and $responseHeaders.ContainsKey('x-ms-continuationtoken') -and @($responseHeaders['x-ms-continuationtoken']).Count -gt 0) { throw 'Cleanup inventory has an unhandled continuation token; refusing incomplete verification.' }
-  if ($ReadAbsenceProof) { return @{StatusCode=$status; Value=$value} }
+  if ($ReadAbsenceProof) { return @{StatusCode=$status; RawBody=$absenceBody} }
   if ($status -lt 200 -or $status -ge 300) { throw "ARM cleanup request failed with HTTP $status; absence was not established." }
   return @{StatusCode=[int]$status; Value=$value}
 }
@@ -213,22 +209,53 @@ function Assert-MaesterCleanupJournal {
 function Test-MaesterCleanupArmAbsence {
   param($Response, [string]$ResourceId, [string]$GroupId)
   if ($Response.StatusCode -isnot [int] -or $Response.StatusCode -ne 404 -or
-      $Response.Value -isnot [Collections.IDictionary] -or
-      $Response.Value.Keys -cnotcontains 'error' -or $Response.Value.Count -ne 1) { return $false }
-  $failure = $Response.Value['error']
-  if ($failure -isnot [Collections.IDictionary] -or $failure.Keys -cnotcontains 'code') { return $false }
-  $code = $failure['code']
-  $isGroup = [string]::Equals($ResourceId, $GroupId, [StringComparison]::OrdinalIgnoreCase)
-  $groupMissing = [object]::Equals($code, 'ResourceGroupNotFound') -and
-    ($isGroup -or $ResourceId.StartsWith("$GroupId/providers/", [StringComparison]::OrdinalIgnoreCase))
-  if (-not $groupMissing -and ($isGroup -or -not [object]::Equals($code, 'ResourceNotFound'))) { return $false }
+      $Response.RawBody -isnot [string]) { return $false }
 
-  # The exact request URI binds standard ARM errors that omit an echoed target.
-  # An explicit target must match that URI's resource or its proven missing group.
-  if ($failure.Keys -inotcontains 'target') { return $true }
-  if ($failure.Keys -cnotcontains 'target' -or $failure['target'] -isnot [string]) { return $false }
-  return ([string]::Equals($failure['target'], $ResourceId, [StringComparison]::OrdinalIgnoreCase) -or
-    ($groupMissing -and [string]::Equals($failure['target'], $GroupId, [StringComparison]::OrdinalIgnoreCase)))
+  function Test-UniqueArmJsonMembers($Element) {
+    if ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+      $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      foreach ($member in $Element.EnumerateObject()) {
+        if (-not $names.Add($member.Name) -or -not (Test-UniqueArmJsonMembers $member.Value)) { return $false }
+      }
+    } elseif ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
+      foreach ($item in $Element.EnumerateArray()) {
+        if (-not (Test-UniqueArmJsonMembers $item)) { return $false }
+      }
+    }
+    return $true
+  }
+
+  try { $document = [Text.Json.JsonDocument]::Parse($Response.RawBody) }
+  catch [Text.Json.JsonException] { return $false }
+  try {
+    $root = $document.RootElement
+    if ($root.ValueKind -ne [Text.Json.JsonValueKind]::Object) { return $false }
+    $members = @($root.EnumerateObject())
+    if ($members.Count -ne 1 -or -not [string]::Equals($members[0].Name, 'error', [StringComparison]::Ordinal)) { return $false }
+    $failure = $members[0].Value
+    if ($failure.ValueKind -ne [Text.Json.JsonValueKind]::Object -or -not (Test-UniqueArmJsonMembers $failure)) { return $false }
+
+    $codeElement = [Text.Json.JsonElement]::new()
+    if (-not $failure.TryGetProperty('code', [ref]$codeElement) -or
+        $codeElement.ValueKind -ne [Text.Json.JsonValueKind]::String) { return $false }
+    $code = $codeElement.GetString()
+    $isGroup = [string]::Equals($ResourceId, $GroupId, [StringComparison]::OrdinalIgnoreCase)
+    $groupMissing = [object]::Equals($code, 'ResourceGroupNotFound') -and
+      ($isGroup -or $ResourceId.StartsWith("$GroupId/providers/", [StringComparison]::OrdinalIgnoreCase))
+    if (-not $groupMissing -and ($isGroup -or -not [object]::Equals($code, 'ResourceNotFound'))) { return $false }
+
+    # The exact GET URI binds a standard ARM error that omits its target.
+    # Read the wire member directly so unrelated JSON fields cannot hide it.
+    foreach ($member in $failure.EnumerateObject()) {
+      if (-not [string]::Equals($member.Name, 'target', [StringComparison]::OrdinalIgnoreCase)) { continue }
+      if (-not [string]::Equals($member.Name, 'target', [StringComparison]::Ordinal) -or
+          $member.Value.ValueKind -ne [Text.Json.JsonValueKind]::String) { return $false }
+      $target = $member.Value.GetString()
+      return ([string]::Equals($target, $ResourceId, [StringComparison]::OrdinalIgnoreCase) -or
+        ($groupMissing -and [string]::Equals($target, $GroupId, [StringComparison]::OrdinalIgnoreCase)))
+    }
+    return $true
+  } finally { $document.Dispose() }
 }
 
 function Assert-MaesterCleanupArmAuthority {

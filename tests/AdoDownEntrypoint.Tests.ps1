@@ -221,7 +221,7 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     $script:downProviderDoubles['Invoke-MaesterCleanupArmRequest'] = {
       param($Binding, $Method, $ResourceId, $ApiVersion, $Query, [switch]$ReadAbsenceProof)
       $f = $global:AdoDownFixture
-      if ($f.ContainsKey('RawArm404')) {
+      if ($ReadAbsenceProof -and $f.ContainsKey('RawArm404')) {
         return & $f.CleanupArmTransport -Binding $Binding -Method $Method -ResourceId $ResourceId -ApiVersion $ApiVersion -Query $Query -ReadAbsenceProof:$ReadAbsenceProof
       }
       $f.Reads.Add("ARM:$ResourceId")
@@ -231,6 +231,7 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
       if ($ResourceId -cne $f.Binding.resourceGroupId) { throw "Unexpected cleanup ARM target $ResourceId" }
       if ($f.ArmPresent) { return @{ StatusCode = 200; Value = $f.Group } }
       $response = if ($f.ContainsKey('CleanupArm404')) { $f.CleanupArm404 } else { @{ error = @{ code = 'ResourceGroupNotFound' } } }
+      if ($ReadAbsenceProof) { return @{ StatusCode = 404; RawBody = (ConvertTo-Json -InputObject $response -Depth 8 -Compress) } }
       @{ StatusCode = 404; Value = $response }
     }
     Mock Invoke-MaesterCleanupArmRequest -ModuleName Maester-PreDownCleanup $script:downProviderDoubles['Invoke-MaesterCleanupArmRequest']
@@ -670,9 +671,11 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     ((Get-OfflineDownJournal) | ConvertTo-Json -Depth 100 -Compress) | Should -BeExactly $journal
   }
 
-  It 'rejects malformed ARM wire evidence through PostDown before authentication or cleanup: <Case>' -ForEach @(
+  It 'validates ARM wire evidence before PostDown external cleanup: <Case>' -ForEach @(
     @{ Case = 'empty'; Content = '' }
     @{ Case = 'duplicate code'; Content = '{"error":{"code":"ResourceGroupNotFound","code":"ResourceGroupNotFound"}}' }
+    @{ Case = 'metadata with a foreign target'; Content = '{"error":{"code":"ResourceGroupNotFound","Keys":["code"],"target":"elsewhere"}}' }
+    @{ Case = 'exact typed absence'; Content = '{"error":{"code":"ResourceGroupNotFound","message":"Synthetic group is absent."}}' }
   ) {
     Initialize-OfflineDownReceipts
     $f = $global:AdoDownFixture
@@ -694,8 +697,15 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
       @{ StatusCode = 404; Headers = @{}; Content = $fixture.RawArm404 }
     }
 
+    if ($Case -ceq 'exact typed absence') {
+      (Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = $plan.PlanHash }).Completed | Should -BeTrue
+      Should -Invoke Invoke-WebRequest -ModuleName Maester-PreDownCleanup -Times 2
+      $f.Deletes | Should -Be @('Federation','Pipeline','Endpoint','Repository','Principal','Application')
+      @((Get-OfflineDownJournal).records | Where-Object state -ne deleted) | Should -HaveCount 0
+      return
+    }
     { Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = $plan.PlanHash } } |
-      Should -Throw '*ARM cleanup absence response is missing or malformed*'
+      Should -Throw '*its exact absence could not be verified*'
     Should -Invoke Invoke-WebRequest -ModuleName Maester-PreDownCleanup -Times 1 -Exactly
     $f.GraphSessions | Should -Be 0
     $f.Reads | Should -HaveCount 0

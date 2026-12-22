@@ -21,9 +21,9 @@
     },
     {
       "id": "maester-azd-hooks",
-      "version": "4.4.4",
+      "version": "4.4.5",
       "sourceRepository": "https://github.com/nathanmcnulty/azd-reference",
-      "sourceRevision": "072de101774ae30b8330daaa48923690e29fe90a",
+      "sourceRevision": "d50af87ef8398f3850dbf91154ece1bcbfa4405b",
       "files": [
         {
           "source": "components/powershell/maester-azd-hooks/Get-ManagedIdentityPrincipal.ps1",
@@ -43,7 +43,7 @@
         {
           "source": "components/powershell/maester-azd-hooks/Maester-PreDownCleanup.psm1",
           "target": "scripts/vendor/Azd.MaesterHooks/Maester-PreDownCleanup.psm1",
-          "sha256": "f05238feec5e5e5a049b0151e9d792c06ceb0fbb8b313bcd96f92361b296b415"
+          "sha256": "1123e37d36785039192cdc428fcd437738ddd776b4f47c7065423a1b3c01525b"
         },
         {
           "source": "components/powershell/maester-azd-hooks/Maester-PreProvision.psm1",
