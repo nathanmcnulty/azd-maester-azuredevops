@@ -8,6 +8,9 @@ BeforeAll {
   Import-Module (Join-Path $script:vendor 'Maester-OwnershipJournal.psm1')
   Import-Module (Join-Path $script:vendor 'Maester-InfrastructureOwnership.psm1')
   Import-Module (Join-Path $script:vendor 'Maester-PreDownCleanup.psm1')
+  $script:cleanupArmTransport = & (Get-Module Maester-PreDownCleanup) {
+    (Get-Command Invoke-MaesterCleanupArmRequest).ScriptBlock
+  }
   Import-Module (Join-Path $script:vendor 'Maester-PreProvision.psm1')
   $script:originalAzd = (Get-Command azd -CommandType Function -ErrorAction SilentlyContinue)?.ScriptBlock
   function global:azd { throw 'Unexpected azd call outside the offline cleanup fixture.' }
@@ -216,13 +219,20 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     }
     Mock Invoke-MaesterInfrastructureArm -ModuleName Maester-InfrastructureOwnership $script:downProviderDoubles['Invoke-MaesterInfrastructureArm']
     $script:downProviderDoubles['Invoke-MaesterCleanupArmRequest'] = {
-      param($Binding, $Method, $ResourceId, $ApiVersion, $Query)
-      $f = $global:AdoDownFixture; $f.Reads.Add("ARM:$ResourceId")
+      param($Binding, $Method, $ResourceId, $ApiVersion, $Query, [switch]$ReadAbsenceProof)
+      $f = $global:AdoDownFixture
+      if ($ReadAbsenceProof -and $f.ContainsKey('RawArm404')) {
+        return & $f.CleanupArmTransport -Binding $Binding -Method $Method -ResourceId $ResourceId -ApiVersion $ApiVersion -Query $Query -ReadAbsenceProof:$ReadAbsenceProof
+      }
+      $f.Reads.Add("ARM:$ResourceId")
       if ($Method -ne 'GET') { throw 'Unexpected ARM cleanup mutation.' }
       if ($ResourceId -ceq "/subscriptions/$($f.Binding.subscriptionId)/providers/Microsoft.Authorization/roleAssignments" -and
           $Query -ceq "&`$filter=principalId%20eq%20%27$($f.Principal)%27") { return @{ StatusCode = 200; Value = @{ value = @() } } }
       if ($ResourceId -cne $f.Binding.resourceGroupId) { throw "Unexpected cleanup ARM target $ResourceId" }
-      @{ StatusCode = $(if ($f.ArmPresent) { 200 } else { 404 }); Value = $f.Group }
+      if ($f.ArmPresent) { return @{ StatusCode = 200; Value = $f.Group } }
+      $response = if ($f.ContainsKey('CleanupArm404')) { $f.CleanupArm404 } else { @{ error = @{ code = 'ResourceGroupNotFound' } } }
+      if ($ReadAbsenceProof) { return @{ StatusCode = 404; RawBody = (ConvertTo-Json -InputObject $response -Depth 8 -Compress) } }
+      @{ StatusCode = 404; Value = $response }
     }
     Mock Invoke-MaesterCleanupArmRequest -ModuleName Maester-PreDownCleanup $script:downProviderDoubles['Invoke-MaesterCleanupArmRequest']
     $script:downProviderDoubles['Initialize-MaesterCleanupGraph'] = {
@@ -639,6 +649,70 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     $repeat.Output | Should -Match 'OFFLINE_COMPLETED=True'
     $f.Deletes.Count | Should -Be $deleteCount
   }
+  It 'refuses ambiguous ARM 404 before downstream PostDown cleanup: <Case>' -ForEach @(
+    @{ Case = 'empty'; Response = $null }
+    @{ Case = 'wrong code'; Response = @{ error = @{ code = 'NotFound' } } }
+    @{ Case = 'wrong target'; Response = @{ error = @{ code = 'ResourceGroupNotFound'; target = '/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/other' } } }
+  ) {
+    Initialize-OfflineDownReceipts
+    $f = $global:AdoDownFixture
+    $f.ArmPresent = $false
+    $plan = Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true }
+    $f.GraphSessions = 0
+    $f.Reads.Clear()
+    $f.CleanupArm404 = $Response
+    $journal = (Get-OfflineDownJournal) | ConvertTo-Json -Depth 100 -Compress
+
+    { Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = $plan.PlanHash } } |
+      Should -Throw '*its exact absence could not be verified*'
+    $f.GraphSessions | Should -Be 0
+    $f.Reads | Should -Be @("ARM:$($f.Binding.resourceGroupId)")
+    $f.Deletes | Should -HaveCount 0
+    ((Get-OfflineDownJournal) | ConvertTo-Json -Depth 100 -Compress) | Should -BeExactly $journal
+  }
+
+  It 'validates ARM wire evidence before PostDown external cleanup: <Case>' -ForEach @(
+    @{ Case = 'empty'; Content = '' }
+    @{ Case = 'duplicate code'; Content = '{"error":{"code":"ResourceGroupNotFound","code":"ResourceGroupNotFound"}}' }
+    @{ Case = 'metadata with a foreign target'; Content = '{"error":{"code":"ResourceGroupNotFound","Keys":["code"],"target":"elsewhere"}}' }
+    @{ Case = 'exact typed absence'; Content = '{"error":{"code":"ResourceGroupNotFound","message":"Synthetic group is absent."}}' }
+  ) {
+    Initialize-OfflineDownReceipts
+    $f = $global:AdoDownFixture
+    $f.ArmPresent = $false
+    $plan = Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true }
+    $f.GraphSessions = 0
+    $f.Reads.Clear()
+    $f.RawArm404 = $Content
+    $f.CleanupArmTransport = $script:cleanupArmTransport
+    $journal = (Get-OfflineDownJournal) | ConvertTo-Json -Depth 100 -Compress
+
+    Mock Get-AzCliAccessToken -ModuleName Maester-PreDownCleanup { 'fixture-arm-token' }
+    Mock Invoke-WebRequest -ModuleName Maester-PreDownCleanup {
+      $fixture = $global:AdoDownFixture
+      $expectedUri = "https://management.azure.com$($fixture.Binding.resourceGroupId)?api-version=2021-04-01"
+      if ([string]$Uri -cne $expectedUri -or $Method -cne 'GET' -or $MaximumRedirection -ne 0) {
+        throw 'Unexpected ARM absence evidence request.'
+      }
+      @{ StatusCode = 404; Headers = @{}; Content = $fixture.RawArm404 }
+    }
+
+    if ($Case -ceq 'exact typed absence') {
+      (Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = $plan.PlanHash }).Completed | Should -BeTrue
+      Should -Invoke Invoke-WebRequest -ModuleName Maester-PreDownCleanup -Times 2
+      $f.Deletes | Should -Be @('Federation','Pipeline','Endpoint','Repository','Principal','Application')
+      @((Get-OfflineDownJournal).records | Where-Object state -ne deleted) | Should -HaveCount 0
+      return
+    }
+    { Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = $plan.PlanHash } } |
+      Should -Throw '*its exact absence could not be verified*'
+    Should -Invoke Invoke-WebRequest -ModuleName Maester-PreDownCleanup -Times 1 -Exactly
+    $f.GraphSessions | Should -Be 0
+    $f.Reads | Should -HaveCount 0
+    $f.Deletes | Should -HaveCount 0
+    ((Get-OfflineDownJournal) | ConvertTo-Json -Depth 100 -Compress) | Should -BeExactly $journal
+  }
+
   It 'retains partial cleanup receipts and retries only remaining exact objects with a fresh approval' {
     Initialize-OfflineDownReceipts
     $f = $global:AdoDownFixture; $f.ArmPresent = $false

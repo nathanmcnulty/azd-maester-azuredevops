@@ -67,17 +67,27 @@ function Assert-MaesterCleanupArmId {
 }
 
 function Invoke-MaesterCleanupArmRequest {
-  param($Binding, [ValidateSet('GET','DELETE')][string]$Method, [string]$ResourceId, [string]$ApiVersion, [string]$Query = '')
+  param($Binding, [ValidateSet('GET','DELETE')][string]$Method, [string]$ResourceId, [string]$ApiVersion, [string]$Query = '', [switch]$ReadAbsenceProof)
   Assert-MaesterCleanupArmId $ResourceId
   if ($ApiVersion -notmatch '^20[0-9]{2}-[0-9]{2}-[0-9]{2}(?:-preview)?$' -or ($Query -and $Query -notmatch '^&\$filter=principalId%20eq%20%27[0-9a-f-]{36}%27$')) { throw 'Unsafe cleanup ARM query.' }
   $targetSubscription=$Binding.subscriptionId
   if ($ResourceId -match '^/subscriptions/([0-9a-f-]{36})(?:/|$)') { $targetSubscription=$Matches[1] }
   $token = Get-AzCliAccessToken -Resource 'https://management.azure.com/' -SubscriptionId $targetSubscription -TenantId $Binding.tenantId
   if (-not $token) { throw 'Current tenant-bound ARM authentication is required for cleanup.' }
-  $status = 0
-  $value = Invoke-RestMethod -Method $Method -Uri "https://management.azure.com${ResourceId}?api-version=$ApiVersion$Query" -Headers @{Authorization="Bearer $token"} -SkipHttpErrorCheck -StatusCodeVariable status -ResponseHeadersVariable responseHeaders -MaximumRedirection 0 -ErrorAction Stop
-  if ($status -eq 404) { return @{StatusCode=404; Value=$null} }
+  $request = @{Method=$Method; Uri="https://management.azure.com${ResourceId}?api-version=$ApiVersion$Query"; Headers=@{Authorization="Bearer $token"}; SkipHttpErrorCheck=$true; MaximumRedirection=0; ErrorAction='Stop'}
+  if ($ReadAbsenceProof) {
+    if ($Method -cne 'GET' -or $Query) { throw 'Cleanup absence proof requires an exact ARM GET.' }
+    $response = Invoke-WebRequest @request
+    $status = $response.StatusCode
+    $responseHeaders = $response.Headers
+    $absenceBody = if ($status -is [int] -and $status -eq 404) { $response.Content }
+  } else {
+    $status = 0
+    $value = Invoke-RestMethod @request -StatusCodeVariable status -ResponseHeadersVariable responseHeaders
+    if ($status -eq 404) { return @{StatusCode=404; Value=$null} }
+  }
   if ($null -ne $responseHeaders -and $responseHeaders.ContainsKey('x-ms-continuationtoken') -and @($responseHeaders['x-ms-continuationtoken']).Count -gt 0) { throw 'Cleanup inventory has an unhandled continuation token; refusing incomplete verification.' }
+  if ($ReadAbsenceProof) { return @{StatusCode=$status; RawBody=$absenceBody} }
   if ($status -lt 200 -or $status -ge 300) { throw "ARM cleanup request failed with HTTP $status; absence was not established." }
   return @{StatusCode=[int]$status; Value=$value}
 }
@@ -196,16 +206,72 @@ function Assert-MaesterCleanupJournal {
   }
 }
 
+function Test-MaesterCleanupArmAbsence {
+  param($Response, [string]$ResourceId, [string]$GroupId)
+  if ($Response.StatusCode -isnot [int] -or $Response.StatusCode -ne 404 -or
+      $Response.RawBody -isnot [string]) { return $false }
+
+  function Test-UniqueArmJsonMembers($Element) {
+    if ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+      $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      foreach ($member in $Element.EnumerateObject()) {
+        if (-not $names.Add($member.Name) -or -not (Test-UniqueArmJsonMembers $member.Value)) { return $false }
+      }
+    } elseif ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
+      foreach ($item in $Element.EnumerateArray()) {
+        if (-not (Test-UniqueArmJsonMembers $item)) { return $false }
+      }
+    }
+    return $true
+  }
+
+  try { $document = [Text.Json.JsonDocument]::Parse($Response.RawBody) }
+  catch [Text.Json.JsonException] { return $false }
+  try {
+    $root = $document.RootElement
+    if ($root.ValueKind -ne [Text.Json.JsonValueKind]::Object) { return $false }
+    $members = @($root.EnumerateObject())
+    if ($members.Count -ne 1 -or -not [string]::Equals($members[0].Name, 'error', [StringComparison]::Ordinal)) { return $false }
+    $failure = $members[0].Value
+    if ($failure.ValueKind -ne [Text.Json.JsonValueKind]::Object -or -not (Test-UniqueArmJsonMembers $failure)) { return $false }
+
+    $codeElement = [Text.Json.JsonElement]::new()
+    if (-not $failure.TryGetProperty('code', [ref]$codeElement) -or
+        $codeElement.ValueKind -ne [Text.Json.JsonValueKind]::String) { return $false }
+    $code = $codeElement.GetString()
+    $isGroup = [string]::Equals($ResourceId, $GroupId, [StringComparison]::OrdinalIgnoreCase)
+    $groupMissing = [object]::Equals($code, 'ResourceGroupNotFound') -and
+      ($isGroup -or $ResourceId.StartsWith("$GroupId/providers/", [StringComparison]::OrdinalIgnoreCase))
+    if (-not $groupMissing -and ($isGroup -or -not [object]::Equals($code, 'ResourceNotFound'))) { return $false }
+
+    # The exact GET URI binds a standard ARM error that omits its target.
+    # Read the wire member directly so unrelated JSON fields cannot hide it.
+    foreach ($member in $failure.EnumerateObject()) {
+      if (-not [string]::Equals($member.Name, 'target', [StringComparison]::OrdinalIgnoreCase)) { continue }
+      if (-not [string]::Equals($member.Name, 'target', [StringComparison]::Ordinal) -or
+          $member.Value.ValueKind -ne [Text.Json.JsonValueKind]::String) { return $false }
+      $target = $member.Value.GetString()
+      return ([string]::Equals($target, $ResourceId, [StringComparison]::OrdinalIgnoreCase) -or
+        ($groupMissing -and [string]::Equals($target, $GroupId, [StringComparison]::OrdinalIgnoreCase)))
+    }
+    return $true
+  } finally { $document.Dispose() }
+}
+
 function Assert-MaesterCleanupArmAuthority {
   param($Binding, [switch]$RequireAbsent)
   $null = Get-AzCliSubscriptionContext -SubscriptionId $Binding.subscriptionId -TenantId $Binding.tenantId
-  $group = Invoke-MaesterCleanupArmRequest -Binding $Binding -Method GET -ResourceId $Binding.resourceGroupId -ApiVersion '2021-04-01'
+  $group = Invoke-MaesterCleanupArmRequest -Binding $Binding -Method GET -ResourceId $Binding.resourceGroupId -ApiVersion '2021-04-01' -ReadAbsenceProof:$RequireAbsent
   if ($RequireAbsent) {
-    if ($group.StatusCode -ne 404) { throw 'The bound Azure resource group still exists. External cleanup is forbidden until azd has genuinely removed Azure resources.' }
+    if (-not (Test-MaesterCleanupArmAbsence $group $Binding.resourceGroupId $Binding.resourceGroupId)) {
+      throw 'The bound Azure resource group still exists or its exact absence could not be verified. External cleanup is forbidden.'
+    }
     $runtimeId = [string](Get-MaesterCleanupField $Binding 'runtimeResourceId')
     if ($runtimeId) {
-      $runtime = Invoke-MaesterCleanupArmRequest -Binding $Binding -Method GET -ResourceId $runtimeId -ApiVersion (Get-MaesterCleanupRuntimeApiVersion $runtimeId)
-      if ($runtime.StatusCode -ne 404) { throw 'The exact bound runtime resource still exists; external cleanup is forbidden.' }
+      $runtime = Invoke-MaesterCleanupArmRequest -Binding $Binding -Method GET -ResourceId $runtimeId -ApiVersion (Get-MaesterCleanupRuntimeApiVersion $runtimeId) -ReadAbsenceProof
+      if (-not (Test-MaesterCleanupArmAbsence $runtime $runtimeId $Binding.resourceGroupId)) {
+        throw 'The exact bound runtime resource still exists or its exact absence could not be verified. External cleanup is forbidden.'
+      }
     }
     return
   }
