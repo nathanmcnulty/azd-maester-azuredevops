@@ -33,6 +33,12 @@ tripwires count unexpected authentication and transport attempts. The
 fixture's Graph SDK has an empty context and the catalog's two legacy core
 sentinels, MT.1068 and MT.1069, report `ServiceNotConnected`.
 
+The mixed-discovery fixture runs a genuine policy assertion alongside a
+container that fails to discover. The locked package retains the finding in
+its structured result, HTML, and converted JUnit but omits the discovery
+error. The pilot requires the fresh raw NUnit3 file to record the suite
+failure.
+
 ## Integration dependency
 
 Main at `74cb37751469e9bbc19d60a0cff6fb0ea79dfa5b` looks for embedded Pester
