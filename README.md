@@ -85,15 +85,40 @@ This template uses the stable Maester module `2.2.0`. Shared azd hooks,
 permission setup, and the optional report web app are vendored from
 `nathanmcnulty/azd-reference` and recorded in `azd-components.lock.json`.
 
-Scheduled runs use Maester 2.2.0. The candidate pipeline also exposes Maester
-3.0.0 as a manual queue parameter for the mixed native and Pester profile.
-Commit your reviewed Pester controls as `Custom/*.Tests.ps1` and record the
-expected executed test IDs as a JSON array in `maester300-pester-ids.json`.
-The pipeline verifies the exact executed membership, fresh NUnit3 engine
-output, and Maester report artifacts before publication. A built-in-only
-profile needs its own native execution witness. Native Azure DevOps
-qualification is pending. The 2.2 approved custom package, approved drift,
-web-app publishing, and mail delivery are outside this opt-in.
+### Manual Maester 3.0 selection and return to 2.2
+
+Scheduled runs use Maester `2.2.0`. Native Azure DevOps qualification of the
+manual `3.0.0` profile is pending. For a separately approved qualification run,
+use **Run pipeline** on the reviewed Azure Repos checkout and select **Maester
+version (3.0.0 is a manual opt-in)** (`maesterVersion`) = `3.0.0`. Leave **Run
+an approved custom test package** (`enableCustomTests`) off. With that switch
+off, leave `approvedCheckout` and `approvedManifest` at `none`.
+
+The 3.0 profile reads reviewed Pester controls from the selected checkout's
+`Custom/` directory and requires a nonempty JSON array of the exact expected
+executed IDs in root-level `maester300-pester-ids.json`. It checks the executed
+membership, fresh raw NUnit3 evidence, and report artifacts before publication.
+A built-in-only profile needs separate native qualification. The [approved
+custom test package](docs/approved-custom-tests.md) instead uses Maester 2.2
+with `enableCustomTests=true`, a reviewed `approvedCheckout`, and its
+`approvedManifest` SHA-256 digest.
+
+A scheduled or non-pipeline invocation cannot select 3.0. The 3.0 runner also
+rejects `enableCustomTests=true`, approved drift, a rendered `IncludeWebApp=true`
+setting, or a Graph context with `ReportSettings.ReadWrite.All`. The profile
+has no mail delivery step.
+
+To return to the standard profile, select `maesterVersion=2.2.0` and leave
+`enableCustomTests=false` on the next approved manual run. Leaving both fields
+at their defaults makes the same selection. Check that the run records the
+2.2 selection and that any report you use belongs to that run.
+
+This switch applies to the next run. It cannot cancel an already queued or
+running 3.0 assessment, delete its pipeline artifacts, test results or stored
+archive, or recover a previous `latest.html`. If a 3.0 run already replaced
+`latest.html`, a later successful standard run may publish a new 2.2 report.
+Recovering the earlier report bytes, if needed, is a separate operation using
+retained verified evidence.
 
 The original multi-variant catalog remains available at
 [`nathanmcnulty/azd-maester`](https://github.com/nathanmcnulty/azd-maester) while
