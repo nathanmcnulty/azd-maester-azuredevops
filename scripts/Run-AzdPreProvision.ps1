@@ -5,29 +5,46 @@ param(
   [string]$SubscriptionId,
 
   [Parameter(Mandatory = $false)]
-  [string]$TenantId
+  [string]$TenantId,
+
+  [string]$EnvironmentName = $env:AZURE_ENV_NAME,
+
+  [switch]$Configure
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-PreProvision.psm1') -Force
-
-Invoke-MaesterPreProvision `
-  -SolutionName 'azure-devops' `
-  -SubscriptionId $SubscriptionId `
-  -TenantId $TenantId `
-  -Location $env:AZURE_LOCATION `
-  -RequireGit `
-  -RequireAdopsModule
+Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-SetupHelpers.psm1')
 
 function Get-AzdEnvironmentValues {
-  $json = (& azd env get-values --output json 2>$null)
-  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($json -join ''))) {
+  param([string]$ProjectRoot, [string]$EnvironmentName, [string]$SubscriptionId, [string]$TenantId)
+
+  $arguments = @('env', 'get-values', '--output', 'json', '-e', $EnvironmentName)
+  Push-Location -LiteralPath $ProjectRoot
+  try {
+    $json = (& azd @arguments 2>$null)
+    $exitCode = $LASTEXITCODE
+  } finally {
+    Pop-Location
+  }
+  if ($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace(($json -join ''))) {
     throw 'Could not read azd environment values for Azure DevOps preflight.'
   }
 
-  return ($json | ConvertFrom-Json -AsHashtable)
+  $values = ConvertFrom-MaesterExactJsonObject ($json -join "`n")
+  if ($values -isnot [System.Collections.IDictionary] -or $values['AZURE_ENV_NAME'] -isnot [string] -or
+      -not [string]::Equals($values['AZURE_ENV_NAME'], $EnvironmentName, [StringComparison]::Ordinal)) {
+    throw 'The Azure DevOps preflight response does not identify the selected azd environment.'
+  }
+  if ($values['AZURE_SUBSCRIPTION_ID'] -isnot [string] -or
+      -not [string]::Equals($values['AZURE_SUBSCRIPTION_ID'], $SubscriptionId, [StringComparison]::OrdinalIgnoreCase) -or
+      ($TenantId -and ($values['AZURE_TENANT_ID'] -isnot [string] -or
+       -not [string]::Equals($values['AZURE_TENANT_ID'], $TenantId, [StringComparison]::OrdinalIgnoreCase)))) {
+    throw 'The Azure DevOps preflight response does not match the selected Azure subscription and tenant.'
+  }
+  return $values
 }
 
 function Get-AzureDevOpsAccessToken {
@@ -52,10 +69,18 @@ function Get-AzureDevOpsAccessToken {
 function Invoke-AzureDevOpsPreflight {
   param(
     [Parameter(Mandatory = $true)]
-    [string]$SubscriptionId
+    [string]$ProjectRoot,
+
+    [Parameter(Mandatory = $true)]
+    [string]$EnvironmentName,
+
+    [Parameter(Mandatory = $true)]
+    [string]$SubscriptionId,
+
+    [string]$TenantId
   )
 
-  $envValues = Get-AzdEnvironmentValues
+  $envValues = Get-AzdEnvironmentValues -ProjectRoot $ProjectRoot -EnvironmentName $EnvironmentName -SubscriptionId $SubscriptionId -TenantId $TenantId
   $organization = [string]$envValues['AZDO_ORGANIZATION']
   $projectName = [string]$envValues['AZDO_PROJECT']
   $repositoryName = [string]$envValues['AZDO_REPOSITORY']
@@ -102,13 +127,39 @@ function Invoke-AzureDevOpsPreflight {
     throw "Azure DevOps Git CreateRepository permission could not be checked for project '$projectName'. HTTP $permissionStatus"
   }
 
-  $canCreateRepository = [bool](@($permissionResponse.value)[0])
-  if (-not $canCreateRepository) {
+  $results = $null
+  if ($permissionResponse -is [Collections.IDictionary]) {
+    $results = $permissionResponse['value']
+  } elseif ($null -ne $permissionResponse) {
+    $results = $permissionResponse.PSObject.Properties['value']?.Value
+  }
+  if ($results -isnot [Collections.IList] -or $results.Count -ne 1 -or $results[0] -isnot [bool]) {
+    throw 'Azure DevOps Git CreateRepository permission response did not contain one Boolean result.'
+  }
+  if (-not $results[0]) {
     throw "Azure DevOps preflight failed: the current identity cannot create Git repositories in project '$projectName'. Grant active Code access (Basic or a Visual Studio subscription) and the project-level 'Create repository' permission before running azd up."
   }
 
   Write-Host "Azure DevOps preflight passed: repository '$repositoryName' can be created in project '$projectName'."
 }
 
-$effectiveSubscriptionId = if ($SubscriptionId) { $SubscriptionId } else { $env:AZURE_SUBSCRIPTION_ID }
-Invoke-AzureDevOpsPreflight -SubscriptionId $effectiveSubscriptionId
+if ($EnvironmentName -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$') {
+  throw 'An explicit safe azd environment name is required before Azure DevOps preprovision.'
+}
+if ($env:AZURE_ENV_NAME -and -not [string]::Equals($env:AZURE_ENV_NAME, $EnvironmentName, [StringComparison]::Ordinal)) {
+  throw 'The process AZURE_ENV_NAME differs from the selected azd environment.'
+}
+
+$projectRoot = Split-Path $PSScriptRoot -Parent
+$prerequisites = @{
+  SolutionName = 'azure-devops'
+  SubscriptionId = $SubscriptionId
+  TenantId = $TenantId
+  Location = $env:AZURE_LOCATION
+  RequireGit = $true
+  RequireAdopsModule = $true
+}
+Invoke-MaesterPreProvision @prerequisites -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -Configure:$Configure -MaesterVersion '2.2.0' -BeforeOwnership {
+  param($Target)
+  Invoke-AzureDevOpsPreflight -ProjectRoot $Target.ProjectRoot -EnvironmentName $Target.EnvironmentName -SubscriptionId $Target.SubscriptionId -TenantId $Target.TenantId
+}

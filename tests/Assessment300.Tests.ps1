@@ -390,6 +390,25 @@ Describe 'Maester 3.0 opt-in boundaries' {
     $template | Should -Match "Maester300OutputReady: 'false'"
   }
 
+  It 'stops the actual 3.0 runner before module install for <Mode>' -ForEach @(
+    @{ Mode = 'a schedule'; TfBuild = 'true'; Reason = 'Schedule'; Options = @{}; ErrorText = '*manually queued pipeline run*' }
+    @{ Mode = 'a local invocation'; TfBuild = 'false'; Reason = 'Manual'; Options = @{}; ErrorText = '*manually queued pipeline run*' }
+    @{ Mode = 'a combined 2.2 custom request'; TfBuild = 'true'; Reason = 'Manual'; Options = @{ EnableCustomTests = $true }; ErrorText = '*2.2 approved custom package*' }
+  ) {
+    $savedBuild = $env:TF_BUILD
+    $savedReason = $env:BUILD_REASON
+    try {
+      $env:TF_BUILD = $TfBuild
+      $env:BUILD_REASON = $Reason
+      $runner = Join-Path $repoRoot 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'
+      { & $runner -MaesterVersion '3.0.0' @Options } | Should -Throw $ErrorText
+    }
+    finally {
+      $env:TF_BUILD = $savedBuild
+      $env:BUILD_REASON = $savedReason
+    }
+  }
+
   It 'rejects unverifiable Graph capabilities and the report-settings write permission' {
     { Assert-Maester300GraphContext -Context $null } | Should -Throw '*capabilityEvidenceUnavailable*'
     { Assert-Maester300GraphContext -Context ([pscustomobject]@{ Scopes = @('Policy.Read.All', 'ReportSettings.ReadWrite.All') }) } |

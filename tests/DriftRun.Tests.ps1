@@ -27,16 +27,21 @@ BeforeAll {
     $source = [IO.File]::ReadAllText($runnerPath)
     $start = $source.IndexOf("Write-Host 'Running Maester tests...'")
     $end = $source.IndexOf("Write-Host 'Maester execution completed.'", $start)
-    $invokeSource = $source.Substring($start, $end-$start)
-    $callPattern = '(?ms)      \$approvedDriftRunResult = Invoke-MaesterApprovedDrift `\r?\n.*?        -MaesterInvokeParameters \$maesterInvokeParameters'
-    $fixtureCall = @'
-      $global:observedApprovedDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')
-      if ($global:approvedInvocationFails) { throw 'synthetic invocation error' }
-      $approvedDriftRunResult = [pscustomobject]@{ Result=[pscustomobject]@{Tests=@()} }
+    $fixtureFunction = @'
+    function Invoke-MaesterApprovedDrift {
+        [CmdletBinding()]
+        param($Receipt, $RunRoot, $OutputParent, $TestsPath, $SuitePath, $MaesterInvokeParameters)
+        $global:observedApprovedDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')
+        if ($global:approvedRecommendationFixture) {
+            try { & $global:approvedRecommendationFixture } catch {}
+        }
+        if ($global:approvedInvocationFails) { throw $global:approvedInvocationFails }
+        [pscustomobject]@{ Result = [pscustomobject]@{ Tests = @() } }
+    }
 '@
-    $invokeSource = [regex]::Replace($invokeSource, $callPattern, $fixtureCall)
-    $script:invokeBlock = [scriptblock]::Create($invokeSource)
+    $script:invokeBlock = [scriptblock]::Create($fixtureFunction + [Environment]::NewLine + $source.Substring($start, $end-$start))
     $ast = [Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$null, [ref]$null)
+    Import-Module (Join-Path $PSScriptRoot '../scripts/Maester.AssessmentAuthorization.psm1') -Force
     $options = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-ApprovedDriftCliOptions'}, $true)
     . ([scriptblock]::Create($options.Extent.Text))
     $cleanup = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Remove-ApprovedDriftRunRoot'}, $true)
@@ -47,6 +52,30 @@ BeforeAll {
 }
 
 Describe 'Approved drift run boundary' {
+    It 'uses captured request failure evidence even when approved drift reports raw discovery failure' {
+        $EnableApprovedDrift = $true
+        $approvedDriftReceipt = [pscustomobject]@{ StageRoot='approved-private-root' }
+        $approvedDriftRun = [pscustomobject]@{ Root='owned-run'; OutputParent='owned-output' }
+        $testsRoot = Join-Path $TestDrive 'approved-recommendations'
+        $recommendations = Join-Path $testsRoot 'Maester/Entra/Test-EntraRecommendations.Tests.ps1'
+        $null = New-Item -ItemType Directory -Path (Split-Path $recommendations) -Force
+        Set-Content -LiteralPath $recommendations -Value @(
+            (@('# Fixture') * 12) +
+            'throw [Net.Http.HttpRequestException]::new("Synthetic request denial", $null, [Net.HttpStatusCode]::Unauthorized)'
+        )
+        $maesterInvokeParameters = @{}
+        $global:approvedRecommendationFixture = $recommendations
+        $global:approvedInvocationFails = 'drift.junitErrors'
+        try {
+            { & $script:invokeBlock } | Should -Throw '*could not read the Entra recommendations*'
+            $global:approvedInvocationFails = 'drift.stagingCleanupFailed'
+            { & $script:invokeBlock } | Should -Throw '*drift.runFailed*'
+        }
+        finally {
+            Remove-Variable approvedRecommendationFixture,approvedInvocationFails,observedApprovedDriftRoot -Scope Global -ErrorAction SilentlyContinue
+        }
+    }
+
     It 'accepts complete drift accounting while retaining ordinary findings' {
         $junit = Join-Path $TestDrive 'results.xml'
         New-JunitFile $junit
@@ -201,8 +230,8 @@ Describe 'Approved drift run boundary' {
             $EnableApprovedDrift=$true
             $approvedDriftReceipt=[pscustomobject]@{StageRoot='approved-private-root'}
             $approvedDriftRun=[pscustomobject]@{Root='owned-run';OutputParent='owned-output'}
-            $testsPath='locked-tests'; $maesterInvokeParameters=@{}
-            $global:approvedInvocationFails = $fails
+            $testsRoot='locked-tests'; $maesterInvokeParameters=@{}
+            $global:approvedInvocationFails = if ($fails) { 'synthetic invocation error' }
             if ($fails) { { & $script:invokeBlock } | Should -Throw '*drift.runFailed*' }
             else { & $script:invokeBlock | Out-Null }
             $global:observedApprovedDriftRoot | Should -BeExactly 'approved-private-root'

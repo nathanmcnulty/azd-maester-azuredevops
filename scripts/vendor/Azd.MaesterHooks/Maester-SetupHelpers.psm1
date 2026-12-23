@@ -3,6 +3,31 @@
 
 # ── Utilities ────────────────────────────────────────────────────────────────
 
+function Resolve-Maester22PermissionProfile {
+  param($Value)
+
+  if ($null -eq $Value -or ($Value -is [string] -and [string]::IsNullOrWhiteSpace($Value))) {
+    return 'Extended'
+  }
+  if ($Value -is [string] -and
+      ([string]::Equals($Value, 'Minimal', [StringComparison]::Ordinal) -or
+       [string]::Equals($Value, 'Extended', [StringComparison]::Ordinal))) {
+    return $Value
+  }
+  throw 'Maester 2.2.0 requires permission profile Minimal or Extended.'
+}
+
+function Assert-Maester22PermissionProfile {
+  param($Value, [string]$ExpectedProfile)
+
+  $canonical = Resolve-Maester22PermissionProfile $ExpectedProfile
+  if ($Value -isnot [string] -or
+      -not [string]::Equals($canonical, $ExpectedProfile, [StringComparison]::Ordinal) -or
+      -not [string]::Equals($Value, $ExpectedProfile, [StringComparison]::Ordinal)) {
+    throw 'Maester 2.2.0 permission profile changed before infrastructure ownership.'
+  }
+}
+
 function Test-CanPrompt {
   try {
     $null = $Host.UI.RawUI
@@ -142,6 +167,27 @@ function Set-AzdEnvJsonArray {
 
 # ── Authentication helpers ────────────────────────────────────────────────────
 
+function ConvertFrom-MaesterExactJsonObject {
+  param([string]$Json, [int]$Depth = 64)
+  $document = [Text.Json.JsonDocument]::Parse($Json)
+  try {
+    if ($document.RootElement.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'Expected a JSON object.' }
+    function Assert-UniqueKeys($Element) {
+      if ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($property in $Element.EnumerateObject()) {
+          if (-not $names.Add($property.Name)) { throw 'The JSON object has duplicate keys.' }
+          Assert-UniqueKeys $property.Value
+        }
+      } elseif ($Element.ValueKind -eq [Text.Json.JsonValueKind]::Array) {
+        foreach ($value in $Element.EnumerateArray()) { Assert-UniqueKeys $value }
+      }
+    }
+    Assert-UniqueKeys $document.RootElement
+  } finally { $document.Dispose() }
+  return ConvertFrom-Json -InputObject $Json -AsHashtable -NoEnumerate -DateKind String -Depth $Depth -ErrorAction Stop
+}
+
 function Get-AzCliSubscriptionContext {
   param(
     [Parameter(Mandatory = $true)]
@@ -167,25 +213,27 @@ function Get-AzCliSubscriptionContext {
     throw "Unable to read current ARM metadata for subscription '$SubscriptionId'. Sign in with az login --tenant <tenant-id> using normal broker/browser authentication."
   }
   try {
-    $metadata = $metadataJson | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    $metadata = ConvertFrom-MaesterExactJsonObject ($metadataJson -join "`n")
   }
   catch {
     throw "Invalid ARM metadata for subscription '$SubscriptionId'."
   }
   $actualTenant = [guid]::Empty
   if ($metadata -isnot [System.Collections.IDictionary] -or
-      [string]$metadata.subscriptionId -ine $SubscriptionId -or
-      [string]$metadata.id -ine "/subscriptions/$SubscriptionId" -or
-      -not [guid]::TryParse([string]$metadata.tenantId, [ref]$actualTenant) -or
+      $metadata['subscriptionId'] -isnot [string] -or
+      -not [string]::Equals($metadata['subscriptionId'], $SubscriptionId, [StringComparison]::OrdinalIgnoreCase) -or
+      $metadata['id'] -isnot [string] -or
+      -not [string]::Equals($metadata['id'], "/subscriptions/$SubscriptionId", [StringComparison]::OrdinalIgnoreCase) -or
+      $metadata['tenantId'] -isnot [string] -or -not [guid]::TryParse($metadata['tenantId'], [ref]$actualTenant) -or
       $actualTenant -eq [guid]::Empty -or
-      [string]::IsNullOrWhiteSpace([string]$metadata.displayName)) {
+      $metadata['displayName'] -isnot [string] -or [string]::IsNullOrWhiteSpace($metadata['displayName'])) {
     throw "Missing or invalid ARM subscription identity/tenant metadata for '$SubscriptionId'."
   }
   if ($tenantGuid -ne [guid]::Empty -and $actualTenant -ne $tenantGuid) {
     throw "Subscription '$SubscriptionId' belongs to tenant '$actualTenant', not selected tenant '$TenantId'."
   }
-  if ([string]$metadata.state -cne 'Enabled') {
-    throw "Subscription '$SubscriptionId' must currently be Enabled; ARM returned '$($metadata.state)'."
+  if (-not [object]::Equals($metadata['state'], 'Enabled')) {
+    throw "Subscription '$SubscriptionId' must currently be Enabled."
   }
 
   # Preserve the account-shaped fields consumed by hooks (ARM id is a resource path).
@@ -250,135 +298,157 @@ function Get-AzCliAccessToken {
   return $null
 }
 
-function Get-GraphAccessToken {
+# The setup identity is never used by a hosted runner. Its complete delegated
+# scope union is chosen before connection; no helper silently requests more access.
+$script:MaesterGraphSession = $null
+
+function Get-MaesterSetupScopes {
+  [CmdletBinding()]
+  param([switch]$IncludeTeams, [switch]$IncludeWebApp)
+
+  $scopes = @('Application.Read.All', 'AppRoleAssignment.ReadWrite.All', 'Directory.Read.All')
+  if ($IncludeTeams) { $scopes += 'RoleManagement.ReadWrite.Directory' }
+  if ($IncludeWebApp) {
+    $scopes += @('Application.ReadWrite.All', 'DelegatedPermissionGrant.ReadWrite.All', 'Group.Read.All')
+  }
+  return @($scopes | Sort-Object -Unique)
+}
+
+function Import-MaesterGraphCoordinator {
+  $vendorPath = Join-Path $PSScriptRoot '../Azd.GraphAuthentication/Azd.GraphAuthentication.psd1'
+  $sourcePath = Join-Path $PSScriptRoot '../graph-delegated-authentication/Azd.GraphAuthentication.psd1'
+  $modulePath = if (Test-Path -LiteralPath $vendorPath) { $vendorPath } else { $sourcePath }
+  if (-not (Test-Path -LiteralPath $modulePath)) {
+    throw 'Synchronize graph-delegated-authentication 1.1.0 alongside maester-azd-hooks before setup.'
+  }
+  Import-Module $modulePath -ErrorAction Stop
+}
+
+function Assert-GraphAccess {
+  [CmdletBinding()]
   param(
-    [Parameter(Mandatory = $false)]
-    [string]$TenantId,
-    [Parameter(Mandatory = $false)]
-    [string[]]$Scopes = @(),
-    [Parameter(Mandatory = $false)]
-    [bool]$AllowInteractiveLogin = $true
+    [Parameter(Mandatory)][string]$TenantId,
+    [string[]]$Scopes = @('Application.Read.All', 'AppRoleAssignment.ReadWrite.All', 'Directory.Read.All'),
+    [string]$ClientId = $env:MAESTER_SETUP_CLIENT_ID,
+    [string]$ExpectedAccount = $env:MAESTER_SETUP_ACCOUNT,
+    [switch]$AllowInteractive,
+    [switch]$AllowContextReplacement
   )
 
-  $token = Get-AzCliAccessToken -Resource 'https://graph.microsoft.com' -TenantId $TenantId
-  if ($token) {
-    return $token
+  $script:MaesterGraphSession = $null
+  $tenantGuid = [guid]::Empty
+  $clientGuid = [guid]::Empty
+  if (-not [guid]::TryParse($TenantId, [ref]$tenantGuid) -or $tenantGuid -eq [guid]::Empty -or
+      -not [guid]::TryParse($ClientId, [ref]$clientGuid) -or $clientGuid -eq [guid]::Empty -or
+      $clientGuid -eq [guid]'14d82eec-204b-4c2f-b7e8-296a70dab67e' -or
+      $ExpectedAccount -notmatch '^[^@\s]+@[^@\s]+$') {
+    throw 'Provide the selected tenant, tenant-owned MAESTER_SETUP_CLIENT_ID and explicit MAESTER_SETUP_ACCOUNT UPN. Complete authorized administrator bootstrap first; the setup client cannot create or consent itself.'
   }
-
-  if ($AllowInteractiveLogin) {
-    Confirm-AzureLogin -TenantId $TenantId
-    $token = Get-AzCliAccessToken -Resource 'https://graph.microsoft.com' -TenantId $TenantId
-    if ($token) {
-      return $token
-    }
+  Import-MaesterGraphCoordinator
+  $requiredScopes = @(Resolve-AzdGraphScopeSet -Scope $Scopes)
+  $connection = @{
+    TenantId = $tenantGuid
+    ExpectedClientId = $clientGuid
+    ExpectedAccount = $ExpectedAccount
+    Environment = 'Global'
+    ContextScope = 'Process'
+    Scopes = $requiredScopes
+    ProbeUri = '/v1.0/organization?$select=id&$top=1'
+    AllowInteractive = $AllowInteractive
+    AllowContextReplacement = $AllowContextReplacement
   }
+  $null = Connect-AzdGraphSession @connection
 
-  $scopeText = if ($Scopes -and $Scopes.Count -gt 0) { $Scopes -join ', ' } else { 'default Graph scopes' }
-  throw "Microsoft Graph token acquisition failed (requested: $scopeText). Ensure Azure login is active and has Graph permissions."
+  # A custom client id alone is insufficient: reject an app owned by another
+  # tenant or an application that is not configured as a single-tenant public client.
+  $servicePrincipals = Invoke-MgGraphRequest -Method GET -Uri "/v1.0/servicePrincipals?`$filter=appId eq '$clientGuid'&`$select=id,appId,appOwnerOrganizationId" -OutputType PSObject -ErrorAction Stop
+  $applications = Invoke-MgGraphRequest -Method GET -Uri "/v1.0/applications?`$filter=appId eq '$clientGuid'&`$select=id,appId,signInAudience,isFallbackPublicClient,publicClient" -OutputType PSObject -ErrorAction Stop
+  if (@($servicePrincipals.value).Count -ne 1 -or @($applications.value).Count -ne 1 -or
+      ($servicePrincipals.PSObject.Properties['@odata.nextLink'] -and $servicePrincipals.'@odata.nextLink') -or
+      ($applications.PSObject.Properties['@odata.nextLink'] -and $applications.'@odata.nextLink') -or
+      [string]$servicePrincipals.value[0].appId -ine $clientGuid.ToString() -or
+      [string]$servicePrincipals.value[0].appOwnerOrganizationId -ine $tenantGuid.ToString() -or
+      [string]$applications.value[0].appId -ine $clientGuid.ToString() -or
+      [string]$applications.value[0].signInAudience -cne 'AzureADMyOrg' -or
+      'http://localhost' -notin @($applications.value[0].publicClient.redirectUris)) {
+    throw 'The selected setup client must be a tenant-owned, single-tenant public client with the localhost redirect URI. Ask an authorized administrator to complete bootstrap.'
+  }
+  $script:MaesterGraphSession = @{
+    TenantId = $tenantGuid
+    ExpectedClientId = $clientGuid
+    ExpectedAccount = $ExpectedAccount
+    Environment = 'Global'
+    ContextScope = 'Process'
+    Scopes = $requiredScopes
+    ProbeUri = '/v1.0/organization?$select=id&$top=1'
+  }
+}
+
+function Test-MaesterGraphSession {
+  [CmdletBinding()]
+  param([Parameter(Mandatory)][string]$TenantId)
+  return $null -ne $script:MaesterGraphSession -and $TenantId -ieq $script:MaesterGraphSession.TenantId.ToString()
+}
+
+function Get-MaesterGraphSetupClientId {
+  [CmdletBinding()]
+  param([Parameter(Mandatory)][string]$TenantId)
+  if (-not (Test-MaesterGraphSession -TenantId $TenantId)) {
+    throw 'The selected tenant must have a verified setup session before identifying its setup client.'
+  }
+  return $script:MaesterGraphSession.ExpectedClientId.ToString()
 }
 
 function Invoke-GraphRestRequest {
   [CmdletBinding()]
   param(
-    [Parameter(Mandatory = $true)]
-    [ValidateSet('GET', 'POST', 'PUT', 'PATCH', 'DELETE')]
-    [string]$Method,
-    [Parameter(Mandatory = $true)]
-    [string]$Uri,
-    [Parameter(Mandatory = $false)]
+    [Parameter(Mandatory)][ValidateSet('GET', 'POST', 'PUT', 'PATCH', 'DELETE')][string]$Method,
+    [Parameter(Mandatory)][string]$Uri,
     $Body,
-    [Parameter(Mandatory = $false)]
     [string]$ContentType = 'application/json',
-    [Parameter(Mandatory = $false)]
-    [string]$TenantId
-  )
-
-  $token = Get-GraphAccessToken -TenantId $TenantId
-  $headers = @{
-    Authorization = "Bearer $token"
-  }
-
-  $invokeParams = @{
-    Method  = $Method
-    Uri     = $Uri
-    Headers = $headers
-  }
-
-  if ($PSBoundParameters.ContainsKey('Body') -and $null -ne $Body) {
-    $payload = if ($Body -is [string]) { $Body } else { $Body | ConvertTo-Json -Depth 20 }
-    $invokeParams['Body'] = $payload
-    $invokeParams['ContentType'] = $ContentType
-  }
-
-  $responseStatus = 0
-  $response = Invoke-RestMethod @invokeParams -SkipHttpErrorCheck -StatusCodeVariable responseStatus
-
-  if ($responseStatus -ge 400) {
-    $errorMessage = $null
-    if ($response -and $response.error -and $response.error.message) {
-      $errorMessage = [string]$response.error.message
-    }
-    elseif ($response -is [string] -and -not [string]::IsNullOrWhiteSpace($response)) {
-      $errorMessage = $response
-    }
-
-    if ([string]::IsNullOrWhiteSpace($errorMessage)) {
-      $errorMessage = 'No response content.'
-    }
-
-    throw "Microsoft Graph request failed. HTTP ${responseStatus}: $errorMessage"
-  }
-
-  return $response
-}
-
-function Assert-GraphAccess {
-  param(
-    [Parameter(Mandatory = $true)]
     [string]$TenantId,
-    [Parameter(Mandatory = $false)]
-    [string[]]$Scopes = @()
+    [switch]$PreserveDateStrings
   )
 
-  if (-not [string]::IsNullOrWhiteSpace($TenantId)) {
-    $script:MaesterGraphTenantId = $TenantId
+  if ($null -eq $script:MaesterGraphSession) {
+    throw 'Call Assert-GraphAccess once with the complete selected setup-scope union before Graph requests.'
   }
-
-  try {
-    Invoke-GraphRestRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/organization?$select=id&$top=1' -TenantId $script:MaesterGraphTenantId | Out-Null
+  if ($TenantId -and $TenantId -ine $script:MaesterGraphSession.TenantId.ToString()) {
+    throw 'The request tenant differs from the verified setup session.'
   }
-  catch {
-    $scopeText = if ($Scopes -and $Scopes.Count -gt 0) { $Scopes -join ', ' } else { 'default Graph scopes' }
-    throw "Microsoft Graph access check failed for tenant '$TenantId' (requested: $scopeText). Ensure Azure login is active and has Graph permissions. Error: $($_.Exception.Message)"
+  $parsed = $null
+  if (-not [uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$parsed) -or
+      $parsed.Scheme -cne 'https' -or $parsed.Host -ine 'graph.microsoft.com' -or
+      $parsed.Port -ne 443 -or $parsed.UserInfo -or $parsed.Fragment -or
+      $parsed.AbsolutePath -notmatch '^/(v1\.0|beta)/') {
+    throw 'Graph requests must target an absolute HTTPS Microsoft Graph URI.'
   }
-}
-
-function global:Invoke-MgGraphRequest {
-  [CmdletBinding()]
-  param(
-    [Parameter(Mandatory = $true)]
-    [ValidateSet('GET', 'POST', 'PUT', 'PATCH', 'DELETE')]
-    [string]$Method,
-    [Parameter(Mandatory = $true)]
-    [string]$Uri,
-    [Parameter(Mandatory = $false)]
-    $Body,
-    [Parameter(Mandatory = $false)]
-    [string]$ContentType = 'application/json'
-  )
-
-  return Invoke-GraphRestRequest -Method $Method -Uri $Uri -Body $Body -ContentType $ContentType -TenantId $script:MaesterGraphTenantId
+  # No reconnect or context replacement at a write boundary. A changed client,
+  # account, tenant, cloud, context scope or scope set fails closed before the request.
+  $null = Connect-AzdGraphSession @script:MaesterGraphSession
+  $invokeParams = @{ Method = $Method; Uri = $Uri; OutputType = 'PSObject'; ErrorAction = 'Stop' }
+  if ($PSBoundParameters.ContainsKey('Body') -and $null -ne $Body) {
+    $invokeParams.Body = if ($Body -is [string]) { $Body } else { $Body | ConvertTo-Json -Depth 20 }
+    $invokeParams.ContentType = $ContentType
+  }
+  if ($PreserveDateStrings) {
+    # Keep the offset as sent by Graph until the caller validates the timestamp.
+    $invokeParams.OutputType = 'Json'
+    $jsonResponse = Invoke-MgGraphRequest @invokeParams
+    return ConvertFrom-Json -InputObject $jsonResponse -DateKind String -ErrorAction Stop
+  }
+  return Invoke-MgGraphRequest @invokeParams
 }
 
 function Connect-MgGraphSilent {
+  [CmdletBinding()]
   param(
-    [Parameter(Mandatory = $true)]
-    [string]$TenantId,
-    [Parameter(Mandatory = $false)]
-    [string[]]$Scopes = @()
+    [Parameter(Mandatory)][string]$TenantId,
+    [string[]]$Scopes = @('Application.Read.All', 'AppRoleAssignment.ReadWrite.All', 'Directory.Read.All'),
+    [string]$ClientId = $env:MAESTER_SETUP_CLIENT_ID,
+    [string]$ExpectedAccount = $env:MAESTER_SETUP_ACCOUNT
   )
-
-  Assert-GraphAccess -TenantId $TenantId -Scopes $Scopes
+  Assert-GraphAccess -TenantId $TenantId -Scopes $Scopes -ClientId $ClientId -ExpectedAccount $ExpectedAccount
 }
 
 function Connect-ExchangeOnlineSilent {
@@ -534,13 +604,13 @@ function Grant-ServicePrincipalAppRoleAssignment {
     [Guid]$AppRoleId
   )
 
-  $spResponse = Invoke-MgGraphRequest -Method GET -Uri ("https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '{0}'&`$select=id" -f $ResourceAppId)
+  $spResponse = Invoke-GraphRestRequest -Method GET -Uri ("https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=appId eq '{0}'&`$select=id" -f $ResourceAppId)
   if (-not $spResponse.value -or $spResponse.value.Count -eq 0) {
     throw "Service principal for resource appId '$ResourceAppId' was not found in this tenant."
   }
 
   $resourceSpId = $spResponse.value[0].id
-  $existing = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalObjectId/appRoleAssignments"
+  $existing = Invoke-GraphRestRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalObjectId/appRoleAssignments"
   $match = @($existing.value | Where-Object { $_.resourceId -eq $resourceSpId -and $_.appRoleId -eq $AppRoleId }) | Select-Object -First 1
   if ($match) {
     return $null
@@ -552,7 +622,7 @@ function Grant-ServicePrincipalAppRoleAssignment {
     appRoleId   = $AppRoleId
   } | ConvertTo-Json
 
-  $created = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalObjectId/appRoleAssignments" -Body $body -ContentType 'application/json'
+  $created = Invoke-GraphRestRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalObjectId/appRoleAssignments" -Body $body -ContentType 'application/json'
   if ($created -and $created.id) {
     return $created.id
   }
@@ -567,7 +637,7 @@ function Get-DirectoryRoleDefinitionId {
   )
 
   $escaped = $RoleDisplayName.Replace("'", "''")
-  $defs = Invoke-MgGraphRequest -Method GET -Uri ("https://graph.microsoft.com/v1.0/roleManagement/directory/roleDefinitions?`$filter=displayName eq '{0}'&`$select=id,displayName" -f $escaped)
+  $defs = Invoke-GraphRestRequest -Method GET -Uri ("https://graph.microsoft.com/v1.0/roleManagement/directory/roleDefinitions?`$filter=displayName eq '{0}'&`$select=id,displayName" -f $escaped)
   if (-not $defs.value -or $defs.value.Count -eq 0) {
     throw "Directory role definition '$RoleDisplayName' was not found."
   }
@@ -583,7 +653,7 @@ function Get-DirectoryRoleAssignmentId {
     [string]$RoleDefinitionId
   )
 
-  $existing = Invoke-MgGraphRequest -Method GET -Uri (
+  $existing = Invoke-GraphRestRequest -Method GET -Uri (
     "https://graph.microsoft.com/v1.0/roleManagement/directory/roleAssignments?`$filter=principalId eq '{0}' and roleDefinitionId eq '{1}' and directoryScopeId eq '/'&`$select=id" -f $PrincipalObjectId, $RoleDefinitionId
   )
 
@@ -615,7 +685,7 @@ function Test-DirectoryRoleAssignment {
     directoryScopeId = '/'
   } | ConvertTo-Json
 
-  $created = Invoke-MgGraphRequest -Method POST -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleAssignments' -Body $body -ContentType 'application/json'
+  $created = Invoke-GraphRestRequest -Method POST -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleAssignments' -Body $body -ContentType 'application/json'
   if ($created -and $created.id) {
     return $created.id
   }
