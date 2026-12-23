@@ -69,6 +69,29 @@ function Get-ReversionFile {
   [ordered]@{ mode = $Matches[1]; blob = $Matches[2] }
 }
 
+function Test-ReversionPathsTouched {
+  param([string]$Workspace, [string]$From, [string]$To, [string[]]$Paths)
+  if ($From -ceq $To) { return $false }
+  $range = "$From..$To"
+  # Path-limited history can simplify merge commits. Inspect every parent
+  # of each merge found by a separate, unfiltered walk.
+  $mergeLimit = 32
+  $output = (Invoke-ReversionGit $Workspace @('rev-list','--min-parents=2',"--max-count=$($mergeLimit + 1)",$range)).Output.Trim()
+  if ($output) {
+    $merges = $output -split '\r?\n'
+    if ($merges.Count -gt $mergeLimit) {
+      throw 'Merge history exceeds the publication review limit. Leave the receipt unresolved and review a targeted recovery plan.'
+    }
+    foreach ($merge in $merges) {
+      Assert-ReversionCommit $merge
+      $diff = (Invoke-ReversionGit $Workspace (@('--literal-pathspecs','diff-tree','--no-commit-id','--name-only','--no-renames','-r','-m',$merge,'--') + $Paths)).Output
+      if ($diff) { return $true }
+    }
+  }
+  $ordinary = (Invoke-ReversionGit $Workspace (@('--literal-pathspecs','rev-list','--full-history','--max-count=1',$range,'--') + $Paths)).Output
+  [bool]$ordinary
+}
+
 function Write-ReversionPushGuard {
   param([string]$Workspace)
   $hooks = Join-Path $Workspace 'hooks'
@@ -235,14 +258,16 @@ function Invoke-MaesterAdoPublicationReversion {
     $diff = (Invoke-ReversionGit $workspace @('diff-tree','--no-commit-id','--name-only','-z','--root','--no-renames','-r',$published)).Output
     $paths = @($diff.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries) | Sort-Object -CaseSensitive)
     if (-not $paths.Count) { throw 'The publication receipt does not describe a changed tree.' }
+    if (Test-ReversionPathsTouched $workspace $published $ExpectedTip $paths) {
+      throw 'A later commit touched a publication path. Preserve it and review a targeted recovery plan.'
+    }
 
     $changes = @(foreach ($file in $paths) {
       if (-not $allowed.Contains($file)) { throw 'The publication changed a path outside its acknowledged manifest.' }
       $original = Get-ReversionFile $workspace $before $file
       $publishedFile = Get-ReversionFile $workspace $published $file
       $now = Get-ReversionFile $workspace $ExpectedTip $file
-      $later = (Invoke-ReversionGit $workspace @('--literal-pathspecs','rev-list','--full-history','--max-count=1',"$published..$ExpectedTip",'--',$file)).Output
-      if ($later -or (Get-ReversionHash $now) -cne (Get-ReversionHash $publishedFile)) {
+      if ((Get-ReversionHash $now) -cne (Get-ReversionHash $publishedFile)) {
         throw 'A later commit touched a publication path. Preserve it and review a targeted recovery plan.'
       }
       [ordered]@{ path = $file; original = $original; published = $publishedFile }
@@ -323,12 +348,11 @@ function Invoke-MaesterAdoPublicationReversion {
     # An inverse in the graph is insufficient: subsequent work may have
     # reinstated a published path before the first terminal checkpoint.
     if ($record.state -cne 'deleted' -and $current -cne $commit) {
+      $conflict = 'The current ref changed a publication path after the recorded inverse. Leave the receipt unresolved and review a targeted recovery plan.'
+      if (Test-ReversionPathsTouched $workspace $commit $current $paths) { throw $conflict }
       foreach ($change in $changes) {
-        $later = (Invoke-ReversionGit $workspace @('--literal-pathspecs','rev-list','--full-history','--max-count=1',"$commit..$current",'--',$change.path)).Output
         $observed = Get-ReversionFile $workspace $current $change.path
-        if ($later -or (Get-ReversionHash $observed) -cne (Get-ReversionHash $change.original)) {
-          throw 'The current ref changed a publication path after the recorded inverse. Leave the receipt unresolved and review a targeted recovery plan.'
-        }
+        if ((Get-ReversionHash $observed) -cne (Get-ReversionHash $change.original)) { throw $conflict }
       }
     }
 

@@ -518,6 +518,8 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     @{ Work = 'unrelated'; BlocksDown = $false }
     @{ Work = 'published content reintroduced'; BlocksDown = $true }
     @{ Work = 'published path changed then restored'; BlocksDown = $true }
+    @{ Work = 'an unrelated merge'; BlocksDown = $false }
+    @{ Work = 'merge-only reintroduction and restoration'; BlocksDown = $true }
   ) {
     Initialize-OfflineDownReceipts -Adopted
     $f = $global:AdoDownFixture
@@ -525,7 +527,7 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     $work = (New-Item -ItemType Directory (Join-Path $f.Root 'work')).FullName
     $remote = Join-Path $f.Root 'remote.git'
     function Invoke-PublicationFixtureGit {
-      $output = & git -C $work @args
+      $output = & git -C $work -c user.name=fixture -c user.email=fixture@local @args
       if ($LASTEXITCODE -ne 0) { throw "Fixture Git failed: $($args[0])." }
       $output
     }
@@ -534,7 +536,7 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     $publishedPath = Join-Path $work 'azure-pipelines.yml'
     Set-Content $publishedPath 'synthetic publication'
     Invoke-PublicationFixtureGit add azure-pipelines.yml
-    Invoke-PublicationFixtureGit -c user.name=fixture -c user.email=fixture@local commit --quiet -m publication
+    Invoke-PublicationFixtureGit commit --quiet -m publication
     $published = Invoke-PublicationFixtureGit rev-parse HEAD
     Invoke-PublicationFixtureGit push --quiet $remote main
     $modulePath = Join-Path $script:consumerScripts 'publication/Maester-AdoPublicationReversion.psm1'
@@ -568,12 +570,36 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     $inverse = Invoke-PublicationFixtureGit rev-parse HEAD
     $inverse | Should -Not -BeExactly $published
     Set-Content (Join-Path $work 'notes.txt') 'unrelated later work'
-    if ($BlocksDown) { Set-Content $publishedPath 'synthetic publication' }
+    if ($BlocksDown -and $Work -cne 'merge-only reintroduction and restoration') {
+      Set-Content $publishedPath 'synthetic publication'
+    }
     Invoke-PublicationFixtureGit add -A
-    Invoke-PublicationFixtureGit -c user.name=fixture -c user.email=fixture@local commit --quiet -m 'later work'
+    Invoke-PublicationFixtureGit commit --quiet -m 'later work'
     if ($Work -ceq 'published path changed then restored') {
       Invoke-PublicationFixtureGit rm --quiet azure-pipelines.yml
-      Invoke-PublicationFixtureGit -c user.name=fixture -c user.email=fixture@local commit --quiet -m 'restore inverse bytes'
+      Invoke-PublicationFixtureGit commit --quiet -m 'restore inverse bytes'
+    }
+    if ($Work -ceq 'an unrelated merge' -or $Work -ceq 'merge-only reintroduction and restoration') {
+      if ($BlocksDown) {
+        # The side commit inherits publication content; only the merge restores it.
+        Invoke-PublicationFixtureGit switch --quiet -c from-publication $published
+        Set-Content (Join-Path $work 'side-before.txt') 'unrelated side work before inverse'
+        Invoke-PublicationFixtureGit add side-before.txt
+        Invoke-PublicationFixtureGit commit --quiet -m 'side work from publication'
+        Invoke-PublicationFixtureGit switch --quiet main
+        Invoke-PublicationFixtureGit merge --quiet --no-commit --no-ff from-publication
+        Invoke-PublicationFixtureGit checkout from-publication -- azure-pipelines.yml
+        Invoke-PublicationFixtureGit commit --quiet -m 'merge retaining publication file'
+      }
+      Invoke-PublicationFixtureGit switch --quiet -c from-inverse $inverse
+      Set-Content (Join-Path $work 'side-after.txt') 'unrelated side work after inverse'
+      Invoke-PublicationFixtureGit add side-after.txt
+      Invoke-PublicationFixtureGit commit --quiet -m 'side work from inverse'
+      Invoke-PublicationFixtureGit switch --quiet main
+      Invoke-PublicationFixtureGit merge --quiet --no-commit --no-ff from-inverse
+      if ($BlocksDown) { Invoke-PublicationFixtureGit rm --quiet azure-pipelines.yml }
+      Invoke-PublicationFixtureGit commit --quiet -m 'merge retaining inverse file state'
+      Test-Path -LiteralPath $publishedPath | Should -BeFalse
     }
     Invoke-PublicationFixtureGit push --quiet $remote main
     $tip = Invoke-PublicationFixtureGit rev-parse HEAD

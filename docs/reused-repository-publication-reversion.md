@@ -48,8 +48,10 @@ and checkpoint and inspect the exact ref. Applying the same reviewed tip and dig
 attempt if its exact commit is already present. Before completing an unresolved
 receipt, the command verifies that the current ref still has the inverse's
 exact file modes, blobs and absences and that no intervening commit touched a
-publication path. Unrelated later work can remain in place. If the approved tip
-is unchanged, the same explicit command can resume the operation. If a conflict
+publication path. Both planning and retry compare each merge with all its
+parents and require separate review if the scanned range contains more than
+32 merges. Unrelated later work can remain in place. If the approved tip is
+unchanged, the same explicit command can resume the operation. If a conflict
 remains, preserve the current ref, original approval and checkpoint. Review
 the current tip and the paths changed since the inverse in a separate recovery
 plan. Down stays blocked until the receipt can be resolved. Pending publication
