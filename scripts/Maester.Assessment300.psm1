@@ -759,21 +759,60 @@ function Assert-Maester300PrivateStorageContainer {
   }
 }
 
+function Assert-Maester300FileDigest {
+  param([string]$Path, [string]$ExpectedSha256, [string]$FailureCode)
+
+  $file = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if ($file -isnot [IO.FileInfo] -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -le 0 -or
+      -not [string]::Equals((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash,
+        $ExpectedSha256, [StringComparison]::OrdinalIgnoreCase)) {
+    throw $FailureCode
+  }
+}
+
+function Assert-Maester300PublicationFiles {
+  param([string]$ReportPath, [string]$LatestPath, [string]$ReportSha256, [string]$ArchivePath, [string]$ArchiveSha256)
+
+  Assert-Maester300FileDigest -Path $ReportPath -ExpectedSha256 $ReportSha256 -FailureCode 'assessment.reportStagingMismatch'
+  Assert-Maester300FileDigest -Path $LatestPath -ExpectedSha256 $ReportSha256 -FailureCode 'assessment.reportStagingMismatch'
+  if ($ArchivePath) {
+    Assert-Maester300FileDigest -Path $ArchivePath -ExpectedSha256 $ArchiveSha256 -FailureCode 'assessment.archiveStagingMismatch'
+  }
+}
+
+function New-Maester300ReportArchive {
+  param([byte[]]$ReportBytes, [string]$ExpectedReportSha256, [string]$ArchivePath)
+
+  # Derive the archive and its digest from verified memory, never from a
+  # staged path that may have changed after validation.
+  if (-not $ReportBytes -or [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($ReportBytes)) -cne $ExpectedReportSha256) {
+    throw 'assessment.reportStagingMismatch'
+  }
+  $stream = [IO.MemoryStream]::new()
+  try {
+    $gzip = [IO.Compression.GZipStream]::new($stream, [IO.Compression.CompressionMode]::Compress, $true)
+    try { $gzip.Write($ReportBytes, 0, $ReportBytes.Length) }
+    finally { $gzip.Dispose() }
+    $archive = $stream.ToArray()
+    $archiveSha256 = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($archive))
+    [IO.File]::WriteAllBytes($ArchivePath, $archive)
+    return $archiveSha256
+  }
+  finally { $stream.Dispose() }
+}
+
 function Assert-Maester300BlobReadback {
-  param($Context, [string]$Container, [string]$Blob, [string]$ExpectedPath)
+  param($Context, [string]$Container, [string]$Blob, [string]$ExpectedSha256)
 
   $readback = [IO.Directory]::CreateTempSubdirectory('maester300-readback-')
   try {
     $actualPath = Join-Path $readback.FullName 'readback'
     Get-AzStorageBlobContent -Context $Context -Container $Container -Blob $Blob -Destination $actualPath -Force -ErrorAction Stop | Out-Null
-    if ((Get-FileHash -LiteralPath $actualPath -Algorithm SHA256 -ErrorAction Stop).Hash -cne
-        (Get-FileHash -LiteralPath $ExpectedPath -Algorithm SHA256 -ErrorAction Stop).Hash) {
-      throw "assessment.reportReadbackMismatch:$Container"
-    }
+    Assert-Maester300FileDigest -Path $actualPath -ExpectedSha256 $ExpectedSha256 -FailureCode "assessment.reportReadbackMismatch:$Container"
   }
   finally {
     $readback.Delete($true)
   }
 }
 
-Export-ModuleMember -Function Assert-Maester300GraphContext, Assert-Maester300PrivateAdoProject, Assert-Maester300PrivateStorageContainer, Assert-Maester300BlobReadback, Get-Maester300ExcludedTestIdsForDisabledWorkloads, Get-Maester300CustomProfile, Get-MaesterAssessmentEvidence, Invoke-Maester300WithEngineEvidence
+Export-ModuleMember -Function Assert-Maester300GraphContext, Assert-Maester300PrivateAdoProject, Assert-Maester300PrivateStorageContainer, Assert-Maester300PublicationFiles, New-Maester300ReportArchive, Assert-Maester300BlobReadback, Get-Maester300ExcludedTestIdsForDisabledWorkloads, Get-Maester300CustomProfile, Get-MaesterAssessmentEvidence, Invoke-Maester300WithEngineEvidence

@@ -1292,6 +1292,11 @@ try {
     $evidence = Get-MaesterAssessmentEvidence -Output $assessmentOutput -RunId $runId -OutputDirectory $outputFolder `
       -JunitPath $resultsXmlPath -ExpectedTenantIds @($TenantId) -EnabledWorkloads $enabledWorkloads -VerifiedReportBytes ([ref]$verifiedReport)
     $failureCount = $evidence.Counts.FailedCount
+    $reportFiles = @{
+      ReportPath = Join-Path $outputFolder 'assessment.html'
+      LatestPath = $latestHtmlPath
+      ReportSha256 = $evidence.ReportSha256
+    }
     [IO.File]::WriteAllBytes($latestHtmlPath, $verifiedReport)
     if ($env:TF_BUILD -eq 'true') {
       Assert-Maester300PrivateAdoProject
@@ -1317,7 +1322,13 @@ try {
   $timestamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
   $archiveName = if ($useMaester300) { "maester-report-$timestamp-$runId.html.gz" } else { "maester-report-$timestamp.html.gz" }
   $archiveGzipPath = Join-Path -Path $outputFolder -ChildPath $archiveName
-  Compress-FileToGzip -InputFilePath $latestHtmlPath -OutputFilePath $archiveGzipPath
+  if ($useMaester300) {
+    Assert-Maester300PublicationFiles @reportFiles
+    $reportFiles.ArchiveSha256 = New-Maester300ReportArchive -ReportBytes $verifiedReport -ExpectedReportSha256 $reportFiles.ReportSha256 -ArchivePath $archiveGzipPath
+    $reportFiles.ArchivePath = $archiveGzipPath
+  } else {
+    Compress-FileToGzip -InputFilePath $latestHtmlPath -OutputFilePath $archiveGzipPath
+  }
 
   if (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
     Write-Host "Uploading reports to storage account '$StorageAccountName'..."
@@ -1326,15 +1337,17 @@ try {
     if ($useMaester300) {
       Assert-Maester300PrivateStorageContainer -Context $storageContext -Name 'archive'
       Assert-Maester300PrivateStorageContainer -Context $storageContext -Name 'latest'
+      Assert-Maester300PublicationFiles @reportFiles
     }
     $archiveBlob = Split-Path -Path $archiveGzipPath -Leaf
     Set-AzStorageBlobContent -File $archiveGzipPath -Container 'archive' -Blob $archiveBlob -Context $storageContext -Force -ErrorAction Stop | Out-Null
     if ($useMaester300) {
-      Assert-Maester300BlobReadback -Context $storageContext -Container 'archive' -Blob $archiveBlob -ExpectedPath $archiveGzipPath
+      Assert-Maester300BlobReadback -Context $storageContext -Container 'archive' -Blob $archiveBlob -ExpectedSha256 $reportFiles.ArchiveSha256
+      Assert-Maester300PublicationFiles @reportFiles
     }
     Set-AzStorageBlobContent -File $latestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force -ErrorAction Stop | Out-Null
     if ($useMaester300) {
-      Assert-Maester300BlobReadback -Context $storageContext -Container 'latest' -Blob 'latest.html' -ExpectedPath $latestHtmlPath
+      Assert-Maester300BlobReadback -Context $storageContext -Container 'latest' -Blob 'latest.html' -ExpectedSha256 $reportFiles.ReportSha256
     }
   }
   else {
@@ -1360,6 +1373,7 @@ try {
     Publish-AzWebApp -ResourceGroupName $WebAppResourceGroup -Name $WebAppName -ArchivePath $zipPath -Force | Out-Null
   }
 
+  if ($useMaester300) { Assert-Maester300PublicationFiles @reportFiles }
   $maester300OutputVerified = $useMaester300
   if ($useMaester300 -and $env:TF_BUILD -eq 'true') {
     $escapedOutput = $outputFolder.Replace('%', '%AZP25').Replace("`r", '%0D').Replace("`n", '%0A')
