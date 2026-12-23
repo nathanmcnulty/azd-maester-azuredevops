@@ -666,10 +666,53 @@ if ($Apply) {
     Should -Invoke Register-MaesterExternalSetupStarted -Times 0 -Exactly
   }
 
+  It 'rejects an exact-looking <_> permission response in the actual access caller before writes' -ForEach @(
+    'error envelope', 'null continuation', 'array root', 'duplicate member', 'HTTP 206'
+  ) {
+    $f = $global:AdoEntrypointFixture
+    $f.FullyGranted = $true
+    $options = @{ PushPipelineFiles = $false; ScheduleCron = ''; ValidatePipelineRun = $true }
+    $plan = Invoke-OfflineAdoEntrypoint $options -ActualFile
+    $resourceId = "$($f.Project.id).$($f.Repository.id)"
+    $prefix = '{"resource":{"type":"repository","id":"' + $resourceId + '"},"allPipelines":{"authorized":false},"pipelines":[{"id":' + $f.Pipeline.id + ',"authorized":true}]'
+    $f.PermissionHttpStatus = 200
+    $f.PermissionRawBody = switch ($_) {
+      'error envelope' { $prefix + ',"ERROR":{"code":"synthetic-error"}}' }
+      'null continuation' { $prefix + ',"ContinuationToken":null}' }
+      'array root' { '[' + $prefix + '}]' }
+      'duplicate member' { $prefix.Replace('"authorized":false','"authorized":true,"authorized":false') + '}' }
+      'HTTP 206' { $f.PermissionHttpStatus = 206; $prefix + '}' }
+    }
+    Mock Invoke-AdoRestMethod -ModuleName Maester-AdoBootstrap {
+      $fixture = $global:AdoEntrypointFixture
+      [pscustomobject]@{ StatusCode = $fixture.PermissionHttpStatus; Content = $fixture.PermissionRawBody; ContinuationToken = '' }
+    } -ParameterFilter { $Uri -like '*/pipelinePermissions/repository/*' -and $Method -ceq 'GET' }
+    Mock Invoke-MaesterAdoRequest -ModuleName Maester-AdoBootstrap {
+      & $global:AdoEntrypointTransportRequest -Uri $Uri -TenantId $TenantId
+    } -ParameterFilter { $Uri -like '*/pipelinePermissions/repository/*' -and (!$Method -or $Method -ceq 'GET') }
+    $options.Apply = $true
+    $options.ApprovedPlanHash = $plan.planHash
+    { Invoke-OfflineAdoEntrypoint $options -ActualFile } | Should -Throw '*pipeline authorization inventory*'
+    Assert-NoAdoEntrypointWrites
+    Should -Invoke Register-MaesterExternalSetupStarted -Times 0 -Exactly
+  }
+
   It 'queues an approved validator with explicit Boolean false and a matching individual grant without changing permissions' {
     $f = $global:AdoEntrypointFixture
     $f.FullyGranted = $true
     $parameters = @{ PushPipelineFiles = $false; ScheduleCron = ''; ValidatePipelineRun = $true }
+    Mock Invoke-AdoRestMethod -ModuleName Maester-AdoBootstrap {
+      $fixture = $global:AdoEntrypointFixture
+      $body = @{
+        resource = @{ type = 'repository'; id = "$($fixture.Project.id).$($fixture.Repository.id)" }
+        allPipelines = @{ authorized = $false }
+        pipelines = @(@{ id = [int]$fixture.Pipeline.id; authorized = $true })
+      }
+      [pscustomobject]@{ StatusCode = 200; Content = ($body | ConvertTo-Json -Depth 5 -Compress); ContinuationToken = '' }
+    } -ParameterFilter { $Uri -like '*/pipelinePermissions/repository/*' -and $Method -ceq 'GET' }
+    Mock Invoke-MaesterAdoRequest -ModuleName Maester-AdoBootstrap {
+      & $global:AdoEntrypointTransportRequest -Uri $Uri -TenantId $TenantId
+    } -ParameterFilter { $Uri -like '*/pipelinePermissions/repository/*' -and (!$Method -or $Method -ceq 'GET') }
     $plan = Invoke-OfflineAdoEntrypoint $parameters -ActualFile
     $plan.details.adoAccess.operations | Should -HaveCount 0
     $parameters.Apply = $true

@@ -68,7 +68,9 @@ function Invoke-AdoRestMethod {
     [string]$Payload,
 
     [Parameter(Mandatory = $false)]
-    [string]$TenantId
+    [string]$TenantId,
+
+    [switch]$ExactPermissionInventory
   )
 
   $token = Get-AzureDevOpsAccessToken -TenantId $TenantId
@@ -80,6 +82,18 @@ function Invoke-AdoRestMethod {
   if ($PSBoundParameters.ContainsKey('Payload') -and $null -ne $Payload) {
     $invokeParams['Body'] = $Payload
     $invokeParams['ContentType'] = 'application/json'
+  }
+
+  if ($ExactPermissionInventory) {
+    # Retain the wire JSON: Invoke-RestMethod can normalize duplicate names
+    # before the exact-object decoder has a chance to reject them.
+    $response = Invoke-WebRequest @invokeParams -SkipHttpErrorCheck -MaximumRedirection 0
+    $continuation = $response.Headers.GetEnumerator() | Where-Object Key -IEQ 'x-ms-continuationtoken'
+    return [pscustomobject]@{
+      StatusCode = [int]$response.StatusCode
+      Content = $response.Content
+      ContinuationToken = [bool]$continuation
+    }
   }
 
   $responseStatus = 0
@@ -119,7 +133,16 @@ function Invoke-MaesterAdoRequest {
   param([string]$Uri, [string]$TenantId, [string]$Method = 'GET', $Body)
   $parameters = @{ Method = $Method; Uri = $Uri; TenantId = $TenantId }
   if ($null -ne $Body) { $parameters.Payload = $Body | ConvertTo-Json -Depth 40 -Compress }
+  $permissionRead = $Method -ceq 'GET' -and $Uri -cmatch '/_apis/pipelines/pipelinePermissions/(endpoint|repository)/[0-9a-fA-F.-]+\?api-version=7\.1-preview\.1\z'
+  if ($permissionRead) { $parameters.ExactPermissionInventory = $true }
   $response = Invoke-AdoRestMethod @parameters
+  if ($permissionRead) {
+    if ($response.StatusCode -ne 200 -or (Get-MaesterAdoProperty $response 'ContinuationToken')) {
+      throw 'Azure DevOps pipeline authorization inventory requires HTTP 200 without continuation.'
+    }
+    try { return ConvertFrom-MaesterExactJsonObject -Json $response.Content }
+    catch { throw 'Azure DevOps pipeline authorization inventory is not an exact JSON object.' }
+  }
   if ($response.StatusCode -lt 200 -or $response.StatusCode -ge 300 -or [string]::IsNullOrWhiteSpace($response.Content)) {
     throw "Azure DevOps $Method failed or returned no inventory: $Uri (HTTP $($response.StatusCode))."
   }
@@ -785,8 +808,15 @@ function Get-MaesterAdoPermissionState {
 
   $all = Get-MaesterAdoProperty (Get-MaesterAdoProperty $Permissions 'allPipelines') 'authorized'
   $pipelines = Get-MaesterAdoProperty $Permissions 'pipelines'
-  foreach ($field in @('@odata.nextLink', 'nextLink', 'continuationToken')) {
-    if ($null -ne (Get-MaesterAdoProperty $Permissions $field)) { throw 'Azure DevOps pipeline authorization inventory has a continuation.' }
+  $fields = if ($Permissions -is [Collections.IDictionary]) {
+    $Permissions.GetEnumerator() | ForEach-Object Key
+  } else {
+    $Permissions.PSObject.Properties.Name
+  }
+  foreach ($field in $fields) {
+    if ($field -iin @('error', 'errors', '@odata.nextLink', 'nextLink', 'continuationToken')) {
+      throw 'Azure DevOps pipeline authorization inventory contains an error or continuation member.'
+    }
   }
   if ($all -isnot [bool] -or $pipelines -isnot [array] -or $pipelines.Count -gt 256) { throw 'Unreadable Azure DevOps pipeline authorization inventory.' }
   if ($all) { throw 'Unexpected all-pipelines authorization is broader than the exact selected pipeline. Review and remove broad access separately before setup.' }

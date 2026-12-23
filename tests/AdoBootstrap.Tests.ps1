@@ -30,6 +30,19 @@ Describe 'Repository inventory transport before bootstrap' {
       Should -Invoke Invoke-AdoRestMethod -Times 1 -Exactly -ParameterFilter { $Method -ceq 'GET' }
     }
   }
+  It 'reads pipeline inventory wire JSON without redirects and rejects a present empty continuation header' {
+    InModuleScope Maester-AdoBootstrap {
+      Mock Get-AzureDevOpsAccessToken { 'offline-token' }
+      Mock Invoke-RestMethod { throw 'Permission inventory must retain wire content.' }
+      Mock Invoke-WebRequest {
+        [pscustomobject]@{ StatusCode = 200; Content = '{"pipelines":[]}'; Headers = @{ 'X-MS-ContinuationToken' = '' } }
+      } -ParameterFilter { $Method -eq 'GET' -and $MaximumRedirection -eq 0 -and $Headers.Authorization -ceq 'Bearer offline-token' }
+      $uri = 'https://dev.azure.com/org/project/_apis/pipelines/pipelinePermissions/endpoint/44444444-4444-4444-8444-444444444444?api-version=7.1-preview.1'
+      { Invoke-MaesterAdoRequest -Uri $uri -TenantId 'fixture' } | Should -Throw '*requires HTTP 200 without continuation*'
+      Should -Invoke Invoke-WebRequest -Times 1 -Exactly
+      Should -Invoke Invoke-RestMethod -Times 0 -Exactly
+    }
+  }
   It 'rejects a successful paginated repository response before resolving a target' {
     InModuleScope Maester-AdoBootstrap {
       Mock Invoke-AdoRestMethod {
@@ -671,7 +684,7 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
       }
     }
   }
-  It 'records conflicts and stops before authorizing later resources on contradictory readback: <mode>' -ForEach @('broadAccess', 'lostUnrelatedGrant', 'lostDeniedEntry', 'selectedMissing', 'unexpectedGrant', 'foreignResource', 'continuation') {
+  It 'records conflicts and stops before authorizing later resources on contradictory readback: <_>' -ForEach @('broadAccess', 'lostUnrelatedGrant', 'lostDeniedEntry', 'selectedMissing', 'unexpectedGrant', 'foreignResource', 'continuation', 'nullContinuation', 'errorEnvelope') {
     InModuleScope Maester-AdoBootstrap -Parameters @{ mode = $_ } {
       $state.repository = $repo; $state.endpoint = $endpoint; $state.application = $app; $state.principal = $sp; $state.federations = @($fic)
       Add-TestAdoOwnership
@@ -698,6 +711,8 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
           switch ($script:state.readbackMode) {
             foreignResource { $response.resource.id = '99999999-9999-4999-8999-999999999999' }
             continuation { $response | Add-Member continuationToken 'next-page' }
+            nullContinuation { $response | Add-Member ContinuationToken $null }
+            errorEnvelope { $response | Add-Member ERROR @{ code = 'synthetic-error' } }
           }
         }
         return $response
