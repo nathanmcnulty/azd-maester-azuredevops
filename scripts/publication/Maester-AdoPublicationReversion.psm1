@@ -320,6 +320,18 @@ function Invoke-MaesterAdoPublicationReversion {
       }
     }
 
+    # An inverse in the graph is insufficient: subsequent work may have
+    # reinstated a published path before the first terminal checkpoint.
+    if ($record.state -cne 'deleted' -and $current -cne $commit) {
+      foreach ($change in $changes) {
+        $later = (Invoke-ReversionGit $workspace @('--literal-pathspecs','rev-list','--full-history','--max-count=1',"$commit..$current",'--',$change.path)).Output
+        $observed = Get-ReversionFile $workspace $current $change.path
+        if ($later -or (Get-ReversionHash $observed) -cne (Get-ReversionHash $change.original)) {
+          throw 'The current ref changed a publication path after the recorded inverse. Leave the receipt unresolved and review a targeted recovery plan.'
+        }
+      }
+    }
+
     $null = Set-MaesterOwnedOperationState -Session $Session -OperationId $OperationId.ToString('D') -State deleted
     [pscustomobject]@{ state = 'Reverted'; operationId = $record.operationId; revertedCommit = $commit; currentTip = $current; planHash = $hash }
   }

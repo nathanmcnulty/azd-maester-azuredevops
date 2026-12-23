@@ -45,10 +45,16 @@ Before a push, the command records the exact approved tip, plan hash and
 deterministic inverse commit in a sidecar beside the ownership journal under
 its lifecycle lock. If a push fails or its result is uncertain, retain the plan
 and checkpoint and inspect the exact ref. Applying the same reviewed tip and digest can verify the original
-attempt if its exact commit is already present. If the tip is unchanged, the
-same explicit command can resume the operation. If another change intervened,
-stop for operator review. Pending publication records must be reconciled before
-using this command. Keep the receipt and plan after success.
+attempt if its exact commit is already present. Before completing an unresolved
+receipt, the command verifies that the current ref still has the inverse's
+exact file modes, blobs and absences and that no intervening commit touched a
+publication path. Unrelated later work can remain in place. If the approved tip
+is unchanged, the same explicit command can resume the operation. If a conflict
+remains, preserve the current ref, original approval and checkpoint. Review
+the current tip and the paths changed since the inverse in a separate recovery
+plan. Down stays blocked until the receipt can be resolved. Pending publication
+records must be reconciled before using this command. Keep the receipt and plan
+after success.
 
 After reversion reports `Reverted`, run the normal protected down workflow if
 resource teardown is intended. Its independent ownership checks still apply.
