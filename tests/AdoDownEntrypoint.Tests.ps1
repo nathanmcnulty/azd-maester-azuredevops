@@ -514,6 +514,124 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     { Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = ('a' * 64) } } | Should -Throw '*shared mutation*'
     $global:AdoDownFixture.Deletes.Count | Should -Be 0
   }
+  It 'rechecks an uncertain adopted publication inverse before down when later work is <Work>' -ForEach @(
+    @{ Work = 'unrelated'; BlocksDown = $false }
+    @{ Work = 'published content reintroduced'; BlocksDown = $true }
+    @{ Work = 'published path changed then restored'; BlocksDown = $true }
+    @{ Work = 'an unrelated merge'; BlocksDown = $false }
+    @{ Work = 'merge-only reintroduction and restoration'; BlocksDown = $true }
+  ) {
+    Initialize-OfflineDownReceipts -Adopted
+    $f = $global:AdoDownFixture
+    $f.ArmPresent = $false
+    $work = (New-Item -ItemType Directory (Join-Path $f.Root 'work')).FullName
+    $remote = Join-Path $f.Root 'remote.git'
+    function Invoke-PublicationFixtureGit {
+      $output = & git -C $work -c user.name=fixture -c user.email=fixture@local @args
+      if ($LASTEXITCODE -ne 0) { throw "Fixture Git failed: $($args[0])." }
+      $output
+    }
+    Invoke-PublicationFixtureGit init --bare --quiet -b main $remote
+    Invoke-PublicationFixtureGit init --quiet -b main
+    $publishedPath = Join-Path $work 'azure-pipelines.yml'
+    Set-Content $publishedPath 'synthetic publication'
+    Invoke-PublicationFixtureGit add azure-pipelines.yml
+    Invoke-PublicationFixtureGit commit --quiet -m publication
+    $published = Invoke-PublicationFixtureGit rev-parse HEAD
+    Invoke-PublicationFixtureGit push --quiet $remote main
+    $modulePath = Join-Path $script:consumerScripts 'publication/Maester-AdoPublicationReversion.psm1'
+    Import-Module $modulePath
+    $session = Open-MaesterOwnershipJournal -ProjectRoot $f.Root -Binding $f.Binding -RequireExisting
+    try {
+      $snapshot = @{ commitId = ''; files = @('azure-pipelines.yml') }
+      $after = @{ commitId = $published; files = @('azure-pipelines.yml') }
+      $expected = @{ organizationId = $f.Org; projectId = $f.Project; repositoryId = $f.Repo; branch = 'refs/heads/main' }
+      $operation = Add-OfflineDownRecord $session AdoRepositoryPublication $expected @{ repositoryId = $f.Repo; commitId = $published } -Ownership Mutation -Before $snapshot -After $after
+      $revert = @{ OperationId = $operation; Remote = $remote; OfflineFixture = $true }
+      $plan = Invoke-MaesterAdoPublicationReversion @revert -Session $session
+      $revert.Apply = $true
+      $revert.ExpectedTip = $published
+      $revert.ApprovedPlanHash = $plan.planHash
+      $f.FailPublicationCheckpoint = $true
+      Mock Set-MaesterOwnedOperationState -ModuleName Maester-AdoPublicationReversion {
+        if ($State -ceq 'deleted' -and $global:AdoDownFixture.FailPublicationCheckpoint) {
+          $global:AdoDownFixture.FailPublicationCheckpoint = $false
+          throw 'simulated lost terminal checkpoint'
+        }
+        $command = (Get-Module Maester-OwnershipJournal).ExportedCommands['Set-MaesterOwnedOperationState']
+        & $command -Session $Session -OperationId $OperationId -State $State
+      }
+      { Invoke-MaesterAdoPublicationReversion @revert -Session $session } | Should -Throw '*simulated lost terminal checkpoint*'
+    } finally { $session.Dispose() }
+
+    { Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true } } | Should -Throw '*shared mutation*'
+    $f.Deletes.Count | Should -Be 0
+    Invoke-PublicationFixtureGit pull --quiet --ff-only $remote main
+    $inverse = Invoke-PublicationFixtureGit rev-parse HEAD
+    $inverse | Should -Not -BeExactly $published
+    Set-Content (Join-Path $work 'notes.txt') 'unrelated later work'
+    if ($BlocksDown -and $Work -cne 'merge-only reintroduction and restoration') {
+      Set-Content $publishedPath 'synthetic publication'
+    }
+    Invoke-PublicationFixtureGit add -A
+    Invoke-PublicationFixtureGit commit --quiet -m 'later work'
+    if ($Work -ceq 'published path changed then restored') {
+      Invoke-PublicationFixtureGit rm --quiet azure-pipelines.yml
+      Invoke-PublicationFixtureGit commit --quiet -m 'restore inverse bytes'
+    }
+    if ($Work -ceq 'an unrelated merge' -or $Work -ceq 'merge-only reintroduction and restoration') {
+      if ($BlocksDown) {
+        # The side commit inherits publication content; only the merge restores it.
+        Invoke-PublicationFixtureGit switch --quiet -c from-publication $published
+        Set-Content (Join-Path $work 'side-before.txt') 'unrelated side work before inverse'
+        Invoke-PublicationFixtureGit add side-before.txt
+        Invoke-PublicationFixtureGit commit --quiet -m 'side work from publication'
+        Invoke-PublicationFixtureGit switch --quiet main
+        Invoke-PublicationFixtureGit merge --quiet --no-commit --no-ff from-publication
+        Invoke-PublicationFixtureGit checkout from-publication -- azure-pipelines.yml
+        Invoke-PublicationFixtureGit commit --quiet -m 'merge retaining publication file'
+      }
+      Invoke-PublicationFixtureGit switch --quiet -c from-inverse $inverse
+      Set-Content (Join-Path $work 'side-after.txt') 'unrelated side work after inverse'
+      Invoke-PublicationFixtureGit add side-after.txt
+      Invoke-PublicationFixtureGit commit --quiet -m 'side work from inverse'
+      Invoke-PublicationFixtureGit switch --quiet main
+      Invoke-PublicationFixtureGit merge --quiet --no-commit --no-ff from-inverse
+      if ($BlocksDown) { Invoke-PublicationFixtureGit rm --quiet azure-pipelines.yml }
+      Invoke-PublicationFixtureGit commit --quiet -m 'merge retaining inverse file state'
+      Test-Path -LiteralPath $publishedPath | Should -BeFalse
+    }
+    Invoke-PublicationFixtureGit push --quiet $remote main
+    $tip = Invoke-PublicationFixtureGit rev-parse HEAD
+    $session = Open-MaesterOwnershipJournal -ProjectRoot $f.Root -Binding $f.Binding -RequireExisting
+    try {
+      if ($BlocksDown) {
+        { Invoke-MaesterAdoPublicationReversion @revert -Session $session } | Should -Throw '*current ref changed a publication path after the recorded inverse*'
+      } else {
+        $result = Invoke-MaesterAdoPublicationReversion @revert -Session $session
+        $result.currentTip | Should -BeExactly $tip
+        $result.revertedCommit | Should -BeExactly $inverse
+        (Invoke-MaesterAdoPublicationReversion @revert -Session $session).revertedCommit | Should -BeExactly $inverse
+      }
+    } finally { $session.Dispose() }
+
+    (Invoke-PublicationFixtureGit ls-remote $remote refs/heads/main).Split("`t")[0] | Should -BeExactly $tip
+    $state = ((Get-OfflineDownJournal).records | Where-Object operationId -CEQ $operation).state
+    if ($BlocksDown) {
+      $state | Should -BeExactly 'deleting'
+      { Invoke-OfflineAdoDown PreDown @{ PlanOnly = $true } } | Should -Throw '*shared mutation*'
+      { Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true } } | Should -Throw '*shared mutation*'
+      $f.Deletes.Count | Should -Be 0
+    } else {
+      $state | Should -BeExactly 'deleted'
+      $downPlan = Invoke-OfflineAdoDown PostDown @{ PlanOnly = $true }
+      (Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = $downPlan.PlanHash }).Completed | Should -BeTrue
+      $f.Deletes | Should -Be @('Federation')
+    }
+    $f.Present.Repository | Should -BeTrue
+    $f.Present.Endpoint | Should -BeTrue
+    $f.Present.Pipeline | Should -BeTrue
+  }
   It 'cleans exact owned pipeline permissions on owned parents despite unrelated project pipelines' {
     Initialize-OfflineDownReceipts -PipelineScopedPermissions
     $f = $global:AdoDownFixture; $f.UnrelatedProjectPipeline = $true
