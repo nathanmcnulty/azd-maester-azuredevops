@@ -46,7 +46,10 @@ than the receipt checkpoint.
 For permitted mutations to owned resources, setup captures the paired inventory
 before dispatch. Setup stops if it cannot preserve project-reference metadata and
 rechecks the exact endpoint snapshot immediately before the binding write.
-Permission inventories must identify the exact requested resource and be complete.
+Permission inventories must identify the exact requested resource. Setup accepts
+only HTTP 200 with one JSON object and no duplicate members, error envelope,
+or continuation marker, including a null body marker or empty continuation header.
+An omitted or null all-pipelines authorization remains incomplete.
 The vendor journal acknowledges the operation only after an
 independent, exact readback matches the planned afterstate. An interrupted or
 contradictory readback leaves a blocking pending or conflict receipt. These
