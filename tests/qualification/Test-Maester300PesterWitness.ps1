@@ -108,8 +108,8 @@ if ($first.verdict -cne 'accepted' -or $first.structuredFailed -ne 1 -or
 }
 @($first,$noEngine,$stale,$discovery,$next) | Select-Object name,verdict,witnessExisting,structuredTests,structuredFailed,structuredErrors,pesterExit,attempts | ConvertTo-Json -Depth 4
 
-# Run the production engine helper and report gate together using two genuine
-# built-in controls, one policy assertion, and local responses for Graph reads.
+# Run the production engine helper and report gate together using genuine
+# built-in controls and family expansion, one policy assertion, and local responses for Graph reads.
 $module = Get-Module Maester
 & $module {
   function script:Test-MtConnection {
@@ -142,10 +142,20 @@ $module = Get-Module Maester
 
   function script:Invoke-MtGraphRequest {
     [CmdletBinding()]
-    param([string]$RelativeUri, [string]$ApiVersion)
+    param([string]$RelativeUri, [string]$ApiVersion, [string]$OutputType)
     switch -CaseSensitive ($RelativeUri) {
       'organization' { @{ id = '11111111-1111-4111-8111-111111111111'; displayName = 'Offline fixture' } }
       'subscribedSkus' { return }
+      'policies/deviceRegistrationPolicy' {
+        @{ azureADJoin = @{ allowedToJoin = @{ '@odata.type' = '#microsoft.graph.noDeviceRegistrationMembership' } } }
+      }
+      'directory/recommendations?$expand=impactedResources' {
+        @{ value = @(foreach ($id in 'one','two') {
+          @{ id = "fixture_$id"; displayName = "Fixture $id"; priority = 'medium'; status = 'completedBySystem'
+             recommendationType = $id; actionSteps = @(); insights = 'fixture' }
+        }) }
+      }
+      'security/identities/healthIssues' { @{ value = @() } }
       'policies/authorizationPolicy?$select=defaultUserRolePermissions' {
         @{ defaultUserRolePermissions = @{ allowedToCreateTenants = $false; allowedToCreateSecurityGroups = $false } }
       }
@@ -162,7 +172,6 @@ $profile = Get-Maester300CustomProfile -ProjectRoot $profileRoot
 $parameters = @{
   Path = $profile.TestsPath
   Config = @{ Metadata = @{ RunId = $runId } }
-  TestId = @('MT.1068', 'MT.1069', 'FIXTURE.1001')
   SkipPack = $true
   SkipGraphConnect = $true
   NonInteractive = $true
@@ -171,21 +180,48 @@ $parameters = @{
   SkipVersionCheck = $true
   OutputMode = 'Plain'
 }
-# This isolated fixture selects only two pinned native IDs and one Pester ID.
-$fixtureCatalog = @((Get-Maester300PinnedCatalog).Tests | Where-Object Id -CIn $parameters.TestId)
-if ($fixtureCatalog.Count -ne 2) { throw 'Unexpected fixture catalog membership.' }
+# Exercise the production defaults without naming IDs explicitly (which
+# would opt Preview and LongRunning back in). Only the offline fixture
+# restricts the catalog to these representative controls.
+$catalog = Get-Maester300PinnedCatalog
+$graphOnly = Get-Maester300ExcludedTestIdsForDisabledWorkloads -Catalog $catalog
+$graphIds = @($catalog.Tests | Where-Object { 'Graph' -cin $_.Service -and $_.Id -cnotin $graphOnly }).Id
+$dry = Invoke-Maester @parameters -ExcludeTestId $graphOnly -DryRun -PassThru -OutputFolder (Join-Path $Workspace 'graph-plan')
+$graph = @($dry.Tests | Where-Object Id -CIn $graphIds)
+$preview = @($graph | Where-Object ReasonCode -CEQ 'Preview')
+$long = @($graph | Where-Object ReasonCode -CEQ 'LongRunning')
+if ($graph.Count -ne 369 -or $preview.Count -ne 40 -or $long.Count -ne 16 -or
+    @($graph | Where-Object { $_.Id -cin 'MT.1024','MT.1059' -and $_.ReasonCode -ceq 'DryRun' }).Count -ne 2 -or
+    @($long | Where-Object Id -CIn 'MT.1033','MT.1034').Count -ne 2) {
+  throw 'Graph-only default selection changed.'
+}
+[pscustomobject]@{
+  name = 'GraphOnlyDryRun'
+  beforeDefaults = $graph.Count
+  preview = $preview.Count
+  longRunningAfterPreview = $long.Count
+  requiredBeforeExpansion = $graph.Count - $preview.Count - $long.Count
+  licenseSkipsStillBlocking = @($graph | Where-Object ReasonCode -CEQ 'LicenseNotFound').Count
+} | ConvertTo-Json
+$fixtureIds = @('MT.1068','MT.1069','MT.1070','MT.1024','MT.1059','MT.1033','DISA.V-267303')
+$fixtureCatalog = @($catalog.Tests | Where-Object Id -CIn $fixtureIds)
+if ($fixtureCatalog.Count -ne $fixtureIds.Count) { throw 'Unexpected fixture catalog membership.' }
+$parameters.ExcludeTestId = @($catalog.Tests.Id | Where-Object { $_ -cnotin $fixtureIds })
+$plan = $null
 $engineHash = $null
-$result = Invoke-Maester300WithEngineEvidence -VerifiedEngineSha256 ([ref]$engineHash) -Parameters $parameters -OutputDirectory $fullOutput -ExpectedPesterIds $profile.ExpectedPesterIds
+$result = Invoke-Maester300WithEngineEvidence -VerifiedNativePlan ([ref]$plan) -VerifiedEngineSha256 ([ref]$engineHash) -Parameters $parameters -OutputDirectory $fullOutput -ExpectedPesterIds $profile.ExpectedPesterIds
 $junit = Join-Path $fullOutput 'assessment-junit.xml'
 & $module {
   param($Result, $Path)
   Export-MtTestResultXml -MaesterResults $Result -Path $Path -Format JUnitXml -ErrorAction Stop
 } $result $junit
 $report = $null
-$evidence = Get-MaesterAssessmentEvidence -Catalog $fixtureCatalog -Output @($result) -RunId $runId -OutputDirectory $fullOutput -JunitPath $junit `
+$evidence = Get-MaesterAssessmentEvidence -NativePlan $plan -Catalog $fixtureCatalog -Output @($result) -RunId $runId -OutputDirectory $fullOutput -JunitPath $junit `
   -ExpectedTenantIds @('11111111-1111-4111-8111-111111111111') -VerifiedReportBytes ([ref]$report)
 if ($engineHash -ine (Get-FileHash -LiteralPath (Join-Path $fullOutput 'pester-engine.xml')).Hash -or
-    $evidence.Counts.PassedCount -ne 2 -or $evidence.Counts.FailedCount -ne 1 -or $report.Length -eq 0 -or
+    $plan.Controls['MT.1033'].Reason -cne 'LongRunning' -or $plan.Controls['DISA.V-267303'].Reason -cne 'Preview' -or
+    ($plan.Families['MT.1024'].Ids -join ',') -cne 'MT.1024.one,MT.1024.two' -or -not $plan.Families['MT.1059'].Empty -or
+    $evidence.Workloads.Graph.ExecutedCount -ne 5 -or $evidence.Counts.PassedCount -ne 5 -or $evidence.Counts.FailedCount -ne 1 -or $report.Length -eq 0 -or
     $global:OfflineTransportAttempts -ne 0) {
   throw "Unexpected offline report contract (transport attempts: $global:OfflineTransportAttempts)."
 }
@@ -195,10 +231,50 @@ if ($engineHash -ine (Get-FileHash -LiteralPath (Join-Path $fullOutput 'pester-e
   passed = $evidence.Counts.PassedCount
   failed = $evidence.Counts.FailedCount
   executedCore = $evidence.CoreCases
+  native = $evidence.Workloads.Graph
+  families = $plan.Families
+  omitted = @($plan.Controls['MT.1033'].Reason, $plan.Controls['DISA.V-267303'].Reason)
   executedPester = $profile.ExpectedPesterIds
   reportSha256 = $evidence.ReportSha256
   attempts = $global:OfflineTransportAttempts
 } | ConvertTo-Json -Depth 4
+
+# Keep the captured plan fixed. Rebalance counts so each negative must fail
+# specifically at membership verification, before report-byte reconciliation.
+foreach ($case in 'MissingControl','MissingInstance','Substitution','WrongParent','WrongInstance','FalseEmpty','WrongEmptyReason') {
+  $copy = $result.PSObject.Copy()
+  $copy.Tests = @($result.Tests | ForEach-Object { $_.PSObject.Copy() })
+  $child = $copy.Tests | Where-Object Id -CEQ 'MT.1024.two'
+  $expected = 'assessment.familyMembershipMismatch'
+  switch ($case) {
+    'MissingControl' {
+      $copy.Tests = @($copy.Tests | Where-Object Id -CNE 'MT.1070')
+      $copy.TotalCount--; $copy.PassedCount--
+      $expected = 'assessment.workloadNotExecuted:Graph'
+    }
+    'MissingInstance' {
+      $copy.Tests = @($copy.Tests | Where-Object Id -CNE 'MT.1024.two')
+      $copy.TotalCount--; $copy.PassedCount--
+      $expected = 'assessment.workloadNotExecuted:Graph'
+    }
+    'Substitution' { $child.Id = 'MT.1024.unplanned'; $child.InstanceId = $child.Id }
+    'WrongParent' { $child.ParentId = 'MT.1059' }
+    'WrongInstance' { $child.InstanceId = 'MT.1024.one' }
+    'FalseEmpty' {
+      $copy.Tests = @($copy.Tests | Where-Object Id -CNE 'MT.1024.one')
+      $child.Id = 'MT.1024'; $child.InstanceId = $null
+      $child.Result = 'Skipped'; $child.ReasonCode = 'NoInstances'
+      $copy.TotalCount--; $copy.PassedCount -= 2; $copy.SkippedCount++
+    }
+    'WrongEmptyReason' { ($copy.Tests | Where-Object Id -CEQ 'MT.1059').ReasonCode = 'TestSkipped' }
+  }
+  $reason = 'accepted'
+  try {
+    $null = Get-MaesterAssessmentEvidence -NativePlan $plan -Catalog $fixtureCatalog -Output @($copy) -RunId $runId -OutputDirectory $fullOutput -JunitPath $junit
+  } catch { $reason = $_.Exception.Message }
+  if ($reason -cne $expected) { throw "Unexpected $case verdict $reason" }
+  Write-Output "$case rejected ($reason)"
+}
 
 $wrongOutput = (New-Item -ItemType Directory -Path (Join-Path $Workspace 'wrong-membership')).FullName
 $reason = $null

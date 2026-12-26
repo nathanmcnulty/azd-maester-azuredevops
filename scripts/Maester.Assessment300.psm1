@@ -109,6 +109,18 @@ function Assert-RegularArtifactBytes {
   }
 }
 
+function Assert-Maester300FamilyRows {
+  param($Rows, [string]$Parent, [string[]]$ExpectedIds)
+  $expected = [Collections.Generic.HashSet[string]]::new($ExpectedIds, [StringComparer]::Ordinal)
+  if ($expected.Count -eq 0 -or $expected.Count -ne $ExpectedIds.Count) { throw 'assessment.familyExpansionInvalid' }
+  # A prefix can identify an unexpected extra row. It never proves membership.
+  foreach ($candidate in $Rows) {
+    if (($candidate.Id -ieq $Parent -or $candidate.Id.StartsWith("$Parent.", [StringComparison]::OrdinalIgnoreCase) -or
+        ($candidate.PSObject.Properties['ParentId'] -and $candidate.ParentId -ieq $Parent)) -and
+        -not $expected.Contains($candidate.Id)) { throw 'assessment.familyMembershipMismatch' }
+  }
+}
+
 function Get-MaesterAssessmentEvidence {
   [CmdletBinding()]
   param(
@@ -121,7 +133,8 @@ function Get-MaesterAssessmentEvidence {
     $Catalog = $null,
     [ref]$VerifiedReportBytes,
     [ref]$VerifiedJsonBytes,
-    [ref]$VerifiedJunitBytes
+    [ref]$VerifiedJunitBytes,
+    $NativePlan
   )
 
   $ErrorActionPreference = 'Stop'
@@ -307,6 +320,7 @@ function Get-MaesterAssessmentEvidence {
 
   # Require execution evidence for every enabled workload against the pinned catalog.
   $workloads = [ordered]@{}
+  if ($null -ne $NativePlan -and -not $equals.Equals($NativePlan.RunId, $RunId)) { throw 'assessment.nativePlanMismatch' }
   if (-not $EnabledWorkloads) { throw 'assessment.invalidWorkloads' }
   $catalogTests = @(Get-Maester300CatalogTests -Catalog $Catalog)
   # Never infer exclusions from returned rows, skip reasons or run metadata.
@@ -319,18 +333,73 @@ function Get-MaesterAssessmentEvidence {
       throw 'assessment.excludedControlExecuted'
     }
   }
+  foreach ($entry in $catalogTests) {
+    if ($entry.Id -cin $excluded -and $entry.PSObject.Properties['InstanceSource'] -and $entry.InstanceSource) {
+      Assert-Maester300FamilyRows -Rows $rowsById.Values -Parent $entry.Id -ExpectedIds @($entry.Id)
+    }
+  }
   foreach ($workload in $EnabledWorkloads) {
     $executedForWorkload = [Collections.Generic.HashSet[string]]::new($equals)
     foreach ($entry in $catalogTests) {
       if ($entry.Format -cne 'Native' -or $workload -cnotin $entry.Service -or $entry.Id -cin $excluded) { continue }
-      $row = $null
-      if (-not $rowsById.TryGetValue($entry.Id, [ref]$row) -or -not $equals.Equals($row.Id, $entry.Id) -or
-          -not $equals.Equals($row.Format, 'Native') -or $row.Result -cnotin 'Passed','Failed' -or
-          -not $row.PSObject.Properties['Source'] -or -not $equals.Equals($row.Source, $entry.Source) -or
-          -not $row.PSObject.Properties['ScriptBlockFile'] -or $row.ScriptBlockFile -isnot [string] -or
-          -not $equals.Equals($row.ScriptBlockFile.Replace('\', '/'), $entry.File.Replace('\', '/')) -or
-          -not $executedForWorkload.Add($row.Id)) {
-        throw "assessment.workloadNotExecuted:$workload"
+      $ids = @($entry.Id)
+      $empty = $false
+      $isFamily = $entry.PSObject.Properties['InstanceSource'] -and $entry.InstanceSource
+      if ($null -ne $NativePlan) {
+        $decision = $null
+        if (-not $NativePlan.Controls.TryGetValue($entry.Id, [ref]$decision) -or
+            ($isFamily -and [string]$decision.InstanceSource -cne [string]$entry.InstanceSource) -or
+            (-not $isFamily -and $decision.InstanceSource)) {
+          throw 'assessment.nativePlanMismatch'
+        }
+        # Only the pinned default omissions qualify. Exact ID selection can
+        # opt such a control back in. Never waive a skip or config omission.
+        if ($decision.Disposition -ceq 'NotRun' -and -not $decision.ExactlyNamed -and
+            (($decision.Reason -ceq 'Preview' -and $entry.Lifecycle -ceq 'Preview') -or
+             ($decision.Reason -ceq 'LongRunning' -and $entry.LongRunning -eq $true))) {
+          if ($isFamily) { Assert-Maester300FamilyRows -Rows $rowsById.Values -Parent $entry.Id -ExpectedIds $ids }
+          $omitted = $null
+          if ($rowsById.TryGetValue($entry.Id, [ref]$omitted) -and
+              ($omitted.Result -cne 'NotRun' -or $omitted.ReasonCode -cne $decision.Reason)) {
+            throw 'assessment.nativePlanMismatch'
+          }
+          continue
+        }
+        if ($decision.Disposition -cne 'Run') { throw "assessment.workloadNotExecuted:$workload" }
+      }
+      if ($isFamily) {
+        $family = $null
+        if ($null -eq $NativePlan -or -not $NativePlan.Families.TryGetValue($entry.Id, [ref]$family) -or
+            -not $family.Complete) { throw 'assessment.familyExpansionInvalid' }
+        $empty = $family.Empty
+        if (-not $empty) { $ids = $family.Ids }
+        Assert-Maester300FamilyRows -Rows $rowsById.Values -Parent $entry.Id -ExpectedIds $ids
+      }
+      foreach ($id in $ids) {
+        $row = $null
+        if (-not $rowsById.TryGetValue($id, [ref]$row) -or -not $equals.Equals($row.Id, $id) -or
+            -not $equals.Equals($row.Format, 'Native') -or
+            -not $row.PSObject.Properties['Source'] -or -not $equals.Equals($row.Source, $entry.Source) -or
+            -not $row.PSObject.Properties['ScriptBlockFile'] -or $row.ScriptBlockFile -isnot [string] -or
+            -not $equals.Equals($row.ScriptBlockFile.Replace('\', '/'), $entry.File.Replace('\', '/'))) {
+          throw "assessment.workloadNotExecuted:$workload"
+        }
+        if (-not $isFamily -and (($row.PSObject.Properties['ParentId'] -and $null -ne $row.ParentId) -or
+            ($row.PSObject.Properties['InstanceId'] -and $null -ne $row.InstanceId))) { throw 'assessment.familyMembershipMismatch' }
+        if ($isFamily) {
+          if (-not $row.PSObject.Properties['ParentId'] -or -not $equals.Equals($row.ParentId, $entry.Id) -or
+              -not $row.PSObject.Properties['InstanceId']) { throw 'assessment.familyMembershipMismatch' }
+          if ($empty) {
+            if ($null -ne $row.InstanceId -or $row.Result -cne 'Skipped' -or $row.ReasonCode -cne 'NoInstances') {
+              throw 'assessment.familyMembershipMismatch'
+            }
+            continue
+          }
+          if (-not $equals.Equals($row.InstanceId, $id)) { throw 'assessment.familyMembershipMismatch' }
+        }
+        if ($row.Result -cnotin 'Passed','Failed' -or -not $executedForWorkload.Add($row.Id)) {
+          throw "assessment.workloadNotExecuted:$workload"
+        }
       }
     }
     if ($executedForWorkload.Count -eq 0) { throw "assessment.workloadCatalogEmpty:$workload" }
@@ -665,7 +734,8 @@ function Invoke-Maester300WithEngineEvidence {
     [Parameter(Mandatory)][hashtable]$Parameters,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [string[]]$ExpectedPesterIds,
-    [ref]$VerifiedEngineSha256
+    [ref]$VerifiedEngineSha256,
+    [ref]$VerifiedNativePlan
   )
 
   $directory = Get-Item -LiteralPath $OutputDirectory -Force -ErrorAction Stop
@@ -680,7 +750,61 @@ function Invoke-Maester300WithEngineEvidence {
   $pester.TestResult.OutputPath = $witness
   $pester.Output.CIFormat = 'None'
 
-  $output = @(Maester\Invoke-Maester @Parameters -PesterConfiguration $pester -OutputFolder $OutputDirectory -OutputFolderFileName assessment -PassThru 2>&1)
+  if ($null -eq $VerifiedNativePlan) {
+    $output = @(Maester\Invoke-Maester @Parameters -PesterConfiguration $pester -OutputFolder $OutputDirectory -OutputFolderFileName assessment -PassThru 2>&1)
+  } else {
+    # The locked engine expands a family only at execution. Observe its plan and
+    # expansion in this invocation's local scope. Forward the original arguments
+    # unchanged, never replay discovery and never retain tenant objects.
+    $VerifiedNativePlan.Value = $null
+    $capture = @{
+      RunId = $Parameters.Config.Metadata.RunId
+      Controls = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+      Families = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    }
+    $module = Get-Module Maester
+    if (@($module).Count -ne 1 -or $module.Version -ne [version]'3.0.0') { throw 'assessment.v3.invalidModule' }
+    $output = @(& $module {
+      param($capture, $options, $config, $folder)
+      $invokePlan = (Get-Command Invoke-MtNativePlan -CommandType Function).ScriptBlock
+      $expandFamily = (Get-Command Expand-MtTestFamily -CommandType Function).ScriptBlock
+      function Invoke-MtNativePlan {
+        param($Plan, $RunConfig, $Selection, $Verbosity)
+        foreach ($item in $Plan) {
+          if ($item.Test.BuiltIn) {
+            $capture.Controls.Add($item.Test.Id, @{
+              Disposition = $item.Disposition
+              Reason = $item.ReasonCode
+              ExactlyNamed = $item.ExactlyNamed
+              InstanceSource = $item.Test.InstanceSource
+            })
+          }
+        }
+        & $invokePlan @PSBoundParameters
+      }
+      function Expand-MtTestFamily {
+        param($PlanRow, $Module, $RunConfig, $Selection)
+        $expanded = & $expandFamily @PSBoundParameters
+        if ($PlanRow.Test.BuiltIn) {
+          $parent = $PlanRow.Test.Id
+          $ids = [string[]]@(foreach ($instance in $expanded.Instances) { "$parent.$($instance.Id)" })
+          # An instance disabled by config, an error or a provider skip must
+          # never shrink membership, even if every remaining child passes.
+          $empty = $ids.Count -eq 0 -and $expanded.Rows.Count -eq 1 -and
+            $expanded.Rows[0].Id -ceq $parent -and $expanded.Rows[0].Result -ceq 'Skipped' -and
+            $expanded.Rows[0].ReasonCode -ceq 'NoInstances'
+          $capture.Families.Add($parent, @{
+            Ids = $ids
+            Empty = $empty
+            Complete = $empty -or ($ids.Count -gt 0 -and $expanded.Rows.Count -eq 0)
+          })
+        }
+        return $expanded
+      }
+      Invoke-Maester @options -PesterConfiguration $config -OutputFolder $folder -OutputFolderFileName assessment -PassThru
+    } $capture $Parameters $pester $OutputDirectory 2>&1)
+    if ($capture.Controls.Count -eq 0) { throw 'assessment.nativePlanMissing' }
+  }
   if (@($output | Where-Object { $_ -is [Management.Automation.ErrorRecord] }).Count -gt 0) {
     throw 'assessment.emittedError'
   }
@@ -705,6 +829,7 @@ function Invoke-Maester300WithEngineEvidence {
       throw 'assessment.unexpectedOutput'
     }
   }
+  if ($null -ne $VerifiedNativePlan) { $VerifiedNativePlan.Value = $capture }
   if ($null -ne $VerifiedEngineSha256) { $VerifiedEngineSha256.Value = $engineHash }
   return $output[0]
 }

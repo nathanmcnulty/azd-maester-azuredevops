@@ -275,6 +275,79 @@ Describe 'Maester 3.0.0 strict assessment evidence gate' {
       Should -Throw '*assessment.invalidRow*'
   }
 
+  It 'binds family rows to same-run expansion and pinned defaults for <Case>' -ForEach @(
+    @{ Case = 'complete'; Failure = '' }
+    @{ Case = 'missing child'; Failure = 'workloadNotExecuted' }
+    @{ Case = 'skipped child'; Failure = 'workloadNotExecuted' }
+    @{ Case = 'unexpected child'; Failure = 'familyMembershipMismatch' }
+    @{ Case = 'incomplete expansion'; Failure = 'familyExpansionInvalid' }
+    @{ Case = 'no expansion'; Failure = 'familyExpansionInvalid' }
+    @{ Case = 'stale plan'; Failure = 'nativePlanMismatch' }
+    @{ Case = 'empty'; Failure = '' }
+    @{ Case = 'provider skip'; Failure = 'familyMembershipMismatch' }
+    @{ Case = 'disabled by configuration'; Failure = 'workloadNotExecuted' }
+    @{ Case = 'exactly named preview'; Failure = 'workloadNotExecuted' }
+    @{ Case = 'wrong source'; Failure = 'workloadNotExecuted' }
+    @{ Case = 'wrong instance'; Failure = 'familyMembershipMismatch' }
+  ) {
+    $catalog = @($script:fixtureCatalog | Where-Object Id -in 'MT.1068','MT.1069') + @(
+      [pscustomobject]@{ Id = 'GROUP'; Source = 'Maester'; Format = 'Native'; File = 'group.ps1'; Service = @('Graph'); InstanceSource = 'Discover' }
+      [pscustomobject]@{ Id = 'NEXT'; Source = 'Maester'; Format = 'Native'; File = 'next.ps1'; Service = @('Graph'); Lifecycle = 'Preview' }
+    )
+    $plan = @{
+      RunId = $script:fixtureRunId
+      Controls = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+      Families = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    }
+    foreach ($id in 'MT.1068','MT.1069','GROUP') {
+      $plan.Controls[$id] = @{ Disposition = 'Run'; InstanceSource = $null }
+    }
+    $plan.Controls['GROUP'].InstanceSource = 'Discover'
+    $plan.Controls['NEXT'] = @{ Disposition = 'NotRun'; Reason = 'Preview'; ExactlyNamed = $false; InstanceSource = $null }
+    $plan.Families['GROUP'] = @{ Complete = $true; Empty = $false; Ids = @('GROUP.a','GROUP.b') }
+    $rows = @(New-NativeRow MT.1068 Passed; New-NativeRow MT.1069 Passed)
+    if ($Case -in 'empty','provider skip') {
+      $plan.Families['GROUP'] = @{ Complete = $true; Empty = $true; Ids = @() }
+      $parent = New-NativeRow GROUP Skipped 'group.ps1'
+      $parent | Add-Member NoteProperty ParentId 'GROUP'
+      $parent | Add-Member NoteProperty InstanceId $null
+      $parent.ReasonCode = if ($Case -eq 'empty') { 'NoInstances' } else { 'TestSkipped' }
+      $rows += $parent
+    } else {
+      $ids = @('GROUP.a','GROUP.b')
+      if ($Case -eq 'missing child') { $ids = @('GROUP.a') }
+      if ($Case -eq 'unexpected child') { $ids += 'GROUP.c' }
+      foreach ($id in $ids) {
+        $child = New-NativeRow $id Passed 'group.ps1'
+        $child | Add-Member NoteProperty ParentId 'GROUP'
+        $child | Add-Member NoteProperty InstanceId $id
+        $rows += $child
+      }
+    }
+    switch ($Case) {
+      'skipped child' { $child.Result = 'Skipped' }
+      'wrong source' { $child.Source = 'Custom' }
+      'wrong instance' { $child.InstanceId = 'GROUP.a' }
+      'incomplete expansion' { $plan.Families['GROUP'].Complete = $false }
+      'no expansion' { $plan.Families.Clear() }
+      'stale plan' { $plan.RunId = [guid]::NewGuid().ToString('D') }
+      'disabled by configuration' { $plan.Controls['NEXT'].Reason = 'DisabledByConfig' }
+      'exactly named preview' { $plan.Controls['NEXT'].ExactlyNamed = $true }
+    }
+    $result = New-Maester300Result -Tests $rows -OutputDirectory $script:workDir
+    Write-MatchingArtifacts -Result $result -OutputDirectory $script:workDir -JunitPath $script:junitPath
+    $parameters = @{
+      Output = @($result); RunId = $script:fixtureRunId; OutputDirectory = $script:workDir
+      JunitPath = $script:junitPath; Catalog = $catalog; NativePlan = $plan
+    }
+    if ($Failure) {
+      { Get-MaesterAssessmentEvidence @parameters } | Should -Throw "*assessment.$Failure*"
+    } else {
+      $expected = if ($Case -eq 'empty') { 2 } else { 4 }
+      (Get-MaesterAssessmentEvidence @parameters).Workloads.Graph.ExecutedCount | Should -Be $expected
+    }
+  }
+
   It 'rejects incomplete native membership when the second Azure control is <State>' -ForEach @(
     @{ State = 'Missing' }, @{ State = 'Skipped' }, @{ State = 'NotRun' }, @{ State = 'Investigate' }
   ) {

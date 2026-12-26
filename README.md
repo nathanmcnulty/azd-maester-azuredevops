@@ -103,11 +103,21 @@ custom test package](docs/approved-custom-tests.md) instead uses Maester 2.2
 with `enableCustomTests=true`, a reviewed `approvedCheckout`, and its
 `approvedManifest` SHA-256 digest.
 
-For each enabled workload, every native ID from the pinned 3.0 catalog must
-pass or fail with matching source and file. The plan excludes drift control
-`MT.1060` and controls that depend on disabled services, including shared
-controls. Missing, skipped, unrun or indeterminate required controls stop
-publication. A tenant prerequisite or license gap can therefore block a run.
+For each enabled workload the runner compares the pinned 3.0 catalog with
+the same run's native plan. It excludes drift control `MT.1060` and controls
+that depend on disabled services. Preview and long-running controls are
+omitted only when the engine applies the corresponding default exclusion.
+A license or prerequisite skip still blocks publication.
+
+For families such as `MT.1024` and `MT.1059` the runner captures the IDs from
+the engine's expansion before the individual checks run. Every expected
+instance must pass or fail with its exact ID, parent, instance ID, source
+and file. A zero-instance family requires both an empty engine expansion
+with a single `Skipped/NoInstances` parent and that same parent outcome in
+the report. It contributes no executed controls. Other skips, missing or
+unexpected instances and partial expansions block publication. This checks
+the engine's enumeration, which cannot prove the upstream service returned
+every item.
 
 The runner stages only `assessment.html`, `assessment.json`, the merged
 `assessment-junit.xml`, raw `pester-engine.xml`, `latest.html` and the

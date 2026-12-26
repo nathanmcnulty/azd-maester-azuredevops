@@ -1231,6 +1231,7 @@ try {
         if ($includeTeamsBool) { $enabledWorkloads += 'Teams' }
         if ($includeAzureBool) { $enabledWorkloads += 'Azure' }
         $catalog300 = Get-Maester300PinnedCatalog
+        $nativePlan = $null
         $engineSha256 = $null
         $assessment300Parameters = @{
           Path = $customProfile.TestsPath
@@ -1246,7 +1247,7 @@ try {
           WarningAction = 'SilentlyContinue'
         }
         $assessmentOutput = @(Invoke-Maester300WithEngineEvidence -Parameters $assessment300Parameters -OutputDirectory $outputFolder `
-          -ExpectedPesterIds $customProfile.ExpectedPesterIds -VerifiedEngineSha256 ([ref]$engineSha256))
+          -ExpectedPesterIds $customProfile.ExpectedPesterIds -VerifiedEngineSha256 ([ref]$engineSha256) -VerifiedNativePlan ([ref]$nativePlan))
       }
       else {
         $assessmentOutput = @(Invoke-Maester @maesterInvokeParameters -PassThru -ErrorVariable assessmentInvocationErrors 2>&1)
@@ -1291,7 +1292,7 @@ try {
       Export-MtTestResultXml -MaesterResults $Result -Path $Path -Format JUnitXml -ErrorAction Stop
     } $assessmentOutput[0] $resultsXmlPath
     $verifiedReport = $null
-    $evidence = Get-MaesterAssessmentEvidence -Catalog $catalog300 -Output $assessmentOutput -RunId $runId -OutputDirectory $outputFolder `
+    $evidence = Get-MaesterAssessmentEvidence -NativePlan $nativePlan -Catalog $catalog300 -Output $assessmentOutput -RunId $runId -OutputDirectory $outputFolder `
       -JunitPath $resultsXmlPath -ExpectedTenantIds @($TenantId) -EnabledWorkloads $enabledWorkloads -VerifiedReportBytes ([ref]$verifiedReport)
     $failureCount = $evidence.Counts.FailedCount
     $reportFiles = @{
