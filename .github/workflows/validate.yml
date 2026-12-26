@@ -27,7 +27,7 @@ jobs:
           if ($PSVersionTable.PSVersion -lt [version]'7.6') {
             throw 'Repository validation requires PowerShell 7.6 or newer.'
           }
-          Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force
+          Install-Module Pester -RequiredVersion 6.3.0 -Scope CurrentUser -Force
           $runtimeLock = Get-Content ./runtime-packages.lock.json -Raw | ConvertFrom-Json
           $testPackages = @($runtimeLock.packages | Where-Object name -eq 'Microsoft.Graph.Authentication')
           if ($testPackages.Count -ne 1) { throw 'Exactly one locked Graph authentication package is required for setup-session tests.' }

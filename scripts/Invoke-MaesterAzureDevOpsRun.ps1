@@ -696,6 +696,7 @@ function Get-VerifiedMaesterFindingCount {
   finally { $reader.Dispose() }
 
   $result = $xml.DocumentElement
+  Assert-MaesterPesterSuiteHealth -Result $result
   if ($result.LocalName -notin 'test-results', 'testsuites' -or
       $result.GetAttribute('errors') -cne '0' -or
       $result.GetAttribute('failures') -cne [string]$assertionCount) {
@@ -819,7 +820,21 @@ $versions = @{}
 foreach ($package in $lock.packages) { $versions[[string]$package.name] = [string]$package.version }
 $tempRoot = if ([string]::IsNullOrWhiteSpace($env:AGENT_TEMPDIRECTORY)) { [IO.Path]::GetTempPath() } else { $env:AGENT_TEMPDIRECTORY }
 $moduleRoot = Join-Path $tempRoot "maester-modules-$([guid]::NewGuid().ToString('N'))"
-& (Join-Path $PSScriptRoot 'Install-LockedModules.ps1') -LockPath $lockPath -DestinationRoot $moduleRoot
+$useLegacyMaester = $EnableApprovedDrift -or $EnableCustomTests
+if ($useLegacyMaester) {
+  $legacyPin = $lock.packages | Where-Object name -CEQ 'Maester'
+  $legacyPin.version = '2.2.0'
+  $legacyPin.sha256 = '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C'
+  $versions.Maester = $legacyPin.version
+  $lockPath = Join-Path $tempRoot "maester-$([guid]::NewGuid().ToString('N')).lock.json"
+  try {
+    $lock | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $lockPath
+    & (Join-Path $PSScriptRoot 'Install-LockedModules.ps1') -LockPath $lockPath -DestinationRoot $moduleRoot
+  } finally { Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue }
+}
+else {
+  & (Join-Path $PSScriptRoot 'Install-LockedModules.ps1') -LockPath $lockPath -DestinationRoot $moduleRoot
+}
 $env:PSModulePath = "$moduleRoot$([IO.Path]::PathSeparator)$env:PSModulePath"
 
 $requiredModules = @('PackageManagement', 'PowerShellGet', 'Az.Accounts', 'Az.Storage', 'Microsoft.Graph.Authentication', 'Pester', 'Maester')
@@ -1068,6 +1083,16 @@ try {
     }
   }
 
+  if (-not $useLegacyMaester) {
+    $nativeOutput = (New-Item -ItemType Directory -Path (Join-Path $outputFolder 'native')).FullName
+    $resultsXmlPath = Join-Path $outputFolder 'test-results.xml'
+    $hostedAssessment = Invoke-MaesterHostedAssessment -OutputDirectory $nativeOutput -JUnitPath $resultsXmlPath `
+      -IncludeAdditionalGraphChecks:($env:MAESTER_ENABLE_ADDITIONAL_GRAPH_CHECKS -ieq 'true')
+    $latestHtmlPath = Join-Path $outputFolder 'latest.html'
+    Copy-Item -LiteralPath $hostedAssessment.ReportPath -Destination $latestHtmlPath -ErrorAction Stop
+    $failureCount = $hostedAssessment.Evidence.Counts.FailedCount
+  }
+  else {
   $maesterModule = (Get-Command Invoke-Maester -ErrorAction Stop).Module
   $expectedMaesterRoot = Join-Path $moduleRoot 'Maester/2.2.0'
   $pathComparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
@@ -1238,6 +1263,8 @@ try {
     Copy-Item -LiteralPath $generatedHtml.FullName -Destination $latestHtmlPath -ErrorAction Stop
 
     Write-Host "Selected Maester HTML report: $($generatedHtml.Name)"
+  }
+
   }
 
   $timestamp = (Get-Date).ToString('yyyyMMdd-HHmmss')

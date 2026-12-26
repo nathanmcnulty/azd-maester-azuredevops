@@ -24,6 +24,11 @@ param(
 
   [string]$ApprovedPlanHash,
 
+  [string]$FunctionContractId,
+  [string]$FunctionResourceId,
+  [string]$FunctionOwnershipId,
+  [string]$FunctionReviewSha256,
+
   [ValidateSet('ManagedIdentity', 'FederatedApplication')]
   [string]$TargetType = 'ManagedIdentity',
 
@@ -37,7 +42,13 @@ param(
   $OwnershipSession,
 
   [ValidateSet('2.2.0', '2.3.0')]
-  [string]$MaesterVersion = '2.3.0'
+  [string]$MaesterVersion = '2.3.0',
+
+  [ValidateSet('Common','FunctionReview','FunctionApply')]
+  [string]$PlannerMode = 'Common',
+  [string]$AutomationFirstGenerationId,
+  [string]$AutomationReceiptSha256,
+  [string]$AutomationResourceId
 )
 
 $TargetType = if ($TargetType -ieq 'FederatedApplication') { 'FederatedApplication' } else { 'ManagedIdentity' }
@@ -48,6 +59,35 @@ if ($MaesterVersion -ceq '2.2.0') {
   $PermissionProfile = Resolve-Maester22PermissionProfile $requestedProfile
 } elseif ($PermissionProfile -notin @('Minimal', 'Full', 'Extended')) {
   throw 'Unsupported Maester permission profile. Choose Minimal, Full, or Extended.'
+}
+$functionMode = $PlannerMode -cin 'FunctionReview','FunctionApply'
+$automationMode = @($PSBoundParameters.Keys | Where-Object { $_ -like 'Automation*' }).Count -gt 0
+if ($automationMode -and ($functionMode -or $TargetType -cne 'ManagedIdentity' -or $MaesterVersion -cne '2.2.0' -or
+    $PSBoundParameters.ContainsKey('AppRoleValues') -or $IncludeMailSend -or $IncludeReportSettingsWrite -or
+    $AutomationFirstGenerationId -cnotmatch '\A[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}\z' -or
+    $AutomationFirstGenerationId -ceq [guid]::Empty.ToString() -or $AutomationReceiptSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
+    $AutomationResourceId -cnotmatch '\A/subscriptions/[a-f0-9-]{36}/resourceGroups/[A-Za-z0-9_().-]+/providers/Microsoft.Automation/automationAccounts/[A-Za-z0-9_-]+\z' -or
+    ($Apply -and $null -eq $OwnershipSession))) {
+  throw 'Invalid Automation first-install plan or missing setup session.'
+}
+$hasFunctionParameters = @($PSBoundParameters.Keys | Where-Object { $_ -like 'Function*' }).Count -gt 0
+if ($PlannerMode -cnotin 'Common','FunctionReview','FunctionApply' -or $functionMode -ne $hasFunctionParameters -or
+    ($Apply -and $PlannerMode -ceq 'FunctionReview')) {
+  throw 'Explicit matching Function planner mode is required.'
+}
+if ($functionMode) {
+  $owner = [guid]::Empty
+  $subscription = [guid]::Empty
+  if ($MaesterVersion -cne '2.2.0' -or $TargetType -cne 'ManagedIdentity' -or $IncludeReportSettingsWrite -or
+      -not $PSBoundParameters.ContainsKey('PermissionProfile') -or -not $PSBoundParameters.ContainsKey('AppRoleValues') -or
+      -not $AppRoleValues.Count -or $FunctionResourceId -cnotmatch '\A/subscriptions/[a-f0-9-]{36}/resourceGroups/[\w().-]+/providers/Microsoft.Web/sites/[A-Za-z0-9-]+\z' -or
+      -not [guid]::TryParseExact($FunctionResourceId.Split('/')[2],'D',[ref]$subscription) -or $subscription -eq [guid]::Empty -or
+      -not [guid]::TryParseExact($FunctionOwnershipId,'D',[ref]$owner) -or $owner -eq [guid]::Empty -or
+      $FunctionReviewSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or ($Apply -and $null -eq $OwnershipSession)) {
+    throw 'Invalid Function contract, target, approval or journal.'
+  }
+  $functionContract = Get-MaesterFunction22Contract -PermissionProfile $PermissionProfile -IncludeMailSend $IncludeMailSend
+  if ($FunctionContractId -cne $functionContract.id) { throw 'Unsupported Function contract identity.' }
 }
 $manifestPath = Join-Path $PSScriptRoot 'Maester-GraphPermissions.json'
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -AsHashtable
@@ -67,6 +107,11 @@ if ($MaesterVersion -ceq '2.2.0') {
   $allowedRoles = @($manifest.profiles[$PermissionProfile])
   if ($IncludeMailSend) { $allowedRoles += @($manifest.optionalCapabilities.MailSend) }
   if ($IncludeReportSettingsWrite) { $allowedRoles += @($manifest.optionalCapabilities.ReportSettingsWrite) }
+}
+if ($functionMode) {
+  # This is a distinct operation contract. Never union it with a general profile.
+  $allowedRoles = @($functionContract.roles.Keys)
+  if ($AppRoleValues.Count -ne @($AppRoleValues | Sort-Object -Unique).Count) { throw 'Duplicate Function role.' }
 }
 foreach ($roleValue in $AppRoleValues) {
   if ($MaesterVersion -ceq '2.2.0' -and [Array]::IndexOf($allowedRoles, $roleValue) -lt 0) {
@@ -259,7 +304,10 @@ $PrincipalObjectId = $principalGuid.ToString()
 Import-Module (Join-Path $PSScriptRoot 'Maester-SetupHelpers.psm1')
 # A caller can initialize a broader, explicitly selected setup union once. This
 # standalone command also reuses only an already authorized matching session.
-if (-not (Test-MaesterGraphSession -TenantId $TenantId)) {
+if ($functionMode) {
+  Assert-MaesterFunctionSession -TenantId $TenantId -PlannerMode $PlannerMode
+  $setupClient = Get-MaesterGraphSetupClientId -TenantId $TenantId
+} elseif (-not (Test-MaesterGraphSession -TenantId $TenantId -CommonPlanner)) {
   Assert-GraphAccess -TenantId $TenantId -Scopes (Get-MaesterSetupScopes)
 }
 # Reuse the caller's consent module so nested planning preserves its approval commands.
@@ -269,6 +317,20 @@ if ($TargetType -ceq 'FederatedApplication') { $principalSelect += ',appOwnerOrg
 $principal = Invoke-GraphRestRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/${PrincipalObjectId}?`$select=$principalSelect" -TenantId $TenantId -PreserveDateStrings:($TargetType -ceq 'FederatedApplication')
 Assert-MaesterGraphStringProperties -Object $principal -Properties @('id', 'appId', 'servicePrincipalType')
 $targetProvenance = [ordered]@{ targetType = $TargetType; applicationId = $principal.appId }
+if ($automationMode) {
+  $targetProvenance.automationFirstGenerationId = $AutomationFirstGenerationId
+  $targetProvenance.automationReceiptSha256 = $AutomationReceiptSha256
+  $targetProvenance.automationResourceId = $AutomationResourceId
+}
+if ($functionMode) {
+  if ($principal.appId -ieq $setupClient -or $PrincipalObjectId -ieq $setupClient) { throw 'Setup and Function identities must be distinct.' }
+  $targetProvenance.plannerMode = 'Function'
+  $targetProvenance.functionContract = $functionContract
+  $targetProvenance.functionResourceId = $FunctionResourceId
+  $targetProvenance.ownershipId = $FunctionOwnershipId
+  $targetProvenance.setupClientId = $setupClient
+  $targetProvenance.reviewSha256 = $FunctionReviewSha256
+}
 if ($TargetType -ceq 'ManagedIdentity') {
   if ([string]$principal.id -ine $PrincipalObjectId -or [string]$principal.servicePrincipalType -cne 'ManagedIdentity') {
     throw 'Assessment application roles may only target the explicitly selected managed identity, never the setup client.'
@@ -331,7 +393,12 @@ $requestedRoles = @(
     if ($match.Count -ne 1) {
       throw "Exactly one enabled application role '$appRoleValue' must exist on Microsoft Graph."
     }
-    if (-not $manifest.applicationRoles.ContainsKey($appRoleValue) -or
+    if ($functionMode) {
+      if ($match[0].value -cne $appRoleValue -or $match[0].id -isnot [string] -or
+          $match[0].id -ine $functionContract.roles[$appRoleValue] -or
+          $match[0].isEnabled -isnot [bool] -or $match[0].allowedMemberTypes -isnot [array] -or
+          'Application' -cnotin $match[0].allowedMemberTypes) { throw 'Function application role identifier mismatch.' }
+    } elseif (-not $manifest.applicationRoles.ContainsKey($appRoleValue) -or
         [string]$match[0].id -ine [string]$manifest.applicationRoles[$appRoleValue].applicationRoleId) {
       throw "Application role '$appRoleValue' does not match the reviewed manifest identifier."
     }
@@ -344,6 +411,16 @@ $missingRoles = @($requestedRoles | Where-Object {
     $_.principalId -eq $PrincipalObjectId -and $_.resourceId -eq $resourceServicePrincipal.id -and $_.appRoleId -eq $roleId
   }).Count
 })
+if ($functionMode) {
+  $delta = @(foreach ($entry in $functionContract.roles.GetEnumerator()) {
+    if (-not @($existingAssignmentList | Where-Object {
+      $_.principalId -ieq $PrincipalObjectId -and $_.resourceId -ieq $resourceServicePrincipal.id -and $_.appRoleId -ieq $entry.Value
+    }).Count) { $entry.Key }
+  })
+  if ($delta.Count -ne $AppRoleValues.Count -or @($delta | Where-Object { $_ -cnotin $AppRoleValues }).Count) {
+    throw 'Function delta requires exact assigned roles and every missing operation. Review existing alternatives separately.'
+  }
+}
 # A narrower desired profile does not revoke previously granted capabilities.
 # Show their effective permission surface, including optional writes, during review.
 $existingGraphRoles = @(
@@ -382,7 +459,20 @@ Assert-MaesterConsentPlanApproval -Plan $plan -ApprovedPlanHash $ApprovedPlanHas
 
 if ($null -ne $OwnershipSession) {
   Import-Module (Join-Path $PSScriptRoot 'Maester-OwnershipJournal.psm1') -ErrorAction Stop
-  $journal = Get-MaesterOwnershipJournal -Session $OwnershipSession
+  $guard = @{}
+  if ($functionMode) { $guard.ExpectedFunctionOwnershipId = $plan.details.targetProvenance.ownershipId }
+  $journal = Get-MaesterOwnershipJournal -Session $OwnershipSession @guard
+  if ($automationMode -ne $journal.binding.Contains('automationFirstGenerationId') -or
+      ($automationMode -and ($journal.records.Count -or $journal.binding.automationGrantPlanHash -cne $plan.planHash -or
+        $journal.binding.automationFirstGenerationId -cne $AutomationFirstGenerationId -or
+        $journal.binding.automationReceiptSha256 -cne $AutomationReceiptSha256 -or
+        ![string]::Equals($journal.binding.runtimeResourceId,$AutomationResourceId,[StringComparison]::OrdinalIgnoreCase)))) {
+    throw 'Automation approval requires its matching unused first-generation journal.'
+  }
+  if (-not $functionMode -and $journal.binding.Contains('functionFirstGenerationId')) {
+    throw 'A first-generation Function journal cannot authorize a common grant.'
+  }
+  if ($functionMode -and $journal.records.Count) { throw 'Function setup requires an unused journal.' }
   if ($journal.binding.tenantId -ine $TenantId -or
       $journal.binding.setupClientId -ine (Get-MaesterGraphSetupClientId -TenantId $TenantId)) {
     throw 'The ownership journal does not match this Graph grant target.'
@@ -391,6 +481,11 @@ if ($null -ne $OwnershipSession) {
     throw 'The ownership journal contains unresolved operations. Resolve them before granting more access.'
   }
   $binding = $journal.binding
+  if ($functionMode -and ($binding.solutionName -cne 'function-app' -or
+      $binding.runtimeResourceId -ine $FunctionResourceId -or
+      -not $FunctionResourceId.StartsWith("$($binding.resourceGroupId)/providers/Microsoft.Web/sites/", [StringComparison]::OrdinalIgnoreCase))) {
+    throw 'Function journal must match the exact runtime resource.'
+  }
   $hasExplicitBinding = $binding.Contains('runtimePrincipalId')
   $boundPrincipalMatches = $hasExplicitBinding -and $binding.runtimePrincipalId -ieq $PrincipalObjectId
   if ($TargetType -ceq 'FederatedApplication') {
@@ -455,13 +550,25 @@ foreach ($role in $requestedRoles) {
     appRoleId   = $role.id
   } | ConvertTo-Json
 
-  $ownershipOperation = $null
-  if ($null -ne $OwnershipSession) {
-    $expected = @{ principalId = $PrincipalObjectId.ToLowerInvariant(); resourceId = ([string]$resourceServicePrincipal.id).ToLowerInvariant(); appRoleId = ([string]$role.id).ToLowerInvariant() }
-    $ownershipOperation = Start-MaesterOwnedOperation -Session $OwnershipSession -Key "graph-role:$($expected.principalId):$($expected.resourceId):$($expected.appRoleId)" `
-      -Kind GraphAppRoleAssignment -Ownership Created -PlanHash $plan.planHash -Expected $expected
+  if ($functionMode -or $automationMode) {
+    $assignment = @{
+      PlannerMode=$PlannerMode; Plan=$plan; ApprovedPlanHash=$ApprovedPlanHash; Session=$OwnershipSession
+      ResourceId=$resourceServicePrincipal.id; RoleName=$role.value; RoleId=$role.id
+    }
+    $transport = if ($automationMode) { @{AutomationAssignment=$assignment} } else { @{FunctionAssignment=$assignment} }
+    $result = Invoke-GraphRestRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalObjectId/appRoleAssignments" -TenantId $TenantId @transport
+    $response = $result.Response
+    $ownershipOperation = $result.Operation
+    $expected = $ownershipOperation.expected
+  } else {
+    $ownershipOperation = $null
+    if ($null -ne $OwnershipSession) {
+      $expected = @{ principalId = $PrincipalObjectId.ToLowerInvariant(); resourceId = ([string]$resourceServicePrincipal.id).ToLowerInvariant(); appRoleId = ([string]$role.id).ToLowerInvariant() }
+      $ownershipOperation = Start-MaesterOwnedOperation -Session $OwnershipSession -Key "graph-role:$($expected.principalId):$($expected.resourceId):$($expected.appRoleId)" `
+        -Kind GraphAppRoleAssignment -Ownership Created -PlanHash $plan.planHash -Expected $expected
+    }
+    $response = Invoke-GraphRestRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalObjectId/appRoleAssignments" -Body $body -ContentType 'application/json' -TenantId $TenantId
   }
-  $response = Invoke-GraphRestRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalObjectId/appRoleAssignments" -Body $body -ContentType 'application/json' -TenantId $TenantId
   if ($null -ne $OwnershipSession) {
     # A missing/malformed response remains pending; never discover an ID by name
     # or automatically repeat the POST after an uncertain outcome.
@@ -479,6 +586,7 @@ foreach ($role in $requestedRoles) {
     }
     $null = Complete-MaesterOwnedOperation -Session $OwnershipSession -OperationId $ownershipOperation.operationId -ExactIds $exactIds
   }
+  if ($automationMode) { $null = Get-MaesterOwnershipJournal -Session $OwnershipSession }
   $createdAssignment = $true
 }
 

@@ -5,14 +5,14 @@ and pipeline execution. Run the same suite as
 GitHub validation from the repository root:
 
 ```powershell
-Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force
-Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.41.0 -Scope CurrentUser -Force
+Install-Module Pester -RequiredVersion 6.3.0 -Scope CurrentUser -Force
+Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.42.0 -Scope CurrentUser -Force
 ./scripts/Test-Repository.ps1
 ```
 
-The runner imports exactly Pester 6.2.0, reports both selected versions, and
+The runner imports exactly Pester 6.3.0, reports both selected versions, and
 writes results to `test-results/repository.xml`. Setup-session tests load
-Microsoft Graph Authentication 2.41.0 and simulate authentication and requests.
+Microsoft Graph Authentication 2.42.0 and simulate authentication and requests.
 CI installs the SDK through the hash-verified runtime lock installer. The
 deployed assessment uses the runtime package lock. Live pipeline execution,
 consent, and deployment verification have separate acceptance gates.

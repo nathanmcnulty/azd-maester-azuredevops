@@ -12,10 +12,10 @@ $work = [IO.Directory]::CreateTempSubdirectory('ado-locked-reads-').FullName
 try {
   $pins = @{
     'Maester.2.2.0' = '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C'
-    'Pester.6.2.0' = 'E6AC7418D4F12500269AACA58AE56CF1CAAFBBF1AFA2CEC334E289D1CF50A239'
-    'Microsoft.Graph.Authentication.2.41.0' = '42E8B7A8BBA6AFD1910510D8108C1871EE5D12C5A4818CC4C36CA406369A7AFD'
+    'Pester.6.3.0' = 'CB60972ACE947C6F4CA37B4D32FEF91B49BFC317BC3A66FDDF74D4193FC2A3A2'
+    'Microsoft.Graph.Authentication.2.42.0' = '25B730D422C9FD41E10543ED524794A16A501AD47D300DFBB8EA861C30F3B802'
   }
-  foreach ($package in 'Pester.6.2.0','Microsoft.Graph.Authentication.2.41.0','Maester.2.2.0') {
+  foreach ($package in 'Pester.6.3.0','Microsoft.Graph.Authentication.2.42.0','Maester.2.2.0') {
     $archive = Join-Path $PackageDirectory "$package.nupkg"
     if ((Get-FileHash $archive).Hash -cne $pins[$package]) { throw "Invalid package digest for $package" }
     $destination = Join-Path $work $package

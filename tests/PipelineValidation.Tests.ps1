@@ -145,6 +145,18 @@ Describe 'Maester assessment outcome boundary' {
     Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath $path | Should -Be 0
   }
 
+  It 'rejects a raw NUnit discovery failure despite a clean Maester result and counters' {
+    Set-Content -LiteralPath $path -Value @'
+<test-results failures="0" errors="0">
+  <test-suite name="Incomplete.Tests.ps1" result="Error">
+    <failure><message>Synthetic discovery error</message></failure>
+  </test-suite>
+</test-results>
+'@
+    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath $path } |
+      Should -Throw '*discovery or suite execution error*'
+  }
+
   It 'treats authenticated policy assertions according to FailOnTestFailures=<Fail>' -ForEach @(
     @{ Fail = $false }
     @{ Fail = $true }
@@ -285,9 +297,10 @@ Describe 'Maester assessment outcome boundary' {
     Get-Content -LiteralPath (Join-Path $output 'assessment.html') | Should -BeExactly 'previous report'
   }
 
-  It 'keeps task failures fatal and publishes only the exact current NUnit path' {
+  It 'keeps task failures fatal and publishes only the exact current JUnit path' {
     $template = Get-Content (Join-Path $PSScriptRoot '../pipelines/template-maester.yml') -Raw
     $template | Should -Not -Match 'powerShellIgnoreLASTEXITCODE|continueOnError'
+    $template | Should -Match 'testResultsFormat: JUnit'
     $template | Should -Match "testResultsFiles: 'test-results\.xml'"
     $template | Should -Match 'failTaskOnMissingResultsFile: true'
     $template | Should -Match 'failTaskOnFailureToPublishResults: true'

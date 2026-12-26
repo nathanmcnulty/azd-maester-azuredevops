@@ -1,15 +1,14 @@
 # Reviewed setup and federation consent
 
-Maester 2.2.0 is pinned by package version and SHA-256. Shared hooks 4.4.5 are
+The runtime uses Maester 3.0.0. The existing 2.2.0 permission profile contract remains the basis of consent. Shared hooks 4.5.2 are
 vendored at the exact source revision in [the component lockfile](../azd-components.lock.json).
-The separate delegated-session coordinator 1.1.0 remains pinned to reviewed
-[Reference #134](https://github.com/nathanmcnulty/azd-reference/pull/134), revision
-`552ade2f0267e6872bd681f9a1d8a67ac72d055b`. Both components have per-file lock hashes. The wizard preserves **Extended (19 read roles)** or **Minimal (8)** in the selected azd environment. Blank selects Extended. Selecting a profile does not grant permissions. Neither Extended nor
+The separate delegated-session coordinator 1.2.0 is pinned to Reference revision
+`7a9acb61881b9be057f17e8c39d97ca9f68c0679`. Both components have per-file lock hashes. The wizard preserves **Extended (19 read roles)** or **Minimal (8)** in the selected azd environment. Blank selects Extended. Selecting a profile does not grant permissions. Neither Extended nor
 Minimal promises complete app-only, license, workload or test coverage.
 
 `INCLUDE_MAIL_SEND` and `INCLUDE_REPORT_SETTINGS_WRITE` are independent,
 default-off capabilities. A mail recipient alone grants and sends nothing.
-Existing grants are retained, even after selecting a smaller profile. The locked 2.2 runner keeps its existing report and mail behavior. A grant does not add a delivery step.
+Existing grants are retained, even after selecting a smaller profile. A grant does not add a delivery step.
 
 ## Administrator prerequisite: setup public client
 
@@ -21,7 +20,7 @@ public-client redirect exactly as `http://localhost`, as required by canonical
 setup-client verification. Require assignment on the enterprise application and
 assign only designated setup administrators or groups. Do not enable additional
 authentication flows to work around a failed normal browser or broker login.
-Follow the [pinned canonical administrator bootstrap instructions](https://github.com/nathanmcnulty/azd-reference/blob/552ade2f0267e6872bd681f9a1d8a67ac72d055b/docs/maester-consent-flow.md#one-time-authorized-administrator-bootstrap).
+Follow the [pinned canonical administrator bootstrap instructions](https://github.com/nathanmcnulty/azd-reference/blob/7a9acb61881b9be057f17e8c39d97ca9f68c0679/docs/maester-consent-flow.md#one-time-authorized-administrator-bootstrap).
 Setup never creates its own privileged setup client or consents itself, and
 rejects built-in shared clients and runtime/setup identity reuse. The runtime app
 is a separate federated Application service principal.
@@ -61,7 +60,7 @@ setup scopes are never assigned to the runtime application.
 
 ## Interactive teardown
 
-Run `azd down` in an interactive terminal and omit `--no-prompt`. When external cleanup records remain, hooks 4.4.5 refuses the interactive path in CI, with `AZD_NON_INTERACTIVE=true`, or when stdin is redirected, before removing owned locks or Azure resources. The guard checks actual prompt availability; it does not promise that `--no-prompt` is exposed to shell hooks as an environment signal. `-PlanOnly` remains a read-only preview. If Azure is removed before external cleanup is declined or blocked, receipts remain. Recover in an interactive terminal with the original anchors: `./scripts/Run-AzdPostDown.ps1 -EnvironmentName <original-environment> -TenantId <original-tenant> -SubscriptionId <original-subscription> -InteractiveConsent`. This can select a fresh normal-browser login if needed, then separately asks approval for the fresh cleanup plan. Deliberate noninteractive cleanup remains supported with an already verified Graph `Process` context in that same PowerShell process and a fresh exact `-ApprovedPlanHash`; the parent shell's context is not transferred and the reviewed scope union is unchanged.
+Run `azd down` in an interactive terminal and omit `--no-prompt`. When external cleanup records remain, hooks 4.5.2 refuses the interactive path in CI, with `AZD_NON_INTERACTIVE=true`, or when stdin is redirected, before removing owned locks or Azure resources. The guard checks actual prompt availability; it does not promise that `--no-prompt` is exposed to shell hooks as an environment signal. `-PlanOnly` remains a read-only preview. If Azure is removed before external cleanup is declined or blocked, receipts remain. Recover in an interactive terminal with the original anchors: `./scripts/Run-AzdPostDown.ps1 -EnvironmentName <original-environment> -TenantId <original-tenant> -SubscriptionId <original-subscription> -InteractiveConsent`. This can select a fresh normal-browser login if needed, then separately asks approval for the fresh cleanup plan. Deliberate noninteractive cleanup remains supported with an already verified Graph `Process` context in that same PowerShell process and a fresh exact `-ApprovedPlanHash`; the parent shell's context is not transferred and the reviewed scope union is unchanged.
 
 ## Phase 1: bootstrap exact runtime identities
 

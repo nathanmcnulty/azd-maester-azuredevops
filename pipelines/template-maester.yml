@@ -1,4 +1,8 @@
 parameters:
+- name: enableAdditionalGraphChecks
+  displayName: Include additional access review and Intune policy checks
+  type: boolean
+  default: false
 - name: enableCustomTests
   displayName: Run an approved custom test package
   type: boolean
@@ -73,8 +77,9 @@ jobs:
 
   - task: AzureCLI@2
     displayName: Run Maester
-    ${{ if eq(parameters.enableCustomTests, true) }}:
-      env:
+    env:
+      MAESTER_ENABLE_ADDITIONAL_GRAPH_CHECKS: ${{ parameters.enableAdditionalGraphChecks }}
+      ${{ if eq(parameters.enableCustomTests, true) }}:
         MAESTER_APPROVED_CHECKOUT: ${{ parameters.approvedCheckout }}
         MAESTER_APPROVED_MANIFEST: ${{ parameters.approvedManifest }}
         MAESTER_APPROVED_ARCHIVE_ID: '__STORAGE_ACCOUNT_RESOURCE_ID__'
@@ -106,10 +111,10 @@ jobs:
       condition: and(always(), eq(variables['MaesterDiagnosticOutputReady'], 'true'))
 
     - task: PublishTestResults@2
-      displayName: Publish Pester Test Results
+      displayName: Publish Maester Test Results
       condition: and(always(), eq(variables['MaesterDiagnosticOutputReady'], 'true'))
       inputs:
-        testResultsFormat: NUnit
+        testResultsFormat: JUnit
         searchFolder: '$(System.DefaultWorkingDirectory)/test-results'
         testResultsFiles: 'test-results.xml'
         failTaskOnFailedTests: false

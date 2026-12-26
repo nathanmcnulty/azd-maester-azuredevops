@@ -108,8 +108,28 @@ function Invoke-MaesterCleanupAdoRequest {
   if ($Path -notmatch '^/(?:[0-9a-f-]{36}/)?_apis/[A-Za-z0-9_/?=&.%,-]+$' -or $Path -match '%(?!20|27|2F|2f|3A|3a)' -or $Path.Contains('..')) { throw 'Unsupported cleanup Azure DevOps route.' }
   $token = Get-AzCliAccessToken -Resource '499b84ac-1321-427f-aa17-267ca6975798' -SubscriptionId $Binding.subscriptionId -TenantId $Binding.tenantId
   if (-not $token) { throw 'Current tenant-bound Azure DevOps authentication is required.' }
+  $request = @{
+    Method=$Method; Uri="$($organizationUrl.TrimEnd('/'))$Path"; Headers=@{Authorization="Bearer $token"}
+    SkipHttpErrorCheck=$true; MaximumRedirection=0; ErrorAction='Stop'
+  }
+  if ($Method -eq 'GET' -and $Path -match '/_apis/pipelines/pipelinepermissions/(endpoint|repository)/') {
+    # Preserve duplicate keys until the exact decoder checks the entire response.
+    $response = Invoke-WebRequest @request
+    if ($response.StatusCode -isnot [int] -or $response.StatusCode -ne 200 -or
+        $response.Headers -isnot [Collections.IDictionary] -or $response.Content -isnot [string]) {
+      throw 'Cleanup requires a complete HTTP 200 Azure DevOps pipeline-permissions inventory.'
+    }
+    foreach ($name in $response.Headers.psbase.Keys) {
+      if ($name -in 'Content-Range','x-ms-continuationtoken') {
+        throw 'Cleanup cannot use a ranged or paginated Azure DevOps pipeline-permissions inventory.'
+      }
+    }
+    try { $value = ConvertFrom-MaesterExactJsonObject $response.Content }
+    catch { throw 'Cleanup requires one exact JSON object for the Azure DevOps pipeline-permissions inventory.' }
+    return @{StatusCode=200; Value=$value}
+  }
   $status = 0
-  $value = Invoke-RestMethod -Method $Method -Uri "$($organizationUrl.TrimEnd('/'))$Path" -Headers @{Authorization="Bearer $token"} -SkipHttpErrorCheck -StatusCodeVariable status -ResponseHeadersVariable responseHeaders -MaximumRedirection 0 -ErrorAction Stop
+  $value = Invoke-RestMethod @request -StatusCodeVariable status -ResponseHeadersVariable responseHeaders
   if ($status -eq 404) { return @{StatusCode=404; Value=$null} }
   if ($null -ne $responseHeaders -and $responseHeaders.ContainsKey('x-ms-continuationtoken') -and @($responseHeaders['x-ms-continuationtoken']).Count -gt 0) { throw 'Cleanup inventory has an unhandled continuation token; refusing incomplete verification.' }
   if ($status -lt 200 -or $status -ge 300) { throw "Azure DevOps cleanup request failed with HTTP $status; absence was not established." }
@@ -128,16 +148,22 @@ function Assert-MaesterCleanupCollection {
 function Assert-MaesterCleanupPipelinePermissions {
   param($Response, [string]$ResourceType, [string]$ResourceId)
   $inventory = $Response.Value
-  if ($Response.StatusCode -ne 200 -or
-      $null -ne (Get-MaesterCleanupField $inventory '@odata.nextLink') -or
-      $null -ne (Get-MaesterCleanupField $inventory 'nextLink') -or
-      $null -ne (Get-MaesterCleanupField $inventory 'continuationToken')) {
+  if ($Response.StatusCode -isnot [int] -or $Response.StatusCode -ne 200 -or $null -eq $inventory) {
     throw 'Cleanup requires a complete Azure DevOps pipeline-permissions inventory.'
+  }
+  # ConvertFrom-Json -AsHashtable preserves case. Check names even for empty or null values.
+  $names = if ($inventory -is [Collections.IDictionary]) { $inventory.psbase.Keys } else { $inventory.PSObject.Properties.Name }
+  foreach ($name in $names) {
+    if ($name -in 'error','errors','continuationToken','nextLink','@odata.nextLink') {
+      throw 'Cleanup requires a complete Azure DevOps pipeline-permissions inventory.'
+    }
   }
   $resource = Get-MaesterCleanupField $inventory 'resource'
   $type = Get-MaesterCleanupField $resource 'type'
   $id = Get-MaesterCleanupField $resource 'id'
-  if ($type -isnot [string] -or $id -isnot [string] -or $type -cne $ResourceType -or $id -ine $ResourceId) {
+  if ($type -isnot [string] -or $id -isnot [string] -or
+      -not $type.Equals($ResourceType, [StringComparison]::Ordinal) -or
+      -not $id.Equals($ResourceId, [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Azure DevOps pipeline-permissions inventory does not match the requested resource.'
   }
   $all = Get-MaesterCleanupField (Get-MaesterCleanupField $inventory 'allPipelines') 'authorized'
@@ -816,12 +842,12 @@ function Test-MaesterOwnedCleanupPreDown {
     $journal=Get-MaesterOwnershipJournal -Session $session
     Assert-MaesterCleanupJournal $journal
     Assert-MaesterCleanupArmAuthority $journal.binding
-    # Read recorded pipelines before unlocking Azure, using the same exact
-    # definition checks as postdown. Unrecorded definitions stay untouched.
+    # Check owned ADO targets and their dependencies before unlocking Azure.
+    # PostDown independently repeats these reads during planning and before DELETE.
     $protection=@{clientIds=@();objectIds=@()}
-    foreach ($record in @($journal.records | Where-Object { $_.kind -ceq 'AdoPipeline' -and $_.state -cne 'deleted' })) {
+    foreach ($record in @($journal.records | Where-Object { $_.kind -cin 'AdoPipeline','AdoServiceConnection','AdoRepository' -and $_.state -cne 'deleted' })) {
       $target=Get-MaesterCleanupTarget $record $journal $protection
-      if ($target.action -cne 'Delete') { throw 'The owned Azure DevOps pipeline could not be verified before down. Reconcile the exact definition before retrying.' }
+      if ($record.kind -ceq 'AdoPipeline' -and $target.action -cne 'Delete') { throw 'The owned Azure DevOps pipeline could not be verified before down. Reconcile the exact definition before retrying.' }
     }
     $infraPath=Join-Path $PSScriptRoot 'Maester-InfrastructureOwnership.psm1'
     if (-not (Test-Path -LiteralPath $infraPath)) { throw 'Infrastructure ownership receipt verification is unavailable; refusing azd down.' }

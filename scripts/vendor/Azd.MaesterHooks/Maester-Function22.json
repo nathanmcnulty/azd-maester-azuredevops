@@ -1,0 +1,15 @@
+{
+  "id": "function-app/maester/2.2.0/v1",
+  "maesterVersion": "2.2.0",
+  "targetType": "ManagedIdentity",
+  "applicationRoles": {
+    "DirectoryRecommendations.Read.All": "ae73097b-cb2a-4447-b064-5d80f6093921",
+    "Organization.Read.All": "498476ce-e0fe-48b0-b801-37ba7e2685c6",
+    "Policy.Read.All": "246dd0d5-5bd0-4def-940b-0421030a5b68",
+    "Policy.Read.DeviceConfiguration": "bdba4817-6ba1-4a7c-8a01-be9bc7c242dd",
+    "SecurityIdentitiesHealth.Read.All": "f8dcd971-5d83-4e1e-aa95-ef44611ad351"
+  },
+  "optionalMail": {
+    "Mail.Send": "b633e1c5-b582-4048-a93e-9f11b44c7e96"
+  }
+}

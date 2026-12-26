@@ -70,8 +70,8 @@ resource webApp 'Microsoft.Web/sites@2023-12-01' = {
     serverFarmId: appServicePlan.id
     httpsOnly: true
     siteConfig: {
-      linuxFxVersion: 'NODE|22-lts'
-      appCommandLine: 'pm2 serve /home/site/wwwroot --no-daemon --spa'
+      linuxFxVersion: 'NODE|26'
+      appCommandLine: 'pm2 serve /home/site/wwwroot "$PORT" --no-daemon --spa'
       ftpsState: 'Disabled'
       appSettings: [
         {

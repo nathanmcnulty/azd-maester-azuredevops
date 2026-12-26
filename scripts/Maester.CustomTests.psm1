@@ -111,7 +111,7 @@ function Read-CustomManifest {
       $manifest.SourceRepository -cnotmatch '^https://[a-z0-9][a-z0-9.-]+/[A-Za-z0-9_-][A-Za-z0-9_./-]{0,190}\z' -or
       $manifest.SourceRepository.Substring(8) -match '/\.{1,2}(?:/|$)|//' -or
       $manifest.SourceRevision -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})\z' -or $manifest.SourceRevision -match '^0+$' -or
-      $manifest.Host -cne 'azure-devops' -or $manifest.Maester -cne '2.2.0' -or $manifest.Pester -cne '6.2.0' -or $manifest.PowerShellMinimum -cne '7.6' -or
+      $manifest.Host -cne 'azure-devops' -or $manifest.Maester -cne '2.2.0' -or $manifest.Pester -cne '6.3.0' -or $manifest.PowerShellMinimum -cne '7.6' -or
       $manifest.ArchiveSha256 -cnotmatch '^[0-9a-f]{64}\z' -or $manifest.ArchiveLength -isnot [long] -or
       $manifest.ArchiveLength -lt 1 -or $manifest.ArchiveLength -gt $script:MaxArchive) { throw 'custom.invalidManifest' }
   foreach ($key in 'TenantId','SubscriptionId') {
@@ -247,7 +247,7 @@ function New-MaesterCustomPackage {
     $manifest = [ordered]@{
       SchemaVersion = 1; PackageId = $PackageId; SourceRepository = $SourceRepository; SourceRevision = $SourceRevision
       Host = 'azure-devops'; TenantId = $TenantId.ToString(); SubscriptionId = $SubscriptionId.ToString()
-      Maester = '2.2.0'; Pester = '6.2.0'; PowerShellMinimum = '7.6'
+      Maester = '2.2.0'; Pester = '6.3.0'; PowerShellMinimum = '7.6'
       ArchiveSha256 = Get-CustomHash $archive; ArchiveLength = $archive.Length; Files = $files.ToArray()
       PermissionRequirements = $PermissionRequirements; PermissionGaps = $PermissionGaps
     }

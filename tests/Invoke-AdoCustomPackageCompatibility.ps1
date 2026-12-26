@@ -34,7 +34,7 @@ Describe 'Inert reviewed package' {
   $lock | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $fixtureLock
   & (Join-Path $repo 'scripts/Install-LockedModules.ps1') -LockPath $fixtureLock `
       -DestinationRoot $moduleRoot -PackageDirectory $ModulePackageDirectory
-  foreach ($module in 'Pester/6.2.0/Pester.psd1', 'Microsoft.Graph.Authentication/2.41.0/Microsoft.Graph.Authentication.psd1', 'Maester/2.2.0/Maester.psd1') {
+  foreach ($module in 'Pester/6.3.0/Pester.psd1', 'Microsoft.Graph.Authentication/2.42.0/Microsoft.Graph.Authentication.psd1', 'Maester/2.2.0/Maester.psd1') {
     Import-Module (Join-Path $moduleRoot $module) -Force
   }
   $runtimeMaester = (Get-Command Invoke-Maester -ErrorAction Stop).Module

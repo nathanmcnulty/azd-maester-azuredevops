@@ -53,14 +53,11 @@ if (Get-Module Maester, Pester, Microsoft.Graph.Authentication) {
 $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $lock = Get-Content -LiteralPath (Join-Path $repo 'runtime-packages.lock.json') -Raw | ConvertFrom-Json
 $maesterPin = if ($VerifyRollback) {
-    $lock.packages | Where-Object name -CEQ 'Maester'
+    @{ name = 'Maester'; version = '2.2.0'; sha256 = '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C' }
 } else {
-    @{ name = 'Maester'; version = '3.0.0'; sha256 = '56803c2bfe4091dd25f9a3e2be5b946805ddc8794d08c24c9835b096ef663c10' }
+    $lock.packages | Where-Object name -CEQ 'Maester'
 }
-if ($VerifyRollback -and ($maesterPin.version -cne '2.2.0' -or
-    $maesterPin.sha256 -ine '8c8a9757771177bd89785262e6b38385cf5e5c19bb799e4399e77f6439ad699c')) {
-    throw 'Expected the main Maester 2.2.0 rollback pin.'
-}
+if (-not $VerifyRollback -and $maesterPin.version -cne '3.0.0') { throw 'Expected the deployable Maester 3.0.0 pin.' }
 $dependencies = @($lock.packages | Where-Object name -In 'Microsoft.Graph.Authentication','Pester')
 $packages = $dependencies + @($maesterPin)
 $temp = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "maester-ado-pilot-$([guid]::NewGuid())")
@@ -248,6 +245,16 @@ Describe 'Undiscovered fixture' {
         throw 'Expected raw NUnit3 to identify the failed Pester discovery suite.'
     }
 
+    Import-Module (Join-Path $repo 'scripts/Maester.AssessmentAuthorization.psm1') -Force
+    $rejectedDiscovery = $false
+    try {
+        Assert-MaesterPesterSuiteHealth -Result $engine.DocumentElement
+    } catch {
+        if ($_.Exception.Message -cne 'Pester reported a discovery or suite execution error.') { throw }
+        $rejectedDiscovery = $true
+    }
+    if (-not $rejectedDiscovery) { throw 'The report gate accepted an assessment with a failed discovery suite.' }
+
     if ($transport.Count) { throw "Offline transport attempted: $($transport -join ', ')" }
     [ordered]@{
         Mode = 'OfflinePilot'; Version = [string]$module.Version; SHA256 = $maesterPin.sha256
@@ -258,7 +265,7 @@ Describe 'Undiscovered fixture' {
         TransportAttempts = $transport.Count; Checks = @($checks)
         MixedDiscovery = [ordered]@{
             StructuredFailures = $mixed.FailedCount; StructuredErrors = $mixed.ErrorCount
-            RawNUnit3SuiteFailure = $true
+            RawNUnit3SuiteFailure = $true; ReportGateRejectedRun = $rejectedDiscovery
             RawNUnit3SHA256 = (Get-FileHash -LiteralPath $enginePath).Hash
         }
     } | ConvertTo-Json -Depth 8

@@ -5,10 +5,10 @@ param()
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
 
-Import-Module Pester -RequiredVersion 6.2.0 -Force
+Import-Module Pester -RequiredVersion 6.3.0 -Force
 $pester = @(Get-Module Pester)
-if ($pester.Count -ne 1 -or $pester[0].Version -ne [version]'6.2.0') {
-    throw 'Repository validation requires exactly Pester 6.2.0.'
+if ($pester.Count -ne 1 -or $pester[0].Version -ne [version]'6.3.0') {
+    throw 'Repository validation requires exactly Pester 6.3.0.'
 }
 Write-Output "Validation PowerShell $($PSVersionTable.PSVersion), Pester $($pester[0].Version)"
 

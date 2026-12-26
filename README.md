@@ -13,6 +13,8 @@ Deploys a production-style Maester monitoring solution using Azure DevOps Pipeli
 Local setup and pipeline execution require **PowerShell 7.6 or newer**. See
 [development validation](docs/development.md) for the test and agent requirements.
 
+The deployed assessment uses Maester **3.0.0** and defaults to two Entra authorization-policy checks. See the [coverage and permission changes](docs/maester-300-qualification.md).
+
 ## Quickstart (existing Azure DevOps project)
 
 After `azd init -t nathanmcnulty/azd-maester-azuredevops`, run from the template root:
@@ -81,7 +83,7 @@ failing step and status, keeping access tokens and account details private.
 
 ## Versioning and shared components
 
-This template uses the stable Maester module `2.2.0`. Shared azd hooks,
+This template uses the stable Maester module `3.0.0`. Shared azd hooks,
 permission setup, and the optional report web app are vendored from
 `nathanmcnulty/azd-reference` and recorded in `azd-components.lock.json`.
 

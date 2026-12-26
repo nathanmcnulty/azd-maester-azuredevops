@@ -1,6 +1,32 @@
 # Maester 3.0.0 offline qualification for Azure DevOps
 
-Keep the deployed default at Maester **2.2.0**. This pilot runs independently
+## Breaking change for administrators
+
+The deployable default uses Maester **3.0.0**. The scheduled assessment runs
+only MT.1068 and MT.1069 by default, using the existing `Policy.Read.All`
+application role. Other built-ins and packs appear as unselected coverage or
+are absent from the report. Exchange, Teams, Azure, entitlement, and other
+checks are outside this selection, even if their connectors are enabled.
+Approved custom-package and drift pipelines retain Maester 2.2.0.
+
+Select `enableAdditionalGraphChecks` when queuing the pipeline. This adds only
+the licensed checks below. Review and consent to their application roles
+through your existing administrator workflow before enabling them.
+
+| Checks when selected and licensed | Graph application permission |
+| --- | --- |
+| Guest and privileged-role access reviews (CIS.M365.5.3.2–5.3.3) | [AccessReview.Read.All](https://learn.microsoft.com/graph/api/resources/accessreviewsv2-overview?view=graph-rest-1.0) |
+| iOS and Android app protection (MT.1238–MT.1251) | [DeviceManagementApps.Read.All](https://learn.microsoft.com/en-us/graph/api/intune-shared-iosmanagedappprotection-list?view=graph-rest-beta) |
+
+These built-in checks can run with the applicable Graph connection and
+license. The pilot did not execute their real Graph requests. The top-level
+catalog scope list also covers checks outside the selected run, including
+license-dependent checks and optional packs such as ZTA. Evaluate grants
+against the endpoints used by the tests you enable. Additional grants are
+opt-in through an administrator's existing consent process. The template
+does not add them automatically.
+
+The original qualification used Maester **2.2.0** as its comparison release. This pilot runs independently
 from the pipeline, generated source, setup, and production package lock.
 
 ## Reproduce locally
@@ -13,7 +39,7 @@ one local directory, using their original names:
   `56803c2bfe4091dd25f9a3e2be5b946805ddc8794d08c24c9835b096ef663c10`.
 - `Maester.2.2.0.nupkg` for rollback, SHA-256
   `8c8a9757771177bd89785262e6b38385cf5e5c19bb799e4399e77f6439ad699c`.
-- `Microsoft.Graph.Authentication.2.41.0.nupkg` and `Pester.6.2.0.nupkg`,
+- `Microsoft.Graph.Authentication.2.42.0.nupkg` and `Pester.6.3.0.nupkg`,
   whose hashes come from the repository lock.
 
 Run from the repository root. Use a fresh output directory under a private
@@ -37,7 +63,7 @@ The mixed-discovery fixture runs a genuine policy assertion alongside a
 container that fails to discover. The locked package retains the finding in
 its structured result, HTML, and converted JUnit but omits the discovery
 error. The pilot requires the fresh raw NUnit3 file to record the suite
-failure.
+failure and verifies the report gate rejects the run.
 
 ## Integration dependency
 

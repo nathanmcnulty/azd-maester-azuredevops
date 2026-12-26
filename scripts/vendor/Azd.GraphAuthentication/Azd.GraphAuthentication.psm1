@@ -188,7 +188,9 @@ function Connect-AzdGraphSession {
         [int] $ClientTimeoutSeconds = 300,
 
         [ValidateSet('CurrentUser', 'Process')]
-        [string] $ContextScope = 'CurrentUser'
+        [string] $ContextScope = 'CurrentUser',
+        [switch] $VerifySetupClient,
+        [guid] $ExpectedSetupPrincipalId
     )
 
     if ($TenantId -eq [guid]::Empty) { throw 'TenantId must identify a nonempty tenant.' }
@@ -229,6 +231,42 @@ function Connect-AzdGraphSession {
         -ContextScope $ContextScope `
         -ExpectedAccount $expectedAccountName `
         -Scopes $requiredScopes
+
+    if ($VerifySetupClient) {
+        # A Function review cannot inherit the grant privilege. Recheck the
+        # exact context and setup service principal on every retained request.
+        $expectedUri = "/v1.0/servicePrincipals(appId='$ExpectedClientId')?`$select=id,appId,appOwnerOrganizationId"
+        if ($AllowInteractive -or $AllowContextReplacement -or $ContextScope -cne 'Process' -or
+            $Environment -cne 'Global' -or $ProbeUri -cne $expectedUri -or -not $assessment.IsUsable) {
+            throw 'A matching noninteractive setup-client context and exact probe are required.'
+        }
+        # The SDK can expose context and authentication kinds as scalar enums.
+        # The assessment above already checked their names and identifier values.
+        foreach ($field in 'ContextScope','AuthType') {
+            if ($context.$field -isnot [string] -and $context.$field -isnot [enum]) { throw 'Invalid setup context kind.' }
+        }
+        foreach ($field in 'TenantId','ClientId','Environment','Account') {
+            if ($context.$field -isnot [string]) { throw 'Invalid setup context identity.' }
+        }
+        $actual = @($context.Scopes)
+        if ($actual.Count -ne $requiredScopes.Count -or
+            @($actual | Where-Object { $_ -isnot [string] -or $_ -cnotin $requiredScopes }).Count) {
+            throw 'The active delegated scopes differ from the exact setup scope set.'
+        }
+        $sp = Invoke-MgGraphRequest -Method GET -Uri $ProbeUri -OutputType PSObject -ErrorAction Stop
+        $objectId = [guid]::Empty
+        if ($sp -isnot [pscustomobject] -or $sp.PSObject.Properties['@odata.nextLink'] -or
+            $sp.PSObject.Properties['error'] -or $sp.id -isnot [string] -or
+            -not [guid]::TryParseExact($sp.id,'D',[ref]$objectId) -or $objectId -eq [guid]::Empty -or
+            ($ExpectedSetupPrincipalId -and $objectId -ne $ExpectedSetupPrincipalId) -or
+            $sp.appId -isnot [string] -or $sp.appId -ine $ExpectedClientId.Guid -or
+            $sp.appOwnerOrganizationId -isnot [string] -or $sp.appOwnerOrganizationId -ine $TenantId.Guid) {
+            throw 'The setup service principal does not match its tenant, client or retained identity.'
+        }
+        $result = New-AzdGraphSessionResult -Context $context -Scopes $requiredScopes -ConnectInvoked $false -ContextReused $true
+        $result | Add-Member -NotePropertyName setupPrincipalId -NotePropertyValue $objectId.Guid
+        return $result
+    }
 
     if ($assessment.IsUsable) {
         $probe = Test-AzdGraphProbe -ProbeUri $ProbeUri

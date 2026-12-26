@@ -3,28 +3,33 @@
   "components": [
     {
       "id": "graph-delegated-authentication",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "sourceRepository": "https://github.com/nathanmcnulty/azd-reference",
-      "sourceRevision": "552ade2f0267e6872bd681f9a1d8a67ac72d055b",
+      "sourceRevision": "7a9acb61881b9be057f17e8c39d97ca9f68c0679",
       "files": [
         {
           "source": "components/powershell/graph-delegated-authentication/Azd.GraphAuthentication.psd1",
           "target": "scripts/vendor/Azd.GraphAuthentication/Azd.GraphAuthentication.psd1",
-          "sha256": "39dbd54429ca79dbb5f28440175e331d6d5f8b5a70f0082afeaeb5d6b1be95bd"
+          "sha256": "89b67aa08ecca81aa61e30f3b971fe37ce10e8cc1537378c8103a09e5cd67afd"
         },
         {
           "source": "components/powershell/graph-delegated-authentication/Azd.GraphAuthentication.psm1",
           "target": "scripts/vendor/Azd.GraphAuthentication/Azd.GraphAuthentication.psm1",
-          "sha256": "c9eefb605c3fd685e3a3b7fdc849303779eccdbff6bf08ecde7bbb7929504b17"
+          "sha256": "200839d883d648a65ba0cec58d898074f4752fb677144a266b5f2949c848e5b6"
         }
       ]
     },
     {
       "id": "maester-azd-hooks",
-      "version": "4.4.5",
+      "version": "4.5.2",
       "sourceRepository": "https://github.com/nathanmcnulty/azd-reference",
-      "sourceRevision": "d50af87ef8398f3850dbf91154ece1bcbfa4405b",
+      "sourceRevision": "7a9acb61881b9be057f17e8c39d97ca9f68c0679",
       "files": [
+        {
+          "source": "components/powershell/maester-azd-hooks/Maester-Function22.json",
+          "target": "scripts/vendor/Azd.MaesterHooks/Maester-Function22.json",
+          "sha256": "9c26409fc3bfaa33ad7f4c2f2167add493caf3710f8097e0843a80875562e80a"
+        },
         {
           "source": "components/powershell/maester-azd-hooks/Get-ManagedIdentityPrincipal.ps1",
           "target": "scripts/vendor/Azd.MaesterHooks/Get-ManagedIdentityPrincipal.ps1",
@@ -33,7 +38,7 @@
         {
           "source": "components/powershell/maester-azd-hooks/Grant-MaesterGraphPermissions.ps1",
           "target": "scripts/vendor/Azd.MaesterHooks/Grant-MaesterGraphPermissions.ps1",
-          "sha256": "81c16d6f0b0cb883f1fcb0ddb1eccecd8e5d0332c13b3c205d2282d24cb8ee3a"
+          "sha256": "c6ba1781d0ce6b76df51d83158e16a5dec902ca20c31a0cc880f1beeca3331b8"
         },
         {
           "source": "components/powershell/maester-azd-hooks/Maester-Helpers.psm1",
@@ -43,7 +48,7 @@
         {
           "source": "components/powershell/maester-azd-hooks/Maester-PreDownCleanup.psm1",
           "target": "scripts/vendor/Azd.MaesterHooks/Maester-PreDownCleanup.psm1",
-          "sha256": "1123e37d36785039192cdc428fcd437738ddd776b4f47c7065423a1b3c01525b"
+          "sha256": "6c61a30b2008eef22746ea9d2a3b452239053a4e5cd7b51bb27c261711e5565f"
         },
         {
           "source": "components/powershell/maester-azd-hooks/Maester-PreProvision.psm1",
@@ -58,7 +63,7 @@
         {
           "source": "components/powershell/maester-azd-hooks/Maester-SetupHelpers.psm1",
           "target": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "6ecf924a09617bd3e183e59f033ebc96ae3f3ae6df65a1896f9aa8ee35b4e185"
+          "sha256": "de3b961131222a3d832938374f914cb1fd88a689298117a0089164d52d39aaa6"
         },
         {
           "source": "components/powershell/maester-azd-hooks/Maester-UpWizard.psm1",
@@ -78,12 +83,12 @@
         {
           "source": "components/powershell/maester-azd-hooks/Maester-OwnershipJournal.psm1",
           "target": "scripts/vendor/Azd.MaesterHooks/Maester-OwnershipJournal.psm1",
-          "sha256": "e105a4f68be408c48672c782f27f8265ca5d7ce90ade1f28f097e5aceed6ee7c"
+          "sha256": "40d88a563be6a1395b681e0ba9481504950914b4321269258a8e7b7e3fb6cecc"
         },
         {
           "source": "components/powershell/maester-azd-hooks/Maester-InfrastructureOwnership.psm1",
           "target": "scripts/vendor/Azd.MaesterHooks/Maester-InfrastructureOwnership.psm1",
-          "sha256": "3ccf3146a6e7d40e3b6b7a901f005e491d806b21fc9c96d892843b632c3bc103"
+          "sha256": "eb570062fdf8c65cd17496062f4c07cf4776455f4503d22563a3585a81aa9fe3"
         },
         {
           "source": "components/powershell/maester-azd-hooks/Invoke-MaesterDown.ps1",
@@ -94,14 +99,14 @@
     },
     {
       "id": "maester-report-webapp",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "sourceRepository": "https://github.com/nathanmcnulty/azd-reference",
-      "sourceRevision": "79f0608c672639aae0f0ed96d160b1eb17cfc08f",
+      "sourceRevision": "7a9acb61881b9be057f17e8c39d97ca9f68c0679",
       "files": [
         {
           "source": "components/bicep/maester-report-webapp/maester-report-webapp.bicep",
           "target": "infra/vendor/Azd.MaesterReportWebApp/maester-report-webapp.bicep",
-          "sha256": "4b12708c76489f3f20e031fdafc706a3062276ef4a83fda7f5109f4cbd902972"
+          "sha256": "2bd2e6b93d29dcc8fdf97df8e2ac0357b89559c2f09ed511fc945886cca474b1"
         }
       ]
     }

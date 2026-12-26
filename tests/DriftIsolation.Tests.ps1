@@ -1,5 +1,5 @@
 #Requires -Version 7.6
-#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '6.2.0' }
+#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '6.3.0' }
 
 BeforeAll {
   $script:runner = Get-Content (Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAzureDevOpsRun.ps1') -Raw
@@ -110,7 +110,7 @@ Describe 'Drift' { It 'must not run' { $false | Should -BeTrue } }
     $harness = @'
 param([string]$TestsPath)
 $ErrorActionPreference = 'Stop'
-Import-Module Pester -RequiredVersion 6.2.0 -Force
+Import-Module Pester -RequiredVersion 6.3.0 -Force
 $testsRoot = $TestsPath
 $EnableApprovedDrift = $false
 $resultsXmlPath = Join-Path ([IO.Path]::GetTempPath()) ("maester-isolation-{0}.xml" -f [guid]::NewGuid().ToString('N'))

@@ -12,6 +12,8 @@ class MaesterOwnershipJournalSession : System.IDisposable {
   hidden [string] $Root
   hidden [string] $JournalPath
   hidden [string] $BindingJson
+  hidden [hashtable] $AutomationReceipt
+  hidden [string] $AutomationStartedHash
 
   MaesterOwnershipJournalSession([System.IO.FileStream] $lock, [string] $root, [string] $path, [string] $bindingJson) {
     $this.Lock = $lock
@@ -21,14 +23,21 @@ class MaesterOwnershipJournalSession : System.IDisposable {
   }
 
   [void] Dispose() {
-    if ($null -ne $this.Lock) { $this.Lock.Dispose(); $this.Lock = $null }
+    try { if ($null -ne $this.Lock) { $this.Lock.Dispose(); $this.Lock = $null } }
+    finally {
+      if ($null -ne $this.AutomationReceipt) {
+        $this.AutomationReceipt.lock.Dispose()
+        $this.AutomationReceipt = $null
+      }
+    }
   }
 }
 
 $script:JournalMaximumBytes = 2MB
 $script:JournalMaximumRecords = 512
 $script:JournalBindingFields = @('environmentName', 'tenantId', 'subscriptionId', 'solutionName', 'resourceGroupId', 'setupClientId')
-$script:JournalOptionalBindingFields = @('infrastructureOwnershipId', 'runtimeResourceId', 'runtimePrincipalId', 'adoOrganizationUrl', 'adoProjectId', 'organizationName', 'organizationId', 'projectName', 'projectId')
+$script:AutomationFields = @('automationFirstGenerationId', 'automationReceiptSha256', 'automationGrantPlanHash')
+$script:JournalOptionalBindingFields = @('functionFirstGenerationId', 'infrastructureOwnershipId', 'runtimeResourceId', 'runtimePrincipalId', 'adoOrganizationUrl', 'adoProjectId', 'organizationName', 'organizationId', 'projectName', 'projectId')
 $script:JournalKindContracts = @{
   GraphAppRoleAssignment = @{ expected = @('principalId', 'resourceId', 'appRoleId'); ids = @('assignmentId'); ownership = 'Created'; values = @() }
   DirectoryRoleAssignment = @{ expected = @('principalId', 'roleDefinitionId', 'directoryScopeId'); ids = @('assignmentId'); ownership = 'Created'; values = @() }
@@ -150,13 +159,36 @@ function Assert-MaesterJournalArmId {
 
 function Assert-MaesterJournalBinding {
   param($Binding)
-  Assert-MaesterJournalFields $Binding @($script:JournalBindingFields + $script:JournalOptionalBindingFields) $script:JournalBindingFields 'binding'
+  if (@($script:AutomationFields | Where-Object { $Binding.Contains($_) }).Count) {
+    $fields = $script:JournalBindingFields + $script:AutomationFields + @('runtimeResourceId','runtimePrincipalId')
+    Assert-MaesterJournalFields $Binding $fields $fields 'Automation binding'
+    Assert-MaesterJournalGuid $Binding.automationFirstGenerationId
+    foreach ($key in 'automationReceiptSha256','automationGrantPlanHash') {
+      if ($Binding[$key] -isnot [string] -or $Binding[$key] -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Automation binding requires exact reviewed hashes.' }
+    }
+    $prefix = "$($Binding.resourceGroupId)/providers/Microsoft.Automation/automationAccounts/"
+    if ($Binding.solutionName -cne 'automation-account' -or $Binding.runtimeResourceId -isnot [string] -or
+        !$Binding.runtimeResourceId.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -or
+        $Binding.runtimeResourceId.Substring($prefix.Length) -cnotmatch '\A[A-Za-z0-9_-]+\z' -or
+        $Binding.runtimePrincipalId -ieq $Binding.setupClientId) { throw 'Invalid first-generation Automation target.' }
+  } else {
+    Assert-MaesterJournalFields $Binding @($script:JournalBindingFields + $script:JournalOptionalBindingFields) $script:JournalBindingFields 'binding'
+  }
   foreach ($field in @('tenantId', 'subscriptionId', 'setupClientId')) { Assert-MaesterJournalGuid $Binding[$field] }
   foreach ($field in @('environmentName', 'solutionName')) {
     if ($Binding[$field] -isnot [string] -or $Binding[$field] -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z') { throw "Ownership journal has an unsafe $field." }
   }
   Assert-MaesterJournalArmId $Binding.resourceGroupId $Binding.subscriptionId -ResourceGroupOnly
   foreach ($field in $script:JournalOptionalBindingFields) {
+    if ($field -ceq 'functionFirstGenerationId' -and $Binding.Contains($field)) {
+      Assert-MaesterJournalGuid $Binding[$field]
+      if ($Binding.solutionName -cne 'function-app' -or $Binding.Contains('infrastructureOwnershipId') -or
+          -not $Binding.Contains('runtimePrincipalId') -or -not $Binding.Contains('runtimeResourceId') -or
+          -not $Binding.runtimeResourceId.StartsWith("$($Binding.resourceGroupId)/providers/Microsoft.Web/sites/", [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'First-generation Function marker requires a dedicated Function binding without a generation switch.'
+      }
+      continue
+    }
     if ($Binding.Contains($field)) { Assert-MaesterJournalMetadataValue $field $Binding[$field] $Binding 'binding' '' }
   }
 }
@@ -289,7 +321,11 @@ function Write-MaesterJournalFile {
     $stream.Flush($true)
     $stream.Dispose(); $stream = $null
     Assert-MaesterJournalSession $Session | Out-Null
-    Move-MaesterJournalCheckpoint $temporaryPath $Session.JournalPath
+    if ($Session.AutomationReceipt -and !$Session.AutomationStartedHash) {
+      [IO.File]::Move($temporaryPath, $Session.JournalPath, $false)
+    } else {
+      Move-MaesterJournalCheckpoint $temporaryPath $Session.JournalPath
+    }
   } finally {
     if ($null -ne $stream) { $stream.Dispose() }
     if ([IO.File]::Exists($temporaryPath)) { [IO.File]::Delete($temporaryPath) }
@@ -657,16 +693,75 @@ function Assert-MaesterJournalPublicationChains {
   }
 }
 
+function Assert-MaesterFunctionReceipt {
+  param($Root, $Binding, [switch]$RequireStarted)
+  # The caller holds the journal lifecycle lock. Never use a generation suffix for this marker.
+  $infra = Import-Module (Join-Path $PSScriptRoot 'Maester-InfrastructureOwnership.psm1') -PassThru -ErrorAction Stop
+  & $infra {
+    param($Root, $Binding, [bool]$RequireStarted)
+    $context = @{root=$Root; binding=@{
+      environmentName=$Binding.environmentName; solutionName=$Binding.solutionName
+      tenantId=$Binding.tenantId; subscriptionId=$Binding.subscriptionId; resourceGroupId=$Binding.resourceGroupId
+    }}
+    $active = Resolve-MaesterInfrastructureGeneration $context
+    $receipt = Read-MaesterInfrastructureReceipt $active
+    Assert-MaesterInfrastructurePath "$($active.path).terminal"
+    if ($active.generation -or (Test-Path -LiteralPath "$($active.path).terminal") -or
+        -not $receipt -or $receipt.state -cne 'Ready' -or
+        $receipt.ownershipId -cne $Binding.functionFirstGenerationId -or
+        $Binding.runtimeResourceId -inotIn $receipt.resourceIds -or
+        $receipt.sourceHash -cne (Get-MaesterInfrastructureSourceHash $Root) -or
+        ($RequireStarted -and -not $receipt.externalSetupStarted)) {
+      throw 'The Function journal requires its matching first-generation Ready receipt and setup state.'
+    }
+  } $Root $Binding $RequireStarted.IsPresent
+}
+
+function Assert-MaesterAutomationReceipt {
+  param($Session, $Binding, [switch]$Register)
+  $held = $Session.AutomationReceipt
+  if (!$held -or !$held.lock.CanWrite -or !$Session.Lock.CanWrite) { throw 'Both Automation lifecycle locks are required.' }
+  $infra = Import-Module (Join-Path $PSScriptRoot 'Maester-InfrastructureOwnership.psm1') -PassThru -ErrorAction Stop
+  & $infra {
+    param($Held, $Binding, $Session, [bool]$Register)
+    Assert-MaesterInfrastructurePath "$($Held.path).terminal"
+    Assert-MaesterInfrastructurePath $Held.generationPath
+    if ($Held.generation -or (Test-Path -LiteralPath $Held.generationPath) -or (Test-Path -LiteralPath "$($Held.path).terminal")) {
+      throw 'Automation cannot continue a switched or terminal generation.'
+    }
+    $snapshot = Read-MaesterInfrastructureReceipt $Held -IncludeSnapshot
+    $expected = if ($Session.AutomationStartedHash) { $Session.AutomationStartedHash } else { $Binding.automationReceiptSha256 }
+    if (!$snapshot -or $snapshot.Sha256 -cne $expected) { throw 'Automation creation receipt changed. Stop for manual review.' }
+    $r = $snapshot.Receipt
+    if ($r.state -cne 'Ready' -or $r.externalSetupStarted -ne [bool]$Session.AutomationStartedHash -or
+        $r.ownershipId -cne $Binding.automationFirstGenerationId -or
+        $r.sourceHash -cne (Get-MaesterInfrastructureSourceHash $Held.context.root) -or
+        $r.lockIds.Count -eq 0 -or @($r.lockStates.Values | Where-Object { $_ -cne 'Present' }).Count -or
+        !([string[]]$r.resourceIds).Where({ [string]::Equals($_,$Binding.runtimeResourceId,[StringComparison]::OrdinalIgnoreCase) }).Count) {
+      throw 'Automation requires its reviewed first-generation Ready receipt, runtime and intact locks.'
+    }
+    if ($Register) {
+      if ($Session.AutomationStartedHash -or $r.externalSetupStarted) { throw 'Automation setup cannot be restarted.' }
+      $r.externalSetupStarted = $true
+      $Session.AutomationStartedHash = Get-MaesterInfrastructureHash ($r | ConvertTo-Json -Depth 12 -Compress)
+      Write-MaesterInfrastructureReceipt $Held $r
+    }
+  } $held $Binding $Session $Register.IsPresent
+}
+
 function Open-MaesterOwnershipJournal {
   [CmdletBinding()]
   param(
     [Parameter(Mandatory)][string]$ProjectRoot,
     [Parameter(Mandatory)][System.Collections.IDictionary]$Binding,
     [switch]$RequireExisting,
-    [ValidateRange(0, 30000)][int]$LockTimeoutMilliseconds = 5000
+    [ValidateRange(0, 30000)][int]$LockTimeoutMilliseconds = 5000,
+    [switch]$StartAutomationSetup
   )
   $bindingCopy = Copy-MaesterJournalInput $Binding
   Assert-MaesterJournalBinding $bindingCopy
+  if ($StartAutomationSetup.IsPresent -ne $bindingCopy.Contains('automationFirstGenerationId') -or
+      ($StartAutomationSetup -and $RequireExisting)) { throw 'Fresh Automation requires explicit start and a new dedicated journal.' }
   if (-not [IO.Path]::IsPathFullyQualified($ProjectRoot) -or $ProjectRoot -match '(^|[\\/])\.{1,2}([\\/]|$)') { throw 'Ownership journal requires an absolute project root without traversal.' }
   $root = [IO.Path]::GetFullPath($ProjectRoot).TrimEnd([IO.Path]::DirectorySeparatorChar)
   if (-not [IO.Directory]::Exists($root)) { throw 'Ownership journal project root does not exist.' }
@@ -677,17 +772,29 @@ function Open-MaesterOwnershipJournal {
   Assert-MaesterJournalSafePath $path
   $lockPath = "$path.lock"
   Assert-MaesterJournalSafePath $lockPath
-  $watch = [Diagnostics.Stopwatch]::StartNew()
+  # Follow the generation switch lock order. Both handles transfer to the new session.
+  $held = $null
+  if ($StartAutomationSetup) {
+    $infra = Import-Module (Join-Path $PSScriptRoot 'Maester-InfrastructureOwnership.psm1') -PassThru -ErrorAction Stop
+    $held = & $infra {
+      param($Root, $Binding)
+      Open-MaesterInfrastructureReceipt @{root=$Root; binding=@{
+        environmentName=$Binding.environmentName; solutionName=$Binding.solutionName
+        tenantId=$Binding.tenantId; subscriptionId=$Binding.subscriptionId; resourceGroupId=$Binding.resourceGroupId
+      }}
+    } $root $bindingCopy
+  }
   $lock = $null
-  do {
-    try { $lock = [IO.FileStream]::new($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
-    catch [IO.IOException] {
-      if ($watch.ElapsedMilliseconds -ge $LockTimeoutMilliseconds) { throw 'Ownership journal lifecycle lock is held by another setup/down operation, or cannot be opened.' }
-      Start-Sleep -Milliseconds ([Math]::Min(50, [Math]::Max(1, $LockTimeoutMilliseconds - $watch.ElapsedMilliseconds)))
-    }
-  } while ($null -eq $lock)
   $session = $null
   try {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+      try { $lock = [IO.FileStream]::new($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+      catch [IO.IOException] {
+        if ($watch.ElapsedMilliseconds -ge $LockTimeoutMilliseconds) { throw 'Ownership journal lifecycle lock is held by another setup/down operation, or cannot be opened.' }
+        Start-Sleep -Milliseconds ([Math]::Min(50, [Math]::Max(1, $LockTimeoutMilliseconds - $watch.ElapsedMilliseconds)))
+      }
+    } while ($null -eq $lock)
     $directory = [IO.Path]::GetDirectoryName($path)
     $infrastructurePath = Join-Path $directory 'maester-infrastructure-ownership.json'
     $generationPath = "$infrastructurePath.generation"
@@ -719,22 +826,50 @@ function Open-MaesterOwnershipJournal {
       throw 'A generation binding requires an active infrastructure generation checkpoint.'
     }
     if (Test-Path -LiteralPath "$infrastructurePath.terminal") { throw 'The selected ownership generation is completed down.' }
+    if ($bindingCopy.Contains('functionFirstGenerationId')) {
+      Assert-MaesterFunctionReceipt -Root $root -Binding $bindingCopy
+    }
     $session = [MaesterOwnershipJournalSession]::new($lock, $root, $path, (ConvertTo-MaesterJournalCanonicalJson $bindingCopy))
+    if ($StartAutomationSetup) {
+      $session.AutomationReceipt = $held
+      if (Test-Path -LiteralPath $path) { throw 'Existing Automation journal requires manual review.' }
+      Assert-MaesterAutomationReceipt $session $bindingCopy
+    }
     Assert-MaesterJournalSession $session | Out-Null
     if ([IO.File]::Exists($path)) { Read-MaesterJournalFile $session | Out-Null }
     elseif ($RequireExisting) { throw 'Ownership journal is missing. Configuration IDs are not ownership evidence.' }
     else { Write-MaesterJournalFile $session @{ schemaVersion = '1.0'; binding = $bindingCopy; records = @() } }
+    if ($StartAutomationSetup) {
+      # Recheck the exact approved bytes after journal creation and before registration.
+      $created = Read-MaesterJournalFile $session
+      if ($created.records.Count) { throw 'Automation requires an empty new setup journal.' }
+      Assert-MaesterAutomationReceipt $session $bindingCopy -Register
+      Assert-MaesterAutomationReceipt $session $bindingCopy
+    }
     return $session
   } catch {
-    if ($session) { $session.Dispose() } else { $lock.Dispose() }
+    if ($session) { $session.Dispose() } else {
+      if ($lock) { $lock.Dispose() }
+      if ($held) { $held.lock.Dispose() }
+    }
     throw
   }
 }
 
 function Get-MaesterOwnershipJournal {
   [CmdletBinding()]
-  param([Parameter(Mandatory)]$Session, [switch]$IncludeSnapshotDigest)
-  Assert-MaesterJournalSession $Session | Out-Null
+  param([Parameter(Mandatory)]$Session, [switch]$IncludeSnapshotDigest, [string]$ExpectedFunctionOwnershipId)
+  $binding = Assert-MaesterJournalSession $Session
+  if ($binding.Contains('automationFirstGenerationId')) {
+    if (!$Session.AutomationStartedHash) { throw 'Unregistered Automation setup.' }
+    Assert-MaesterAutomationReceipt $Session $binding
+  }
+  if ($PSBoundParameters.ContainsKey('ExpectedFunctionOwnershipId')) {
+    if (-not $binding.Contains('functionFirstGenerationId') -or $binding.functionFirstGenerationId -cne $ExpectedFunctionOwnershipId) {
+      throw 'Function journal marker must equal the exact reviewed first-generation ownership ID.'
+    }
+    Assert-MaesterFunctionReceipt -Root $Session.Root -Binding $binding -RequireStarted
+  }
   return (Read-MaesterJournalFile $Session -IncludeSnapshotDigest:$IncludeSnapshotDigest)
 }
 
@@ -753,6 +888,9 @@ function Start-MaesterOwnedOperation {
     [string]$SupersedesOperationId
   )
   $journal = Get-MaesterOwnershipJournal $Session
+  if ($journal.binding.Contains('automationFirstGenerationId') -and
+      ($Kind -cne 'GraphAppRoleAssignment' -or $Ownership -cne 'Created' -or $PlanHash -cne $journal.binding.automationGrantPlanHash -or
+       $Expected.principalId -ine $journal.binding.runtimePrincipalId)) { throw 'Automation operation differs from the reviewed grant binding.' }
   $existing = @($journal.records | Where-Object { $_.key -ceq $Key -and $_.state -cne 'deleted' })
   if ($existing.Count) { throw "Ownership operation '$Key' already exists ($($existing[0].state)); do not repeat the remote write. Inspect the existing receipt." }
   $now = [DateTimeOffset]::UtcNow.ToString('o')
@@ -805,7 +943,11 @@ function Complete-MaesterOwnedOperation {
     [Parameter(Mandatory)][System.Collections.IDictionary]$ExactIds,
     [System.Collections.IDictionary]$After
   )
-  $journal = Get-MaesterOwnershipJournal $Session
+  # Preserve the exact response to a prior Pending operation, even if the receipt changed in flight.
+  # No new request is authorized by this acknowledgement. Recheck immediately after completion.
+  if ($Session -is [MaesterOwnershipJournalSession] -and $Session.AutomationReceipt) {
+    $journal = Read-MaesterJournalFile $Session
+  } else { $journal = Get-MaesterOwnershipJournal $Session }
   $id = $OperationId.ToLowerInvariant()
   Assert-MaesterJournalGuid $id
   $matchingRecords = @($journal.records | Where-Object { $_.operationId -ceq $id })
@@ -862,6 +1004,9 @@ function Set-MaesterOwnedOperationState {
     [ValidateSet(200, 204)][int]$DeleteStatusCode
   )
   $journal = Get-MaesterOwnershipJournal $Session
+  if ($journal.binding.Contains('automationFirstGenerationId') -and $State -cne 'conflict') {
+    throw 'Fresh Automation setup does not confer deletion authority.'
+  }
   $id = $OperationId.ToLowerInvariant()
   Assert-MaesterJournalGuid $id
   $matchingRecords = @($journal.records | Where-Object { $_.operationId -ceq $id })

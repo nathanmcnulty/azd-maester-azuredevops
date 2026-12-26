@@ -7,7 +7,7 @@ Describe 'Azure DevOps runtime package integrity' {
 
   It 'locks each required and optional module to one exact version and SHA-256' {
     $required = @('Az.Accounts', 'Az.Storage', 'Az.Websites', 'Microsoft.Graph.Authentication',
-      'Maester', 'Pester', 'NuGet', 'PackageManagement', 'PowerShellGet',
+      'Maester', 'Pester', 'PackageManagement', 'PowerShellGet',
       'ExchangeOnlineManagement', 'MicrosoftTeams')
     @($lock.packages.name | Sort-Object -Unique).Count | Should -Be $required.Count
     foreach ($name in $required) {

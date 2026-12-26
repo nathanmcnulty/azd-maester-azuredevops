@@ -5,13 +5,13 @@ Describe 'Reviewed canonical component and permission evidence' {
     $hooks = @($lock.components | Where-Object id -eq 'maester-azd-hooks')[0]
   }
   It 'pins the reviewed consent components and validates every vendored hash' {
-    $hooks.version | Should -Be '4.4.5'
+    $hooks.version | Should -Be '4.5.2'
     $hooks.sourceRepository | Should -Be 'https://github.com/nathanmcnulty/azd-reference'
-    $hooks.sourceRevision | Should -Be 'd50af87ef8398f3850dbf91154ece1bcbfa4405b'
-    $hooks.files.Count | Should -Be 13
+    $hooks.sourceRevision | Should -Be '7a9acb61881b9be057f17e8c39d97ca9f68c0679'
+    $hooks.files.Count | Should -Be 14
     $coordinator = @($lock.components | Where-Object id -eq 'graph-delegated-authentication')[0]
-    $coordinator.version | Should -Be '1.1.0'
-    $coordinator.sourceRevision | Should -Be '552ade2f0267e6872bd681f9a1d8a67ac72d055b'
+    $coordinator.version | Should -Be '1.2.0'
+    $coordinator.sourceRevision | Should -Be '7a9acb61881b9be057f17e8c39d97ca9f68c0679'
     foreach ($file in @($lock.components | ForEach-Object files)) {
       (Get-FileHash -LiteralPath (Join-Path $root $file.target) -Algorithm SHA256).Hash.ToLowerInvariant() | Should -Be $file.sha256
     }
@@ -76,7 +76,7 @@ Describe 'Owned cleanup authority stays separately declared' {
 }
 
 Describe 'Consent documentation follows distinct component pins' {
-  It 'documents the current hooks version separately from the unchanged coordinator' {
+  It 'documents the current hooks version and coordinator versions separately' {
     $root = Split-Path $PSScriptRoot -Parent
     $lock = Get-Content (Join-Path $root 'azd-components.lock.json') -Raw | ConvertFrom-Json
     $hooks = $lock.components | Where-Object id -EQ 'maester-azd-hooks'
