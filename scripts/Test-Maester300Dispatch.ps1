@@ -5,13 +5,15 @@
 param(
   [Parameter(Mandatory)][string]$Approval,
   [Parameter(Mandatory)][string]$Effective,
+  [Parameter(Mandatory)][string]$EndpointStatement,
   [Parameter(Mandatory)][Collections.IDictionary]$Proposal,
+  [Parameter(Mandatory)][Collections.IDictionary]$QueueRequest,
   [Parameter(Mandatory)][securestring]$AdoReadToken,
   [Parameter(Mandatory)][string]$MaesterPackagePath
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-Import-Module (Join-Path $PSScriptRoot 'Maester.Scope300.psm1')
+$scopeModule = Import-Module (Join-Path $PSScriptRoot 'Maester.Scope300.psm1') -PassThru
 Import-Module (Join-Path $PSScriptRoot 'Maester.Assessment300.psm1')
 
 function Assert-DispatchValue($Value,$Expected) {
@@ -31,8 +33,62 @@ function Read-DispatchSource([string]$Path,[switch]$File) {
       return ,$response.Content
     }
     if ($response.Content -isnot [string]) { throw }
-    $response.Content | ConvertFrom-Json -Depth 64 -DateKind String
+    $options = [Text.Json.JsonDocumentOptions]@{ AllowDuplicateProperties=$false; MaxDepth=64 }
+    $document = [Text.Json.JsonDocument]::Parse($response.Content,$options)
+    try {
+      if ($document.RootElement.ValueKind -ne 'Object') { throw }
+      $item = $response.Content | ConvertFrom-Json -Depth 64 -DateKind String
+      if ($item.PSObject.Properties.Name -imatch '^(?:error|errors|@odata\.nextLink|nextLink|continuationToken)$') { throw }
+      $item
+    } finally { $document.Dispose() }
   } catch { throw 'dispatch.readUnavailable' }
+}
+
+function Assert-DispatchEndpoint($Endpoint) {
+  $owner = $endpointApproval.value
+  Assert-DispatchValue $Endpoint.id $p.endpointId
+  Assert-DispatchValue $Endpoint.name $p.connection
+  if ($Endpoint.type -isnot [string] -or ![string]::Equals($Endpoint.type,'AzureRM',[StringComparison]::OrdinalIgnoreCase) -or
+      $Endpoint.isReady -isnot [bool] -or !$Endpoint.isReady -or $Endpoint.isShared -isnot [bool] -or $Endpoint.isShared -or
+      $Endpoint.data.isDraft -isnot [bool] -or $Endpoint.data.isDraft -or
+      $Endpoint.serviceEndpointProjectReferences -isnot [array] -or $Endpoint.serviceEndpointProjectReferences.Count -ne 1) {
+    throw 'dispatch.endpointUnavailable'
+  }
+  $reference = $Endpoint.serviceEndpointProjectReferences[0]
+  Assert-DispatchValue $reference.name $p.connection
+  Assert-DispatchValue $reference.projectReference.id $p.projectId
+  Assert-DispatchValue $reference.projectReference.name $owner.projectName
+  Assert-DispatchValue $Endpoint.url 'https://management.azure.com/'
+  Assert-DispatchValue $Endpoint.data.subscriptionId $p.subscriptionId
+  Assert-DispatchValue $Endpoint.data.environment 'AzureCloud'
+  Assert-DispatchValue $Endpoint.data.scopeLevel 'Subscription'
+  Assert-DispatchValue $Endpoint.authorization.scheme 'WorkloadIdentityFederation'
+  $parameters = $Endpoint.authorization.parameters
+  Assert-DispatchValue $parameters.tenantid $p.tenantId
+  Assert-DispatchValue $parameters.serviceprincipalid $p.clientId
+  Assert-DispatchValue $parameters.scope $owner.resourceGroupScope
+  Assert-DispatchValue $parameters.workloadIdentityFederationIssuer $owner.issuer
+  Assert-DispatchValue $parameters.workloadIdentityFederationSubject $owner.subject
+}
+
+function Assert-DispatchAuthorization {
+  $path = "$($p.projectId)/_apis/serviceendpoint/endpoints"
+  $name = [uri]::EscapeDataString($p.connection)
+  $named = Read-DispatchSource "$($path)?endpointNames=$name&api-version=7.1"
+  if ($named.count -isnot [long] -or $named.count -ne 1 -or $named.value -isnot [array] -or $named.value.Count -ne 1) {
+    throw 'dispatch.ambiguousEndpoint'
+  }
+  Assert-DispatchEndpoint $named.value[0]
+  Assert-DispatchEndpoint (Read-DispatchSource "$path/$($p.endpointId)?api-version=7.1")
+  $resources = @{endpoint=$p.endpointId; repository="$($p.projectId).$($p.repositoryId)"}
+  foreach ($kind in $resources.Keys) {
+    $id = $resources[$kind]
+    $response = Read-DispatchSource "$($p.projectId)/_apis/pipelines/pipelinePermissions/$kind/$($id)?api-version=7.1-preview.1"
+    # Use the setup inventory parser only. No access planner or mutation helper.
+    $state = & $bootstrap { param($raw,$type,$key) Get-MaesterAdoPermissionState $raw $type $key } $response $kind $id
+    $grants = @($state.pipelines | Where-Object authorized)
+    if ($grants.Count -ne 1 -or $grants[0].id -cne [string]$p.definitionId) { throw 'dispatch.pipelineAuthorization' }
+  }
 }
 
 function Assert-DispatchBinding {
@@ -41,6 +97,9 @@ function Assert-DispatchBinding {
   $project = Read-DispatchSource "_apis/projects/$($p.projectId)?api-version=7.1"
   Assert-DispatchValue $project.id $p.projectId
   Assert-DispatchValue $project.visibility 'private'
+  Assert-DispatchValue $project.name $endpointApproval.value.projectName
+  Assert-DispatchValue $project.state 'wellFormed'
+  Assert-DispatchAuthorization
   $d = Read-DispatchSource "$($p.projectId)/_apis/build/definitions/$($p.definitionId)?api-version=7.1"
   if ($d.id -isnot [long] -or $d.id -ne $p.definitionId -or $d.revision -isnot [long] -or $d.revision -ne $p.revision -or
       $d.process.type -isnot [long] -or $d.process.type -ne 2) { throw 'dispatch.definitionMismatch' }
@@ -68,7 +127,7 @@ function Assert-DispatchBinding {
 function Assert-DispatchPlan {
   # Reconstruct the complete manual selection. Reject additional queue inputs.
   $expected = @{
-    organization=$p.organization; projectId=$p.projectId; definitionId=$p.definitionId; revision=$p.revision
+    endpointId=$p.endpointId; organization=$p.organization; projectId=$p.projectId; definitionId=$p.definitionId; revision=$p.revision
     repositoryId=$p.repositoryId; ref=$p.ref; commit=$p.commit; yaml=$p.yaml; parameters=$p.parameters
     exchange=$p.exchange; teams=$p.teams; azure=$p.azure; storageId=$p.storageId; connection=$p.connection
     tenantId=$p.tenantId; clientId=$p.clientId; failOnFindings=$p.failOnFindings
@@ -86,6 +145,25 @@ function Assert-DispatchPlan {
     }
   }
   Compare-InputMap $Proposal $expected
+
+  # Inspect exact bytes supplied for review. Never send the proposed request.
+  $uri = "$base/$($p.projectId)/_apis/pipelines/$($p.definitionId)/runs?pipelineVersion=$($p.revision)&api-version=7.1"
+  if ($QueueRequest.psbase.Count -ne 3 -or $QueueRequest.body -isnot [byte[]] -or
+      !$QueueRequest.body.Length -or $QueueRequest.body.Length -gt 16384) { throw 'dispatch.request' }
+  foreach ($key in 'method','uri','body') {
+    if ([array]::IndexOf([object[]]$QueueRequest.psbase.Keys,$key) -lt 0) { throw 'dispatch.request' }
+  }
+  Assert-DispatchValue $QueueRequest.method 'POST'
+  Assert-DispatchValue $QueueRequest.uri $uri
+  $bytes = [byte[]]$QueueRequest.body.Clone()
+  $prefix = [Text.Encoding]::UTF8.GetBytes("POST`n$uri`n")
+  $hash = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([byte[]]($prefix + $bytes)))
+  Assert-DispatchValue $hash $endpointApproval.value.requestSha256
+  $body = & $scopeModule { param($raw) Read-ScopeJson $raw } $bytes
+  Compare-InputMap $body @{
+    resources=@{repositories=@{self=@{refName=$p.ref; version=$p.commit}}}
+    templateParameters=$p.parameters
+  }
   $catalog = Get-Maester300ScopeCatalog -MaesterPackagePath $MaesterPackagePath
   $excluded = Get-Maester300ExcludedTestIdsForDisabledWorkloads -Catalog $catalog -IncludeExchange $p.exchange -IncludeTeams $p.teams -IncludeAzure $p.azure
   Assert-Maester300Selection -Scope $scope -Workloads $p.workloads -Exclusions $excluded
@@ -125,7 +203,11 @@ function Assert-DispatchFiles {
     $digest = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))
     Assert-DispatchValue $digest $p.files[$path]
     if ($path -ceq $p.yaml) { $content = $yaml }
-    elseif ($path -ceq 'maester300-pester-ids.json' -or $path.StartsWith('Custom/',[StringComparison]::Ordinal)) { continue }
+    elseif ($path -ceq 'maester300-pester-ids.json') {
+      $null = ConvertFrom-Maester300PesterProfile -Bytes $bytes
+      continue
+    }
+    elseif ($path.StartsWith('Custom/',[StringComparison]::Ordinal)) { continue }
     else { $content = Get-Content -LiteralPath (Join-Path $root $path) -Raw }
     Assert-DispatchValue $digest ([Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($content))))
   }
@@ -133,6 +215,8 @@ function Assert-DispatchFiles {
 
 try {
   $scope = Read-Maester300Scope -Phase dispatch -Approval $Approval -Effective $Effective
+  $endpointApproval = Read-Maester300EndpointApproval -Scope $scope -EndpointApproval $EndpointStatement
+  $bootstrap = Import-Module (Join-Path $PSScriptRoot 'Maester-AdoBootstrap.psm1') -Scope Local -PassThru
   $p = $scope.Plan
   $root = Split-Path $PSScriptRoot -Parent
   $base = "https://dev.azure.com/$($p.organization)"
@@ -144,7 +228,12 @@ try {
   Assert-DispatchValue $target.ResourceId $p.storageId
   Assert-Maester300PrivateArchive -Target $target
   Assert-DispatchBinding
-  Get-Maester300ScopeReceipt $scope
+  $receipt = Get-Maester300ScopeReceipt $scope
+  $receipt.requestSha256 = $endpointApproval.value.requestSha256
+  $receipt.endpointApprovalSha256 = $endpointApproval.digest
+  $receipt.expires = [math]::Min($receipt.expires,$endpointApproval.value.expires)
+  if ($receipt.expires -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) { throw 'dispatch.expired' }
+  $receipt
 } catch {
   # Strip request URLs, provider bodies and credentials from operator output.
   $code = $_.Exception.Message

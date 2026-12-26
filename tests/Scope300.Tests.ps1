@@ -14,6 +14,7 @@ BeforeAll {
       $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddMinutes(-5),[DateTimeOffset]::UtcNow.AddHours(1))
     } finally { $key.Dispose() }
   }
+  $endpointOwner = New-TestSigner
   $owner = New-TestSigner
   $observer = New-TestSigner
   function New-Statement($Certificate,$Text) {
@@ -44,10 +45,12 @@ BeforeAll {
   }
   function Test-Dispatch {
     $inputs = New-Inputs
-    & $verifier @inputs -Proposal $proposal -AdoReadToken (ConvertTo-SecureString 'synthetic' -AsPlainText -Force) -MaesterPackagePath 'fixture'
+    $endpointProof.approvalSha256=$e.approvalSha256
+    $statement=New-Statement $endpointOwner ($endpointProof | ConvertTo-Json -Compress)
+    & $verifier @inputs -EndpointStatement $statement -Proposal $proposal -QueueRequest $request -AdoReadToken (ConvertTo-SecureString 'synthetic' -AsPlainText -Force) -MaesterPackagePath 'fixture'
   }
 }
-AfterAll { $owner.Dispose(); $observer.Dispose() }
+AfterAll { $endpointOwner.Dispose(); $owner.Dispose(); $observer.Dispose() }
 
 Describe 'Manual 3.0 scope and read-only preflight' {
   BeforeEach {
@@ -61,7 +64,7 @@ Describe 'Manual 3.0 scope and read-only preflight' {
     $p=@{
       kind='ado300.approval.v1'; issued=$now-10; expires=$now+900
       organization='fixture'; organizationId='55555555-5555-4555-8555-555555555555'; projectId='66666666-6666-4666-8666-666666666666'
-      definitionId=42; definitionName='Maester'; revision=7; repositoryId='77777777-7777-4777-8777-777777777777'
+      endpointId='88888888-8888-4888-8888-888888888888'; definitionId=42; definitionName='Maester'; revision=7; repositoryId='77777777-7777-4777-8777-777777777777'
       ref='refs/heads/main'; commit='a'*40; yaml='azure-pipelines.yml'; files=@{}
       parameters=@{maesterVersion='3.0.0';enableCustomTests=$false;approvedCheckout='none';approvedManifest='none'}
       tenantId=$tenant; clientId=$client; principalId=$principal; subscriptionId=$subscription
@@ -75,7 +78,14 @@ Describe 'Manual 3.0 scope and read-only preflight' {
       tenantId=$tenant; clientId=$client; principalId=$principal; graphRoles=@('Directory.Read.All','Policy.Read.All')
       workloads=@('Graph'); authorizationSha256=$p.authorizationSha256; buildId=$null; attempt=$null; tokenSha256=$null
     }
-    $proposal=@{}
+    $queueBody=@{resources=@{repositories=@{self=@{refName=$p.ref;version=$p.commit}}};templateParameters=$p.parameters.Clone()}
+    $request=@{method='POST';uri="https://dev.azure.com/fixture/$($p.projectId)/_apis/pipelines/42/runs?pipelineVersion=7&api-version=7.1"
+      body=[Text.Encoding]::UTF8.GetBytes(($queueBody|ConvertTo-Json -Depth 8 -Compress))}
+    $endpointProof=@{kind='ado300.endpoint.v1';issued=$now-5;expires=$now+600;endpointId=$p.endpointId;projectName='selected'
+      issuer="https://vstoken.dev.azure.com/$($p.organizationId)";subject='sc://fixture/selected/connection';audience='api://AzureADTokenExchange'
+      authorizedDefinitionId=42; resourceGroupScope="/subscriptions/$subscription/resourceGroups/rg-test"
+      requestSha256=Get-FixtureHash ([byte[]]([Text.Encoding]::UTF8.GetBytes("POST`n$($request.uri)`n")+$request.body))}
+    $proposal=@{endpointId=$p.endpointId}
     foreach ($key in 'organization','projectId','definitionId','revision','repositoryId','ref','commit','yaml','exchange','teams','azure','storageId','connection','tenantId','clientId','failOnFindings') {
       $proposal[$key]=$p[$key]
     }
@@ -103,7 +113,7 @@ Describe 'Manual 3.0 scope and read-only preflight' {
       MAESTER300_ARCHIVE_ID=$storage; MAESTER300_ARCHIVE_NAME='isolated'; MAESTER300_ARCHIVE_TENANT=$tenant
       MAESTER300_ARCHIVE_SUBSCRIPTION=$subscription; BUILD_REASON='Manual'; TF_BUILD='True'
     }
-    $global:scopeFixture=@{ pins=@{approval=@(Get-FixtureHash $owner.RawData);effective=@(Get-FixtureHash $observer.RawData)}
+    $global:scopeFixture=@{ endpoint=$endpointProof; permissions=0; endpoints=0; pins=@{endpoint=@(Get-FixtureHash $endpointOwner.RawData);approval=@(Get-FixtureHash $owner.RawData);effective=@(Get-FixtureHash $observer.RawData)}
       p=$p; texts=$texts; mode=''; definitions=0; reads=0; files=0; archive=0 }
     $f=$global:scopeFixture
     Mock Get-ScopeSignerPins -ModuleName Maester.Scope300 { $global:scopeFixture.pins }
@@ -117,9 +127,62 @@ Describe 'Manual 3.0 scope and read-only preflight' {
       if ($Method -ne 'Get' -or $MaximumRedirection -ne 0 -or $MaximumRetryCount -ne 0 -or $Uri.Host -cne 'dev.azure.com' -or
           !$Uri.AbsolutePath.StartsWith('/fixture/')) { throw 'Unexpected transport' }
       $headers=@{}
-      $project=@{id=$plan.projectId;visibility='private'}
+      $project=@{id=$plan.projectId;visibility='private';name='selected';state='wellFormed'}
       $repo=@{id=$plan.repositoryId;project=$project;defaultBranch=$plan.ref;type='TfsGit'}
       $obj=switch -Wildcard ($Uri.AbsolutePath) {
+        '*/serviceendpoint/endpoints*' {
+          $f.endpoints++
+          $byName=$Uri.AbsolutePath.EndsWith('/endpoints')
+          if ($byName -and $Uri.Query -cne '?endpointNames=connection&api-version=7.1') {throw 'wrong lookup'}
+          if (!$byName -and !$Uri.AbsolutePath.EndsWith("/endpoints/$($plan.endpointId)")) {throw 'wrong endpoint'}
+          $wif=@{tenantid=$plan.tenantId;serviceprincipalid=$plan.clientId;scope=$f.endpoint.resourceGroupScope
+            workloadIdentityFederationIssuer=$f.endpoint.issuer;workloadIdentityFederationSubject=$f.endpoint.subject}
+          $ep=@{id=$plan.endpointId;name='connection';type='AzureRM';isShared=$false;isReady=$true;url='https://management.azure.com/'
+            authorization=@{scheme='WorkloadIdentityFederation';parameters=$wif}
+            data=@{subscriptionId=$plan.subscriptionId;environment='AzureCloud';scopeLevel='Subscription';isDraft=$false}
+            serviceEndpointProjectReferences=@(@{name='connection';projectReference=$project})}
+          switch ($f.mode) {
+            'missing endpoint' { throw 'transport unavailable' }
+            'named id' { if ($byName) {$ep.id=$plan.repositoryId} }
+            'endpoint id' { if (!$byName) {$ep.id=$plan.repositoryId} }
+            'moved endpoint' { if ($f.endpoints -eq 4) {$ep.id=$plan.projectId} }
+            'missing client' { $wif.Remove('serviceprincipalid') }
+            'foreign client' { $wif.serviceprincipalid=$plan.tenantId }
+            'foreign tenant' { $wif.tenantid=$plan.clientId }
+            'scheme' { $ep.authorization.scheme='ServicePrincipal' }
+            'foreign scope' { $wif.scope+='/other' }
+            'foreign subject' { $wif.workloadIdentityFederationSubject+='X' }
+            'foreign issuer' { $wif.workloadIdentityFederationIssuer+='X' }
+            'shared' { $ep.isShared=$true }
+            'draft' { $ep.data.isDraft=$true }
+            'other subscription' { $ep.data.subscriptionId=$plan.tenantId }
+            'unready' { $ep.isReady='true' }
+            'missing project' { $ep.serviceEndpointProjectReferences=@() }
+          }
+          if ($byName) {
+            if ($f.mode -eq 'ambiguous name') { @{count=2;value=@($ep,$ep)} } else { @{count=1;value=@($ep)} }
+          } else { $ep }
+        }
+        '*/pipelinePermissions/*' {
+          $f.permissions++
+          $type=$Uri.Segments[-2].TrimEnd('/')
+          $id=if ($type -ceq 'repository') {"$($plan.projectId).$($plan.repositoryId)"} else {$plan.endpointId}
+          $perms=@{resource=@{type=$type;id=$id};allPipelines=@{authorized=$false};pipelines=@(@{id=42;authorized=$true})}
+          if ($type -ceq 'endpoint') {
+            switch ($f.mode) {
+              'wrong resource' {$perms.resource.id=$plan.projectId}
+              'denied' {$perms.pipelines[0].authorized=$false}
+              'missing inventory' {$perms.Remove('pipelines')}
+              'broad' {$perms.allPipelines.authorized=$true}
+              'duplicate' {$perms.pipelines+=@{id=42;authorized=$true}}
+              'unexpected authorization' {$perms.pipelines+=@{id=43;authorized=$true}}
+              'other pipeline' {$perms.pipelines[0].id=43}
+              'partial permissions' {$perms.continuationToken=$null}
+              'changed permission' {if ($f.permissions -gt 2){$perms.pipelines=@()}}
+            }
+          } elseif ($f.mode -eq 'repository denied') { $perms.pipelines=@() }
+          $perms
+        }
         '*/connectionData' { @{instanceId=$plan.organizationId} }
         '*/projects/*' { if ($f.mode -eq 'public project') {$project.visibility='public'}; $project }
         '*/definitions/42' {
@@ -169,6 +232,10 @@ Describe 'Manual 3.0 scope and read-only preflight' {
   It 'verifies the exact manual proposal twice around commit-bound reads and emits only a receipt' {
     $result=Test-Dispatch
     $result.phase | Should -BeExactly dispatch
+    $result.requestSha256 | Should -BeExactly $endpointProof.requestSha256
+    $result.endpointApprovalSha256 | Should -Match '^[0-9a-f]{64}$'
+    $f.permissions | Should -Be 4
+    $f.endpoints | Should -Be 4
     $result.roleCount | Should -Be 2
     $result.fileCount | Should -Be 13
     $f.definitions | Should -Be 2
@@ -176,6 +243,87 @@ Describe 'Manual 3.0 scope and read-only preflight' {
     $f.files | Should -Be 13
     ($result | ConvertTo-Json) | Should -Not -Match "private|synthetic|isolated|Directory.Read.All|$client|$tenant"
     Should -Invoke Invoke-WebRequest -Times 0 -Exactly -ParameterFilter { $Method -ne 'Get' }
+  }
+
+  It 'rejects signed profile bytes in both dispatch and the runtime parser for <_>' -ForEach @(
+      '{"Unexpected":"fixture"}','[]','[42]','["FIXTURE.1","FIXTURE.1"]','["not-an-id"]','["FIXTURE.1",null]') {
+    $bad=$_
+    $texts['maester300-pester-ids.json']=$bad
+    $p.files['maester300-pester-ids.json']=Get-TextHash $bad
+    { Test-Dispatch } | Should -Throw '*expectedPesterIdsInvalid*'
+    $directory=Join-Path $TestDrive 'profile'
+    $null=New-Item -ItemType Directory "$directory/Custom" -Force
+    [IO.File]::WriteAllText("$directory/Custom/Policy.Tests.ps1",'Describe fixture {}')
+    [IO.File]::WriteAllText("$directory/maester300-pester-ids.json",$bad)
+    { Get-Maester300CustomProfile -ProjectRoot $directory } | Should -Throw '*expectedPesterIdsInvalid*'
+  }
+
+  It 'requires the approved WIF endpoint and complete selected pipeline authorization for <_>' -ForEach @(
+      'missing endpoint','named id','endpoint id','moved endpoint','ambiguous name','missing client','foreign client','foreign tenant',
+      'scheme','foreign scope','foreign subject','foreign issuer','shared','draft','other subscription','unready','missing project',
+      'wrong resource','denied','missing inventory','broad','duplicate','unexpected authorization','other pipeline',
+      'partial permissions','changed permission','repository denied') {
+    $f.mode=$_
+    { Test-Dispatch } | Should -Throw
+    $f.endpoints | Should -BeGreaterThan 0
+    Should -Invoke Invoke-WebRequest -Times 0 -Exactly -ParameterFilter { $Method -ne 'Get' }
+  }
+
+  It 'requires a distinct current owner statement for <_>' -ForEach @(
+      'no endpoint owner','same signer','stale','other endpoint','other definition','missing audience','wrong issuer','wrong scope') {
+    switch ($_) {
+      'no endpoint owner' { $f.pins.endpoint=@() }
+      'same signer' { $f.pins.approval+=$f.pins.endpoint[0] }
+      'stale' { $endpointProof.expires=$now-1 }
+      'other endpoint' { $endpointProof.endpointId=$p.projectId }
+      'other definition' { $endpointProof.authorizedDefinitionId=99 }
+      'missing audience' { $endpointProof.Remove('audience') }
+      'wrong issuer' { $endpointProof.issuer='https://other.invalid' }
+      'wrong scope' { $endpointProof.resourceGroupScope+='/other' }
+    }
+    { Test-Dispatch } | Should -Throw
+    $f.reads | Should -Be 0
+  }
+
+  It 'binds an opaque Entra subject to the approved tenant, organization and endpoint' {
+    $endpointProof.issuer="https://login.microsoftonline.com/$tenant/v2.0"
+    $endpointProof.subject="opaque/sc/$($p.organizationId)/$($p.endpointId)"
+    (Test-Dispatch).phase | Should -BeExactly dispatch
+    $endpointProof.subject+='/other'
+    { Test-Dispatch } | Should -Throw '*endpointSubject*'
+  }
+
+  It 'rejects a changed or overbroad proposed queue request before transport for <_>' -ForEach @(
+      'method','url','revision','commit','case','variables','stage override','resource override','yaml override','parameter override',
+      'other version','custom','duplicate key','body bytes','headers','unknown parameter','extra repository','nonboolean','missing body') {
+    $scenario=$_
+    switch ($scenario) {
+      'method' { $request.method='GET' }
+      'url' { $request.uri=$request.uri.Replace('/42/','/43/') }
+      'revision' { $request.uri=$request.uri.Replace('Version=7','Version=8') }
+      'commit' { $queueBody.resources.repositories.self.version='c'*40 }
+      'case' { $queueBody.resources.repositories.self.refName='refs/heads/Main' }
+      'variables' { $queueBody.variables=@{ClientId=@{value='override'}} }
+      'stage override' { $queueBody.stagesToSkip=@('MaesterRun') }
+      'resource override' { $queueBody.resources.repositories.self.token='override' }
+      'yaml override' { $queueBody.yamlOverride='trigger: none' }
+      'parameter override' { $queueBody.templateParameters.approvedManifest='other' }
+      'other version' { $queueBody.templateParameters.maesterVersion='2.2.0' }
+      'custom' { $queueBody.templateParameters.enableCustomTests=$true }
+      'headers' { $request.headers=@{} }
+      'unknown parameter' { $queueBody.templateParameters.extra=$false }
+      'extra repository' { $queueBody.resources.repositories.other=@{} }
+      'nonboolean' { $queueBody.templateParameters.enableCustomTests='false' }
+    }
+    $json=$queueBody | ConvertTo-Json -Depth 10 -Compress
+    if ($scenario -eq 'duplicate key') { $json=$json.Replace('"resources":','"resources":{},"resources":') }
+    $request.body=[Text.Encoding]::UTF8.GetBytes($json)
+    # Even a signed digest must not legitimize an unauthorized body or target.
+    $endpointProof.requestSha256=Get-FixtureHash ([byte[]]([Text.Encoding]::UTF8.GetBytes("$($request.method)`n$($request.uri)`n")+$request.body))
+    if ($scenario -eq 'body bytes') { $request.body=[Text.Encoding]::UTF8.GetBytes("$json ") }
+    if ($scenario -eq 'missing body') { $request.Remove('body') }
+    { Test-Dispatch } | Should -Throw
+    $f.reads | Should -Be 0
   }
 
   It 'checks signed scope, provider token roles and connected identities' {
@@ -344,7 +492,7 @@ Describe 'Manual 3.0 scope and read-only preflight' {
 Describe 'Production trust boundary' {
   It 'denies a self-supplied dispatch packet before any ADO read' {
     Mock Invoke-WebRequest { throw 'unexpected read' }
-    { & $verifier -Approval 'self' -Effective 'self' -Proposal @{ version='3.0.0' } -AdoReadToken (ConvertTo-SecureString 'synthetic' -AsPlainText -Force) -MaesterPackagePath 'fixture' } |
+    { & $verifier -Approval 'self' -Effective 'self' -EndpointStatement 'self' -QueueRequest @{method='POST'} -Proposal @{ version='3.0.0' } -AdoReadToken (ConvertTo-SecureString 'synthetic' -AsPlainText -Force) -MaesterPackagePath 'fixture' } |
       Should -Throw '*scope.approvalAuthorityUnavailable*'
     Should -Invoke Invoke-WebRequest -Times 0 -Exactly
   }

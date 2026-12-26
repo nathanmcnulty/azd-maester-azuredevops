@@ -702,6 +702,20 @@ function Assert-MaesterPesterEngineEvidence {
 }
 
 
+function ConvertFrom-Maester300PesterProfile {
+  param([Parameter(Mandatory)][byte[]]$Bytes)
+
+  $ids = [Text.UTF8Encoding]::new($false,$true).GetString($Bytes).TrimStart([char]0xfeff) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+  if ($ids -isnot [array] -or $ids.Count -eq 0) { throw 'assessment.expectedPesterIdsInvalid' }
+  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($id in $ids) {
+    if ($id -isnot [string] -or $id -cnotmatch '^[a-zA-Z][a-zA-Z0-9_-]*(\.[a-zA-Z0-9_-]+)+\z' -or -not $seen.Add($id)) {
+      throw 'assessment.expectedPesterIdsInvalid'
+    }
+  }
+  return ,([string[]]$ids)
+}
+
 function Get-Maester300CustomProfile {
   param([Parameter(Mandatory)][string]$ProjectRoot)
 
@@ -717,14 +731,7 @@ function Get-Maester300CustomProfile {
     throw 'assessment.customProfileInvalid'
   }
 
-  $ids = Get-Content -LiteralPath $manifest.FullName -Raw -ErrorAction Stop | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
-  if ($ids -isnot [array] -or $ids.Count -eq 0) { throw 'assessment.expectedPesterIdsInvalid' }
-  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-  foreach ($id in $ids) {
-    if ($id -isnot [string] -or $id -cnotmatch '^[a-zA-Z][a-zA-Z0-9_-]*(\.[a-zA-Z0-9_-]+)+\z' -or -not $seen.Add($id)) {
-      throw 'assessment.expectedPesterIdsInvalid'
-    }
-  }
+  $ids = ConvertFrom-Maester300PesterProfile -Bytes ([IO.File]::ReadAllBytes($manifest.FullName))
   [pscustomobject]@{ TestsPath = $root.FullName; ExpectedPesterIds = [string[]]$ids }
 }
 
@@ -1147,4 +1154,4 @@ function Assert-Maester300Artifact {
   }
 }
 
-Export-ModuleMember -Function New-Maester300Artifact, Assert-Maester300Artifact, Get-Maester300PinnedCatalog, Assert-Maester300GraphContext, Assert-Maester300PrivateAdoProject, Get-Maester300ArchiveTarget, Assert-Maester300PrivateArchive, Publish-Maester300Archive, Assert-Maester300PublicationFiles, New-Maester300ReportArchive, Get-Maester300ExcludedTestIdsForDisabledWorkloads, Get-Maester300CustomProfile, Get-MaesterAssessmentEvidence, Invoke-Maester300WithEngineEvidence
+Export-ModuleMember -Function ConvertFrom-Maester300PesterProfile, New-Maester300Artifact, Assert-Maester300Artifact, Get-Maester300PinnedCatalog, Assert-Maester300GraphContext, Assert-Maester300PrivateAdoProject, Get-Maester300ArchiveTarget, Assert-Maester300PrivateArchive, Publish-Maester300Archive, Assert-Maester300PublicationFiles, New-Maester300ReportArchive, Get-Maester300ExcludedTestIdsForDisabledWorkloads, Get-Maester300CustomProfile, Get-MaesterAssessmentEvidence, Invoke-Maester300WithEngineEvidence

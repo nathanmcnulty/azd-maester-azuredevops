@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 # only change in reviewed source. Neither queue parameters nor a digest sent
 # with a packet are trust anchors.
 function Get-ScopeSignerPins {
-  @{ approval = @(); effective = @() }
+  @{ approval = @(); effective = @(); endpoint = @() }
 }
 
 function Get-ScopeHash([byte[]]$Bytes) {
@@ -35,7 +35,8 @@ function Read-ScopeStatement($Envelope, $Purpose) {
     $certificate = $signer.Certificate
     $pin = Get-ScopeHash $certificate.RawData
     $now = [datetime]::UtcNow
-    if ($pin -cnotin $pins[$Purpose] -or ($pin -cin $pins.approval -and $pin -cin $pins.effective) -or
+    $uses = @($pins.Keys | Where-Object { $pin -cin $pins[$_] })
+    if ($pin -cnotin $pins[$Purpose] -or $uses.Count -ne 1 -or
         $now -lt $certificate.NotBefore.ToUniversalTime() -or $now -ge $certificate.NotAfter.ToUniversalTime() -or
         $signer.DigestAlgorithm.Value -cne '2.16.840.1.101.3.4.2.1') { throw }
     # Direct certificate pins. No network chain discovery or interactive trust.
@@ -111,7 +112,7 @@ function Read-Maester300Scope {
   $p = $approved.value
   $e = $observed.value
   Assert-ScopeFields $p @('kind','issued','expires','organization','organizationId','projectId','definitionId','revision',
-    'definitionName','repositoryId','ref','commit','yaml','files','parameters','connection','tenantId','clientId','principalId',
+    'definitionName','endpointId','repositoryId','ref','commit','yaml','files','parameters','connection','tenantId','clientId','principalId',
     'subscriptionId','storageId','storageName','exchange','teams','azure','failOnFindings','graphRoles','workloads',
     'authorizationSha256','exclusionsSha256','schedule')
   Assert-ScopeFields $e @('kind','issued','expires','approvalSha256','phase','tenantId','clientId','principalId','graphRoles',
@@ -121,7 +122,7 @@ function Read-Maester300Scope {
   Assert-ScopeEqual $e.phase $Phase
   Assert-ScopeEqual $e.approvalSha256 $approved.digest
   if ($e.issued -lt $p.issued) { throw 'scope.stale' }
-  foreach ($key in 'organizationId','projectId','repositoryId','tenantId','clientId','principalId','subscriptionId') {
+  foreach ($key in 'organizationId','projectId','endpointId','repositoryId','tenantId','clientId','principalId','subscriptionId') {
     $id = [guid]::Empty
     if ($p[$key] -isnot [string] -or ![guid]::TryParseExact($p[$key],'D',[ref]$id) -or $id -eq [guid]::Empty) { throw 'scope.id' }
     Assert-ScopeEqual $p[$key] $id.ToString('D')
@@ -192,6 +193,37 @@ function Read-Maester300Scope {
     if ($e.tokenSha256 -isnot [string] -or $e.tokenSha256 -cnotmatch '\A[a-f0-9]{64}\z') { throw 'scope.token' }
   }
   @{ Plan=$p; Observed=$e; Approval=$approved.digest; Evidence=$observed.digest }
+}
+
+function Read-Maester300EndpointApproval {
+  param($Scope,$EndpointApproval)
+  $attestation = Read-ScopeStatement $EndpointApproval endpoint
+  $proof = $attestation.value
+  $plan = $Scope.Plan
+  Assert-ScopeFields $proof @('kind','issued','expires','approvalSha256','endpointId','projectName','issuer','subject','audience','authorizedDefinitionId','resourceGroupScope','requestSha256')
+  Assert-ScopeTime $proof 86400
+  Assert-ScopeEqual $proof.approvalSha256 $Scope.Approval
+  Assert-ScopeEqual $proof.endpointId $plan.endpointId
+  Assert-ScopeEqual $proof.audience 'api://AzureADTokenExchange'
+  Assert-ScopeEqual $proof.resourceGroupScope $plan.storageId.Substring(0,$plan.storageId.IndexOf('/providers/',[StringComparison]::Ordinal))
+  if ($proof.requestSha256 -isnot [string] -or $proof.requestSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'scope.requestDigest' }
+  if ($proof.issued -lt $plan.issued -or $proof.authorizedDefinitionId -isnot [long] -or
+      $proof.authorizedDefinitionId -ne $plan.definitionId -or $proof.projectName -isnot [string] -or
+      $proof.projectName -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9 _.-]{0,127}\z') { throw 'scope.endpointApproval' }
+
+  # Mirror the two exact issuer/subject forms in the existing bootstrap.
+  if ($proof.issuer -ceq "https://vstoken.dev.azure.com/$($plan.organizationId)") {
+    Assert-ScopeEqual $proof.issuer "https://vstoken.dev.azure.com/$($plan.organizationId)"
+    Assert-ScopeEqual $proof.subject "sc://$($plan.organization)/$($proof.projectName)/$($plan.connection)"
+  } else {
+    Assert-ScopeEqual $proof.issuer "https://login.microsoftonline.com/$($plan.tenantId)/v2.0"
+    $suffix = "/sc/$($plan.organizationId)/$($plan.endpointId)"
+    if ($proof.subject -isnot [string] -or $proof.subject -match '[\s\x00-\x1f\x7f]' -or
+        $proof.subject.Length -le $suffix.Length -or !$proof.subject.EndsWith($suffix,[StringComparison]::Ordinal)) {
+      throw 'scope.endpointSubject'
+    }
+  }
+  $attestation
 }
 
 function Assert-Maester300Job {
@@ -309,4 +341,4 @@ function Get-Maester300ScopeCatalog {
   $catalog
 }
 
-Export-ModuleMember -Function Get-Maester300ScopeCatalog, Read-Maester300Scope, Assert-Maester300Job, Assert-Maester300Access, Assert-Maester300Selection, Get-Maester300ScopeReceipt
+Export-ModuleMember -Function Read-Maester300EndpointApproval, Get-Maester300ScopeCatalog, Read-Maester300Scope, Assert-Maester300Job, Assert-Maester300Access, Assert-Maester300Selection, Get-Maester300ScopeReceipt

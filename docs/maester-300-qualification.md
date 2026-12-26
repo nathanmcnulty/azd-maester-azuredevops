@@ -95,7 +95,7 @@ the administrator, including which grants predated the migration.
 
 ## Manual 3.0 scope review and dispatch hold
 
-**Dispatch remains blocked.** The owner and effective-access signer registries
+**Dispatch remains blocked.** All three signer registries
 are empty. The current Windows AzureCLI task acquires a new Graph token after
 the job starts. There is no qualified independent observer for that token
 and no channel delivering its job-bound statement. A static variable prepared
@@ -128,7 +128,7 @@ The following is the input contract for a separately authorized inspection.
 The proposal is a dictionary with exactly these keys.
 
 - `organization`, `projectId`, `definitionId`, `revision`, `repositoryId`,
-  `ref`, `commit`, `yaml`. Use integer definition coordinates,
+  `ref`, `commit`, `yaml`, `endpointId`. Use integer definition coordinates,
   `refs/heads/...`, the full lowercase commit ID and the relative YAML path.
 - `tenantId`, `clientId`, `connection`, `storageId` and the four Boolean
   settings `exchange`, `teams`, `azure`, `failOnFindings`.
@@ -138,6 +138,7 @@ The proposal is a dictionary with exactly these keys.
 ```powershell
 $receipt = ./scripts/Test-Maester300Dispatch.ps1 -Proposal $proposal `
   -Approval $ownerStatement -Effective $dispatchStatement `
+  -EndpointStatement $endpointStatement -QueueRequest $proposedRequest `
   -AdoReadToken $existingReadToken -MaesterPackagePath $localPinnedPackage
 $receipt | ConvertTo-Json -Compress
 ```
@@ -153,6 +154,45 @@ inspection. It repeats provider identity, definition and ref reads after
 checking private ARM storage. A passing result is a point-in-time observation.
 It cannot guarantee later immutability, access or queue selection.
 
+### Endpoint owner and exact request
+
+The dispatch verifier also requires a separately signed
+`ado300.endpoint.v1` statement. Its signer pin is distinct from the approval
+and effective-access pins. The statement binds `issued`, `expires`, `kind`,
+`approvalSha256`, `endpointId`, `projectName`, `issuer`, `subject`, `audience`
+(`api://AzureADTokenExchange`), `authorizedDefinitionId`, `resourceGroupScope`
+and `requestSha256`. Its approval digest covers the exact scope approval.
+The endpoint scope must be the resource group of the bound account.
+A signed audience does not verify an Entra federated credential. Independent
+trust and access evidence remains required.
+
+The verifier checks the named connection and reads its approved GUID
+directly in the selected project, twice. It requires a ready, nonshared,
+nondraft AzureRM WIF endpoint with the exact project reference, tenant,
+client, subscription, public Azure environment, resource group, issuer and
+subject. The existing bootstrap inventory parser checks pipeline permissions
+for the endpoint and repository. Only the approved definition can have an
+active grant in these inventories. Broad, missing, unreadable or ambiguous
+grants stop this review. Do not grant or remove access to satisfy it.
+
+`QueueRequest` has exactly three fields. `method` is the literal `POST`,
+`uri` is the exact UTF-8 string
+`https://dev.azure.com/<organization>/<projectId>/_apis/pipelines/<definitionId>/runs?pipelineVersion=<revision>&api-version=7.1`
+and `body` is a byte array of the proposed UTF-8 JSON. The only allowed body
+members are `resources.repositories.self` with exactly `refName` and
+`version` matching the approved ref and commit, and `templateParameters`
+matching the four approved parameters. No variable, stage, header, resource
+or YAML overrides are accepted. The digest is lowercase SHA-256 of the method,
+LF, exact URI, LF and unmodified body bytes. The private receipt includes
+this digest and the endpoint statement digest. Dispatch and runtime parse
+expected Pester IDs with the same strict parser.
+
+The request is data only. The verifier sends only GETs. It does not enforce
+the inspected request at queue time or prove the absence of external
+overrides, protected resource changes, variable groups or UI edits. The
+runtime does not consume this receipt. Keep queue attribution, native endpoint
+response shapes, federation, effective access and hosted execution on hold.
+
 ### Independent evidence contract
 
 `Maester.Scope300.psm1` verifies base64-encoded, encapsulated CMS statements
@@ -160,7 +200,7 @@ using SHA-256 and distinct pinned signing certificates. Pins are SHA-256 of
 the certificate DER in trusted reviewed source. There are no production pins
 or signing commands. Queue values, the source repository, setup's approval
 hash, synthetic test keys and environment variables cannot supply trust.
-Both documents use UTF-8 JSON, unique properties and integer Unix times.
+All statements use UTF-8 JSON, unique properties and integer Unix times.
 The proposed maximum approval lifetime is one day and the maximum observation
 lifetime is 15 minutes. Actual owner policy and key management remain open.
 
