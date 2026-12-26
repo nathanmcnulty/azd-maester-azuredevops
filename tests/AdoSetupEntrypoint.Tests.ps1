@@ -379,6 +379,48 @@ if ($Apply) {
     Should -Invoke Open-MaesterOwnershipJournal -Times 0 -Exactly
   }
 
+  It 'stops on incomplete endpoint wire evidence in actual bootstrap apply before any write for <_>' -ForEach @(
+    'partial HTTP','empty header','missing value','null value','empty object','array root','duplicate key','wrong count',
+    'null row','nested array','null token','empty next','odata','null error','empty errors','wrong project','array id'
+  ) {
+    $scenario=$_
+    $f=$global:AdoEntrypointFixture
+    $f.Repository=$null
+    $plan=Invoke-OfflineAdoEntrypoint @{ Bootstrap=$true } -ActualFile
+    $plan.details.operations.kind | Should -BeExactly Repository
+    $wire=[pscustomobject]@{StatusCode=200;Headers=@{};Content=(@{value=@($f.Endpoint)}|ConvertTo-Json -Depth 12 -Compress)}
+    $expected='*endpoint inventory*'
+    switch ($scenario) {
+      'partial HTTP' { $wire.StatusCode=206 }
+      'empty header' { $wire.Headers['X-MS-CONTINUATIONTOKEN']=@() }
+      'missing value' { $wire.Content='{"count":0}' }
+      'null value' { $wire.Content='{"value":null}' }
+      'empty object' { $wire.Content='{"value":[{}]}' }
+      'array root' { $wire.Content='['+$wire.Content+']' }
+      'duplicate key' { $wire.Content='{"VaLuE":[],'+$wire.Content.Substring(1) }
+      'wrong count' { $wire.Content='{"count":2,'+$wire.Content.Substring(1) }
+      'null row' { $wire.Content='{"value":[null]}' }
+      'nested array' { $wire.Content='{"value":[[]]}' }
+      'null token' { $wire.Content='{"continuationToken":null,'+$wire.Content.Substring(1) }
+      'empty next' { $wire.Content='{"nextLink":"",'+$wire.Content.Substring(1) }
+      'odata' { $wire.Content='{"@odata.nextLink":null,'+$wire.Content.Substring(1) }
+      'null error' { $wire.Content='{"error":null,'+$wire.Content.Substring(1) }
+      'empty errors' { $wire.Content='{"Errors":[],'+$wire.Content.Substring(1) }
+      'wrong project' { $wire.Content=$wire.Content.Replace($f.Project.id,$f.Endpoint.id); $expected='*belong only to the selected project*' }
+      'array id' { $wire.Content=$wire.Content.Replace('"'+$f.Endpoint.id+'"','["'+$f.Endpoint.id+'"]') }
+    }
+    $f.EndpointWire=$wire
+    Mock Get-AzureDevOpsAccessToken -ModuleName Maester-AdoBootstrap { 'offline-token' }
+    Mock Invoke-WebRequest -ModuleName Maester-AdoBootstrap { $global:AdoEntrypointFixture.EndpointWire }
+    Mock Invoke-MaesterAdoRequest -ModuleName Maester-AdoBootstrap {
+      & $global:AdoEntrypointTransportRequest -Uri $Uri -TenantId $TenantId
+    } -ParameterFilter { $Uri.Contains('/_apis/serviceendpoint/endpoints?endpointNames=') }
+    { Invoke-OfflineAdoEntrypoint @{ApplyBootstrap=$true;ApprovedBootstrapPlanHash=$plan.planHash} -ActualFile } | Should -Throw $expected
+    Assert-NoAdoEntrypointWrites
+    Should -Invoke Invoke-WebRequest -ModuleName Maester-AdoBootstrap -Times 1 -Exactly -ParameterFilter { $Method -eq 'GET' -and $MaximumRedirection -eq 0 }
+    Should -Invoke Register-MaesterExternalSetupStarted -Times 0 -Exactly
+  }
+
   It 'ignores an unrelated empty repository in both reuse and explicitly approved creation: <_>' -ForEach @('reuse','create') {
     $f = $global:AdoEntrypointFixture
     $f.OtherRepositories = @(@{ id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'; name = 'empty-unrelated'; project = $f.Project })

@@ -501,7 +501,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "681a2e5b8a36da909700c7ec5fbe30a2d046f9a266d4afcf5baa9704fbbf49a3"
         }
       ]
     },
@@ -531,7 +531,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "681a2e5b8a36da909700c7ec5fbe30a2d046f9a266d4afcf5baa9704fbbf49a3"
         }
       ]
     },
@@ -561,7 +561,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "681a2e5b8a36da909700c7ec5fbe30a2d046f9a266d4afcf5baa9704fbbf49a3"
         }
       ]
     },
@@ -591,7 +591,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "681a2e5b8a36da909700c7ec5fbe30a2d046f9a266d4afcf5baa9704fbbf49a3"
         }
       ]
     },
@@ -621,7 +621,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "681a2e5b8a36da909700c7ec5fbe30a2d046f9a266d4afcf5baa9704fbbf49a3"
         }
       ]
     },
@@ -651,7 +651,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "681a2e5b8a36da909700c7ec5fbe30a2d046f9a266d4afcf5baa9704fbbf49a3"
         }
       ]
     },
@@ -681,7 +681,7 @@
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "681a2e5b8a36da909700c7ec5fbe30a2d046f9a266d4afcf5baa9704fbbf49a3"
         }
       ]
     },

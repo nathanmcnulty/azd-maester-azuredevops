@@ -1,9 +1,11 @@
 BeforeAll {
   $root = Split-Path $PSScriptRoot -Parent
+  Import-Module (Join-Path $root 'scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1')
   Import-Module (Join-Path $root 'scripts/vendor/Azd.MaesterHooks/Maester-OwnershipJournal.psm1')
   Import-Module (Join-Path $root 'scripts/vendor/Azd.MaesterHooks/Maester-ConsentPlan.psm1') -Force
   Import-Module (Join-Path $root 'scripts/Maester-AdoBootstrap.psm1') -Force
   InModuleScope Maester-AdoBootstrap {
+    $script:realBootstrapRequest = (Get-Command Invoke-MaesterAdoRequest).ScriptBlock
     function script:Invoke-GraphRestRequest { param($Method, $Uri, $Body, $ContentType) throw 'Unmocked Graph tripwire.' }
     function script:Get-MaesterGraphSetupClientId { param($TenantId) '99999999-9999-4999-8999-999999999999' }
     function script:Add-TestAdoOwnership {
@@ -41,6 +43,33 @@ Describe 'Repository inventory transport before bootstrap' {
       { Invoke-MaesterAdoRequest -Uri $uri -TenantId 'fixture' } | Should -Throw '*requires HTTP 200 without continuation*'
       Should -Invoke Invoke-WebRequest -Times 1 -Exactly
       Should -Invoke Invoke-RestMethod -Times 0 -Exactly
+    }
+  }
+  It 'allows a complete empty endpoint wire inventory for an escaped name with or without a count' {
+    InModuleScope Maester-AdoBootstrap {
+      Mock Get-AzureDevOpsAccessToken { 'offline-token' }
+      Mock Invoke-RestMethod { throw 'Expected the exact endpoint reader.' }
+      Mock Invoke-WebRequest {
+        [pscustomobject]@{StatusCode=200;Headers=@{};Content=$script:emptyEndpoints}
+      }
+      $uri='https://dev.azure.com/org/My%20Project/_apis/serviceendpoint/endpoints?endpointNames=My%20Connection%26QA&api-version=7.1'
+      foreach ($script:emptyEndpoints in '{"count":0,"value":[]}','{"value":[]}') {
+        @(Get-MaesterAdoCollection -Uri $uri).Count | Should -Be 0
+      }
+      Should -Invoke Invoke-WebRequest -Times 2 -Exactly -ParameterFilter { $Method -eq 'GET' -and $MaximumRedirection -eq 0 }
+    }
+  }
+  It 'keeps unrelated routes outside the endpoint wire reader' {
+    InModuleScope Maester-AdoBootstrap {
+      Mock Invoke-AdoRestMethod {
+        if ($ExactEndpointInventory -or $ExactPermissionInventory) { throw 'Unexpected exact reader.' }
+        [pscustomobject]@{StatusCode=201;Content='{"id":"created"}';ContinuationToken=$null}
+      }
+      $root='https://dev.azure.com/org/project/_apis'
+      foreach ($path in 'serviceendpoint/endpoints','git/repositories','pipelines') {
+        (Invoke-MaesterAdoRequest -Method POST -Uri "$root/${path}?api-version=7.1" -Body @{}).id | Should -BeExactly created
+      }
+      Should -Invoke Invoke-AdoRestMethod -Times 3 -Exactly -ParameterFilter { $Method -ceq 'POST' }
     }
   }
   It 'rejects a successful paginated repository response before resolving a target' {
@@ -302,6 +331,95 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
       $state.writes.Count | Should -Be 0
     }
   }
+  It 'checks endpoint wire evidence at <stage> for <fault>' -ForEach @(
+    @{stage='complete';fault='none'}
+    foreach ($stage in 'before PUT','readback') {
+      foreach ($fault in '206','empty header','null marker','error','duplicate','wrong endpoint') {
+        @{stage=$stage;fault=$fault}
+      }
+    }
+    foreach ($fault in '206','null header','null marker','error','duplicate','wrong endpoint') {
+      @{stage='PUT response';fault=$fault}
+    }
+  ) {
+    InModuleScope Maester-AdoBootstrap -Parameters @{ point=$stage; defect=$fault } {
+      $state.repository=$repo; $state.endpoint=$endpoint; $state.application=$app; $state.principal=$sp; $state.federations=@($fic)
+      Add-TestAdoOwnership -Kinds AdoServiceConnection
+      $endpoint.isReady=$false
+      $state.point=$point; $state.defect=$defect; $state.reads=0
+      Mock Get-AzureDevOpsAccessToken { 'offline-token' }
+      Mock Invoke-RestMethod { throw 'Endpoint inventory lost its wire bytes.' }
+      Mock Invoke-WebRequest {
+        $s=$script:state
+        if ($MaximumRedirection -ne 0) { throw 'Unexpected redirection policy.' }
+        if ($Method -eq 'GET') {
+          $s.reads++
+          $phase=switch ($s.reads) { 1 {'plan'} 2 {'apply'} 3 {'before PUT'} 4 {'readback'} default {throw 'Unexpected retry.'} }
+          $payload=@{ count=1; value=@($s.endpoint) }
+        } elseif ($Method -eq 'PUT') {
+          $phase='PUT response'
+          $s.writes.Add($Method)
+          $s.endpoint=$Body | ConvertFrom-Json
+          $payload=@{id=$s.endpoint.id}
+        } else { throw 'Unexpected endpoint write.' }
+        $wire=[pscustomobject]@{StatusCode=200;Headers=@{};Content=($payload|ConvertTo-Json -Compress -Depth 20)}
+        if ($s.point -eq $phase) {
+          switch ($s.defect) {
+            '206' { $wire.StatusCode=206 }
+            'empty header' { $wire.Headers['X-MS-ContinuationToken']='' }
+            'null header' { $wire.Headers['x-ms-continuationtoken']=$null }
+            'null marker' { $wire.Content='{"ContinuationToken":null,'+$wire.Content.Substring(1) }
+            'error' { $wire.Content='{"ERROR":null,'+$wire.Content.Substring(1) }
+            'duplicate' { $wire.Content=$wire.Content.Replace('"id":','"ID":"shadow","id":') }
+            'wrong endpoint' { $wire.Content=$wire.Content.Replace($s.endpoint.id,$script:repo.id) }
+          }
+        }
+        return $wire
+      }
+      Mock Invoke-MaesterAdoRequest {
+        & $script:realBootstrapRequest -Method ($Method ? $Method : "GET") -Uri $Uri -Body $Body -TenantId $TenantId
+      } -ParameterFilter { $Uri.Contains('/_apis/serviceendpoint/endpoints') }
+      $plan=Get-MaesterAdoBootstrapPlan -Parameters $parameters
+      $plan.details.operations.kind | Should -BeExactly EndpointBinding
+      $approved=@{OwnershipSession=$global:MaesterBootstrapTestSession;Parameters=$parameters;ApprovedPlanHash=$plan.planHash}
+      $apply={ Invoke-MaesterAdoBootstrapPlan @approved }
+      if ($point -eq 'complete') {
+        (& $apply).Snapshot.endpoint.isReady | Should -BeTrue
+      } else {
+        $reason=if ($defect -eq 'wrong endpoint') {
+          if ($point -eq 'before PUT') { '*recorded exact endpoint*' }
+          elseif ($point -eq 'PUT response') { '*outside the approved target*' }
+          else { '*binding readback differs*' }
+        } else { '*endpoint inventory*' }
+        $apply | Should -Throw $reason
+      }
+      $records=@((Get-MaesterOwnershipJournal -Session $global:MaesterBootstrapTestSession).records | Where-Object kind -CEQ AdoServiceConnectionBinding)
+      if ($point -eq 'before PUT') {
+        $records.Count | Should -Be 0
+        $state.writes.Count | Should -Be 0
+        $state.reads | Should -Be 3
+      } else {
+        $records.Count | Should -Be 1
+        $state.writes.Count | Should -Be 1
+        [string]$state.writes[0] | Should -BeExactly Put
+        $state.reads | Should -Be $(if ($point -eq 'PUT response') {3} else {4})
+        if ($point -eq 'complete') {
+          $records[0].state | Should -BeExactly applied
+        } else {
+          $expected=if ($point -eq 'readback' -and $defect -eq 'wrong endpoint') { 'conflict' } else { 'pending' }
+          $records[0].state | Should -BeExactly $expected
+          $records[0].before.isReady | Should -BeFalse
+          $records[0].after.isReady | Should -BeTrue
+          $hash=(Get-FileHash $global:MaesterBootstrapTestSession.JournalPath).Hash
+          $apply | Should -Throw '*unresolved outcome or conflict*'
+          (Get-FileHash $global:MaesterBootstrapTestSession.JournalPath).Hash | Should -BeExactly $hash
+          $state.writes.Count | Should -Be 1
+        }
+      }
+      Should -Invoke Invoke-RestMethod -Times 0 -Exactly
+    }
+  }
+
   It 'plans and verifies endpoint readiness as an explicit binding delta' {
     InModuleScope Maester-AdoBootstrap {
       $state.repository = $repo; $state.endpoint = $endpoint; $state.application = $app; $state.principal = $sp; $state.federations = @($fic)
