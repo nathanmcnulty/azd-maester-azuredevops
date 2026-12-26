@@ -869,13 +869,174 @@ function Assert-Maester300PrivateAdoProject {
   }
 }
 
-function Assert-Maester300PrivateStorageContainer {
-  param($Context, [string]$Name)
+function Get-Maester300ArchiveTarget {
+  param([string]$Name, [string]$TenantId, [string]$SubscriptionId)
 
-  $containers = @(Get-AzStorageContainer -Name $Name -Context $Context -ErrorAction Stop)
-  if ($containers.Count -ne 1 -or -not $containers[0].PSObject.Properties['PublicAccess'] -or
-      [string]$containers[0].PublicAccess -notin @('Off', 'None')) {
-    throw "assessment.storageContainerPrivacyUnverified:$Name"
+  # Compare the runner arguments with setup's literal task environment, not
+  # another expansion of the pipeline variables.
+  $resource = $env:MAESTER300_ARCHIVE_ID
+  $exact = [StringComparer]::Ordinal
+  foreach ($value in $TenantId, $SubscriptionId) {
+    $parsed = [guid]::Empty
+    if ($value.Length -ne 36 -or -not [guid]::TryParseExact($value, 'D', [ref]$parsed) -or $parsed -eq [guid]::Empty) {
+      throw 'assessment.archiveBindingInvalid'
+    }
+  }
+  if ($Name -cnotmatch '^[a-z0-9]{3,24}\z' -or -not $exact.Equals($Name, $env:MAESTER300_ARCHIVE_NAME) -or
+      -not $exact.Equals($TenantId, $env:MAESTER300_ARCHIVE_TENANT) -or
+      -not $exact.Equals($SubscriptionId, $env:MAESTER300_ARCHIVE_SUBSCRIPTION) -or
+      $resource -cnotmatch "^/subscriptions/$SubscriptionId/resourceGroups/[a-zA-Z0-9_.()-]{1,90}(?<!\.)/providers/Microsoft\.Storage/storageAccounts/$Name\z") {
+    throw 'assessment.archiveBindingInvalid'
+  }
+  [pscustomobject]@{
+    Name = $Name
+    TenantId = $TenantId
+    SubscriptionId = $SubscriptionId
+    ResourceId = $resource
+    Endpoint = "https://$Name.blob.core.windows.net/"
+  }
+}
+
+function Assert-Maester300PrivateArchive {
+  param([Parameter(Mandatory)]$Target)
+  $ErrorActionPreference = 'Stop'
+  $bound = Get-Maester300ArchiveTarget -Name $Target.Name -TenantId $Target.TenantId -SubscriptionId $Target.SubscriptionId
+  $exact = [StringComparer]::Ordinal
+  if (-not $exact.Equals($bound.ResourceId, $Target.ResourceId) -or -not $exact.Equals($bound.Endpoint, $Target.Endpoint)) {
+    throw 'assessment.archiveBindingInvalid'
+  }
+  $context = Get-AzContext -ErrorAction Stop
+  $guidEquals = [StringComparer]::OrdinalIgnoreCase
+  if (-not $guidEquals.Equals($context.Tenant.Id, $bound.TenantId) -or
+      -not $guidEquals.Equals($context.Subscription.Id, $bound.SubscriptionId)) {
+    throw 'assessment.archiveContextMismatch'
+  }
+  $arm = @{
+    Method = 'Get'
+    Authentication = 'Bearer'
+    Token = (Get-AzAccessToken -ResourceUrl 'https://management.azure.com/' -TenantId $bound.TenantId -AsSecureString -ErrorAction Stop).Token
+    MaximumRedirection = 0
+    MaximumRetryCount = 0
+    ErrorAction = 'Stop'
+  }
+  $root = 'https://management.azure.com'
+  $subscription = Invoke-RestMethod @arm -Uri "$root/subscriptions/$($bound.SubscriptionId)?api-version=2022-12-01"
+  if ($null -eq $subscription -or $subscription.GetType() -ne [System.Management.Automation.PSCustomObject] -or
+      -not $guidEquals.Equals($subscription.subscriptionId, $bound.SubscriptionId) -or
+      -not $guidEquals.Equals($subscription.tenantId, $bound.TenantId) -or -not $exact.Equals($subscription.state, 'Enabled')) {
+    throw 'assessment.archiveSubscriptionMismatch'
+  }
+  $account = Invoke-RestMethod @arm -Uri "$root$($bound.ResourceId)?api-version=2023-05-01"
+  if ($null -eq $account -or $account.GetType() -ne [System.Management.Automation.PSCustomObject] -or
+      -not $exact.Equals($account.id, $bound.ResourceId) -or
+      -not $exact.Equals($account.type, 'Microsoft.Storage/storageAccounts') -or -not $exact.Equals($account.name, $bound.Name) -or
+      $account.properties.allowBlobPublicAccess -isnot [bool] -or $account.properties.allowBlobPublicAccess -or
+      -not $exact.Equals($account.properties.primaryEndpoints.blob, $bound.Endpoint)) {
+    throw 'assessment.archiveAccountMismatch'
+  }
+  $containerId = "$($bound.ResourceId)/blobServices/default/containers/archive"
+  $container = Invoke-RestMethod @arm -Uri "$root$($containerId)?api-version=2023-05-01"
+  if ($null -eq $container -or $container.GetType() -ne [System.Management.Automation.PSCustomObject] -or
+      -not $exact.Equals($container.id, $containerId) -or
+      -not $exact.Equals($container.name, 'archive') -or
+      -not $exact.Equals($container.type, 'Microsoft.Storage/storageAccounts/blobServices/containers') -or
+      -not $exact.Equals($container.properties.publicAccess, 'None')) {
+    throw 'assessment.archiveContainerMismatch'
+  }
+}
+
+function Publish-Maester300Archive {
+  param([Parameter(Mandatory)]$Target, [hashtable]$ReportFiles, [hashtable]$Artifact)
+  $ErrorActionPreference = 'Stop'
+  $runId = $Artifact.RunId
+  $blob = [IO.Path]::GetFileName($ReportFiles.ArchivePath)
+  if ($runId -cnotmatch '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}\z' -or
+      $blob -cnotmatch "^maester-report-[0-9]{8}-[0-9]{6}-$runId\.html\.gz\z") {
+    throw 'assessment.archiveBindingInvalid'
+  }
+
+  $token = (Get-AzAccessToken -ResourceUrl 'https://storage.azure.com/' -TenantId $Target.TenantId -AsSecureString -ErrorAction Stop).Token
+  Assert-Maester300PrivateArchive -Target $Target
+  Assert-Maester300PublicationFiles @ReportFiles
+  Assert-Maester300Artifact @Artifact
+  # Send the checked byte array, never reopen the file for the upload.
+  $snapshot = Assert-RegularArtifactBytes -Path $ReportFiles.ArchivePath -ExpectedSha256Hex $ReportFiles.ArchiveSha256 -FailureCode 'assessment.archiveStagingMismatch'
+  $request = @{
+    Uri = "$($Target.Endpoint)archive/$blob"
+    Authentication = 'Bearer'
+    Token = $token
+    MaximumRedirection = 0
+    MaximumRetryCount = 0
+    SkipHttpErrorCheck = $true
+    ErrorAction = 'Stop'
+  }
+  $headers = @{
+    'x-ms-version' = '2021-12-02'
+    'x-ms-date' = [datetime]::UtcNow.ToString('R')
+    'x-ms-client-request-id' = $runId
+    'x-ms-blob-type' = 'BlockBlob'
+    'If-None-Match' = '*'
+  }
+
+  # Retain a reconciliation key in the job log even if the worker dies or the
+  # runner deletes its private staging folder. Never log tokens or response text.
+  $binding = "$($Target.TenantId)|$($Target.ResourceId)/blobServices/default/containers/archive"
+  $receipt = [ordered]@{
+    runId = $runId
+    targetSha256 = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($binding)))
+    blob = "archive/$blob"
+    sha256 = $snapshot.Sha256
+    outcome = 'attempt'
+    putStatus = $null
+    etag = $null
+    getStatus = $null
+    readSha256 = $null
+  }
+  Write-Host "MAESTER300_ARCHIVE=$(ConvertTo-Json $receipt -Compress)"
+  $receipt.outcome = 'writeUnknown'
+  try {
+    $created = Invoke-WebRequest @request -Method Put -Headers $headers -ContentType 'application/gzip' -Body $snapshot.Bytes
+    if ($created.StatusCode -isnot [int]) { throw 'assessment.archiveWriteUnverified' }
+    $receipt.putStatus = $created.StatusCode
+    if ($receipt.putStatus -in 409,412) {
+      $receipt.outcome = 'collision'
+      throw 'assessment.archiveCollision'
+    }
+    if ($receipt.putStatus -ne 201) { throw 'assessment.archiveWriteUnverified' }
+    $tags = @($created.Headers['ETag'])
+    if ($tags.Count -ne 1 -or $tags[0] -isnot [string] -or $tags[0] -cnotmatch '^"0x[0-9a-fA-F]{1,32}"\z') { throw 'assessment.archiveWriteUnverified' }
+    $receipt.etag = $tags[0]
+    $receipt.outcome = 'readbackUnknown'
+    $readHeaders = @{
+      'x-ms-version' = '2021-12-02'
+      'x-ms-date' = [datetime]::UtcNow.ToString('R')
+      'If-Match' = $receipt.etag
+    }
+    $read = Invoke-WebRequest @request -Method Get -Headers $readHeaders
+    if ($read.StatusCode -isnot [int]) { throw 'assessment.archiveReadbackUnverified' }
+    $receipt.getStatus = $read.StatusCode
+    $readTags = @($read.Headers['ETag'])
+    if ($receipt.getStatus -ne 200 -or $readTags.Count -ne 1 -or -not [StringComparer]::Ordinal.Equals($readTags[0], $receipt.etag)) {
+      throw 'assessment.archiveReadbackUnverified'
+    }
+    $actual = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($read.RawContentStream.ToArray()))
+    $receipt.readSha256 = $actual
+    if ($actual -cne $snapshot.Sha256) {
+      $receipt.outcome = 'digestMismatch'
+      throw 'assessment.reportReadbackMismatch:archive'
+    }
+    $receipt.outcome = 'verified'
+  } catch {
+    # A lost acknowledgement is not evidence of absence. No retry, alternate
+    # name, overwrite, rollback or automatic adoption of a preexisting object.
+    switch ($receipt.outcome) {
+      'collision' { throw 'assessment.archiveCollision' }
+      'digestMismatch' { throw 'assessment.reportReadbackMismatch:archive' }
+      'readbackUnknown' { throw 'assessment.archiveReadbackUnverified' }
+      default { throw 'assessment.archiveWriteUnverified' }
+    }
+  } finally {
+    Write-Host "MAESTER300_ARCHIVE=$(ConvertTo-Json $receipt -Compress)"
   }
 }
 
@@ -919,20 +1080,6 @@ function New-Maester300ReportArchive {
     return $archiveSha256
   }
   finally { $stream.Dispose() }
-}
-
-function Assert-Maester300BlobReadback {
-  param($Context, [string]$Container, [string]$Blob, [string]$ExpectedSha256)
-
-  $readback = [IO.Directory]::CreateTempSubdirectory('maester300-readback-')
-  try {
-    $actualPath = Join-Path $readback.FullName 'readback'
-    Get-AzStorageBlobContent -Context $Context -Container $Container -Blob $Blob -Destination $actualPath -Force -ErrorAction Stop | Out-Null
-    Assert-Maester300FileDigest -Path $actualPath -ExpectedSha256 $ExpectedSha256 -FailureCode "assessment.reportReadbackMismatch:$Container"
-  }
-  finally {
-    $readback.Delete($true)
-  }
 }
 
 # Only verified files enter this directory. Maester's Markdown and any other
@@ -1000,4 +1147,4 @@ function Assert-Maester300Artifact {
   }
 }
 
-Export-ModuleMember -Function New-Maester300Artifact, Assert-Maester300Artifact, Get-Maester300PinnedCatalog, Assert-Maester300GraphContext, Assert-Maester300PrivateAdoProject, Assert-Maester300PrivateStorageContainer, Assert-Maester300PublicationFiles, New-Maester300ReportArchive, Assert-Maester300BlobReadback, Get-Maester300ExcludedTestIdsForDisabledWorkloads, Get-Maester300CustomProfile, Get-MaesterAssessmentEvidence, Invoke-Maester300WithEngineEvidence
+Export-ModuleMember -Function New-Maester300Artifact, Assert-Maester300Artifact, Get-Maester300PinnedCatalog, Assert-Maester300GraphContext, Assert-Maester300PrivateAdoProject, Get-Maester300ArchiveTarget, Assert-Maester300PrivateArchive, Publish-Maester300Archive, Assert-Maester300PublicationFiles, New-Maester300ReportArchive, Get-Maester300ExcludedTestIdsForDisabledWorkloads, Get-Maester300CustomProfile, Get-MaesterAssessmentEvidence, Invoke-Maester300WithEngineEvidence

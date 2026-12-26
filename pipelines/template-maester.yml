@@ -94,6 +94,10 @@ jobs:
     ${{ if eq(parameters.maesterVersion, '3.0.0') }}:
       env:
         SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+        MAESTER300_ARCHIVE_ID: '__STORAGE_ACCOUNT_RESOURCE_ID__'
+        MAESTER300_ARCHIVE_NAME: '__STORAGE_ACCOUNT_NAME__'
+        MAESTER300_ARCHIVE_TENANT: '__TENANT_ID__'
+        MAESTER300_ARCHIVE_SUBSCRIPTION: '__SUBSCRIPTION_ID__'
     ${{ elseif eq(parameters.enableCustomTests, true) }}:
       env:
         MAESTER_APPROVED_CHECKOUT: ${{ parameters.approvedCheckout }}

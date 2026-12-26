@@ -527,6 +527,46 @@ Describe 'Maester 3.0 opt-in boundaries' {
     }
   }
 
+  It 'rejects <Case> in the rendered 3.0 binding before installation' -ForEach @(
+    'missing account','unrendered ID','account substitution','subscription substitution','tenant substitution',
+    'other subscription in ID','child ID','path traversal','empty tenant','invalid subscription'
+  ).ForEach({ @{ Case = $_ } }) {
+    $tenant = '11111111-1111-4111-8111-111111111111'
+    $subscription = '22222222-2222-4222-8222-222222222222'
+    $other = '33333333-3333-4333-8333-333333333333'
+    $name = 'fixtureaccount'
+    $resource = "/subscriptions/$subscription/resourceGroups/fixture/providers/Microsoft.Storage/storageAccounts/$name"
+    $bindings = @{
+      TF_BUILD = 'true'; BUILD_REASON = 'Manual'
+      MAESTER300_ARCHIVE_ID = $resource; MAESTER300_ARCHIVE_NAME = $name
+      MAESTER300_ARCHIVE_SUBSCRIPTION = $subscription; MAESTER300_ARCHIVE_TENANT = $tenant
+    }
+    switch ($Case) {
+      'missing account' { $name = '' }
+      'unrendered ID' { $bindings.MAESTER300_ARCHIVE_ID = '__STORAGE_ACCOUNT_RESOURCE_ID__' }
+      'account substitution' { $name = 'otheraccount' }
+      'subscription substitution' { $subscription = $other }
+      'tenant substitution' { $tenant = $other }
+      'other subscription in ID' { $bindings.MAESTER300_ARCHIVE_ID = $resource.Replace($subscription, $other) }
+      'child ID' { $bindings.MAESTER300_ARCHIVE_ID += '/blobServices/default' }
+      'path traversal' { $bindings.MAESTER300_ARCHIVE_ID = $resource.Replace('/fixture/', '/../') }
+      'empty tenant' { $tenant = $bindings.MAESTER300_ARCHIVE_TENANT = [guid]::Empty.ToString() }
+      'invalid subscription' { $subscription = $bindings.MAESTER300_ARCHIVE_SUBSCRIPTION = '000' }
+    }
+    $saved = @{}
+    try {
+      foreach ($key in $bindings.Keys) {
+        $saved[$key] = [Environment]::GetEnvironmentVariable($key)
+        [Environment]::SetEnvironmentVariable($key, $bindings[$key])
+      }
+      $runner = Join-Path $repoRoot 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'
+      { & $runner -MaesterVersion '3.0.0' -TenantId $tenant -SubscriptionId $subscription -StorageAccountName $name } |
+        Should -Throw '*assessment.archiveBindingInvalid*'
+    } finally {
+      foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
+    }
+  }
+
   It 'rejects unverifiable Graph capabilities and the report-settings write permission' {
     { Assert-Maester300GraphContext -Context $null } | Should -Throw '*capabilityEvidenceUnavailable*'
     { Assert-Maester300GraphContext -Context ([pscustomobject]@{ Scopes = @('Policy.Read.All', 'ReportSettings.ReadWrite.All') }) } |

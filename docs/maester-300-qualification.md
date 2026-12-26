@@ -93,6 +93,85 @@ its report. Preserve the last known-good report and verify its archive is
 readable. Review any settings or consent granted for 3.0.0 separately with
 the administrator, including which grants predated the migration.
 
+## Staged archive and outstanding shared latest acceptance
+
+The manual 3.0 pipeline in [draft #65](https://github.com/nathanmcnulty/azd-maester-azuredevops/pull/65)
+is a staging path. **Shared latest promotion and recovery remain outstanding
+for [#47](https://github.com/nathanmcnulty/azd-maester-azuredevops/issues/47).**
+Archive success cannot qualify shared latest, JUnit ingestion, the viewer,
+hosted rollback, consent, or any other hosted acceptance item below.
+Scheduled and default 2.2 runs retain their existing publication behavior.
+
+Setup renders the account resource ID, account name, tenant and subscription
+as literal 3.0 task inputs. Before assessment and again before writing, the
+runner checks the active context and reads the enabled ARM subscription,
+the exact storage account with public blob access disabled and the exact
+private `archive` container. The account must report the expected public
+Azure blob service endpoint. Missing evidence or insufficient access blocks
+the run. No grant, storage setting or retention policy is changed.
+
+The runner makes one create-only PUT of verified gzip bytes to
+`archive/maester-report-<timestamp>-<runId>.html.gz` with `If-None-Match: *`.
+It requires HTTP 201 with a strong ETag, then reads that version with
+`If-Match` and checks HTTP 200, ETag and the SHA-256 of the compressed bytes.
+Only then can the six staged files and their manifest become ready. The
+artifact includes a local `latest.html`. This path never writes the shared
+`latest/latest.html`. Create-only behavior protects against replacement by
+this runner. Storage-level immutability and changes by other writers remain
+outside this guarantee.
+
+Keep the private pipeline log. `MAESTER300_ARCHIVE` records the run ID
+(also the PUT client request ID), blob key, expected gzip digest and a
+binding digest before sending. Compute the latter over the UTF-8 bytes of
+`<tenantId>|<accountResourceId>/blobServices/default/containers/archive`
+with the exact rendered spelling. The final record adds the outcome, observed
+HTTP statuses, create ETag and observed readback digest when available.
+An attempt without a final
+record, an unexpected acknowledgement, conflict or failed readback requires
+reconciliation. Preserve both records with the run revision and approved
+target. Under separate authorization recheck the binding and privacy, then
+inspect the exact key, ETag and bytes read-only. Compare with the recorded
+digest. Do not retry, rename, delete, adopt a collision or infer absence from
+an error. A verified archive can remain after later artifact checks fail.
+
+## Separate conditional promotion and recovery design
+
+This is future acceptance work. No promotion step is enabled here.
+
+1. Require separate approval for the exact source run, verified private
+   artifact, target and promotion operation. Recheck ownership, audience,
+   identity, account and both containers. Read the candidate archive under
+   its recorded ETag, compare its digest and verify the decompressed HTML
+   against the accepted report digest. Reject missing or stale evidence.
+2. Serialize all writers, including scheduled 2.2 runs, within an approved
+   maintenance window or a common coordination protocol. The current 2.2
+   writer does not participate in a conditional protocol. A promoter-only
+   lock cannot protect against it. A change of owner or competing write
+   stops the operation.
+3. Read the current shared blob and ETag together. Verify its bytes against
+   authoritative last-good evidence. Save the exact prior bytes and metadata
+   in an independently retained private recovery object, create-only, then
+   verify its readback before modifying latest. Persist prior and candidate
+   digests, ETags, target and operation ID in a protected journal. Treat a
+   missing prior object as a separate first-publication decision requiring
+   verified absence and explicit approval.
+4. Revalidate the target immediately before one conditional promotion.
+   Use `If-Match` with the prior ETag, or `If-None-Match: *` only for approved
+   first creation. Journal the acknowledgement and returned ETag. Read back
+   under the new ETag and compare bytes before marking promotion complete.
+5. A conflict, timeout, lost acknowledgement or digest mismatch freezes
+   promotion. Keep the journal and recovery object. Reconcile by bounded
+   reads comparing current ETag, bytes and operation identity with the prior
+   and proposed versions. Never replay an uncertain write. Equal bytes alone
+   do not establish ownership. Leave ambiguous or third-party state untouched.
+6. Recovery requires separate approval, fresh binding and ownership checks,
+   continued writer exclusion and reverified prior bytes. Restore only with
+   `If-Match` on the exact owned promotion ETag. Verify the restoration ETag,
+   metadata and bytes and journal the result. Stop on a conflict or unknown
+   outcome. Do not automatically delete a first publication or overwrite a
+   newer good report. Demonstrate these races and failure cases on the
+   approved host before claiming the shared latest acceptance item.
+
 ## Hosted acceptance still required
 
 - **Consent and auth** — verify the approved setup client and its delegated

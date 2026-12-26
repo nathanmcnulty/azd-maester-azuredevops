@@ -814,6 +814,8 @@ if ($useMaester300 -and ($env:TF_BUILD -ne 'true' -or $env:BUILD_REASON -cne 'Ma
 }
 if ($useMaester300) {
   Import-Module (Join-Path $PSScriptRoot 'Maester.Assessment300.psm1') -Force -ErrorAction Stop
+  $includeAzureBool = ConvertTo-Bool -Value $IncludeAzure
+  $archiveTarget300 = Get-Maester300ArchiveTarget -Name $StorageAccountName -TenantId $TenantId -SubscriptionId $SubscriptionId
   $customProfile = Get-Maester300CustomProfile -ProjectRoot (Split-Path $PSScriptRoot -Parent)
 }
 $lockName = if ($useMaester300) { 'runtime-packages.maester300.lock.json' } else { 'runtime-packages.lock.json' }
@@ -1246,6 +1248,7 @@ try {
           OutputMode = 'Plain'
           WarningAction = 'SilentlyContinue'
         }
+        Assert-Maester300PrivateArchive -Target $archiveTarget300
         $assessmentOutput = @(Invoke-Maester300WithEngineEvidence -Parameters $assessment300Parameters -OutputDirectory $outputFolder `
           -ExpectedPesterIds $customProfile.ExpectedPesterIds -VerifiedEngineSha256 ([ref]$engineSha256) -VerifiedNativePlan ([ref]$nativePlan))
       }
@@ -1334,32 +1337,15 @@ try {
     Compress-FileToGzip -InputFilePath $latestHtmlPath -OutputFilePath $archiveGzipPath
   }
 
-  if (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
+  if ($useMaester300) {
+    Publish-Maester300Archive -Target $archiveTarget300 -ReportFiles $reportFiles -Artifact $artifact300
+  }
+  elseif (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
     Write-Host "Uploading reports to storage account '$StorageAccountName'..."
     $storageContext = New-AzStorageContext -StorageAccountName $StorageAccountName -UseConnectedAccount
-
-    if ($useMaester300) {
-      Assert-Maester300PrivateStorageContainer -Context $storageContext -Name 'archive'
-      Assert-Maester300PrivateStorageContainer -Context $storageContext -Name 'latest'
-      Assert-Maester300PublicationFiles @reportFiles
-      Assert-Maester300Artifact @artifact300
-    }
     $archiveBlob = Split-Path -Path $archiveGzipPath -Leaf
     Set-AzStorageBlobContent -File $archiveGzipPath -Container 'archive' -Blob $archiveBlob -Context $storageContext -Force -ErrorAction Stop | Out-Null
-    if ($useMaester300) {
-      Assert-Maester300BlobReadback -Context $storageContext -Container 'archive' -Blob $archiveBlob -ExpectedSha256 $reportFiles.ArchiveSha256
-      # On the Windows host deny concurrent writes/deletion through the
-      # final local check and upload. Never retry an uncertain overwrite.
-      $latestGuard = [IO.File]::Open($latestHtmlPath, 'Open', 'Read', 'Read')
-      try {
-        Assert-Maester300Artifact @artifact300
-        Assert-Maester300PublicationFiles @reportFiles
-        Set-AzStorageBlobContent -File $latestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force -ErrorAction Stop | Out-Null
-      } finally { $latestGuard.Dispose() }
-      Assert-Maester300BlobReadback -Context $storageContext -Container 'latest' -Blob 'latest.html' -ExpectedSha256 $reportFiles.ReportSha256
-    } else {
-      Set-AzStorageBlobContent -File $latestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force -ErrorAction Stop | Out-Null
-    }
+    Set-AzStorageBlobContent -File $latestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force -ErrorAction Stop | Out-Null
   }
   else {
     Write-Warning 'StorageAccountName was not provided. Skipping report upload to Azure Storage.'

@@ -299,13 +299,13 @@ Describe 'Maester assessment outcome boundary' {
 
 
 Describe 'Verified report archive and latest' {
-  It 'preserves the prior latest content when archive upload fails' {
+  It 'preserves 2.2 behavior with archive failure <FailArchive>' -ForEach @(@{ FailArchive = $true }, @{ FailArchive = $false }) {
     $source = Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'
     $ast = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$null, [ref]$null)
     $block = $ast.Find({
       param($node)
       $node -is [Management.Automation.Language.IfStatementAst] -and
-        $node.Extent.Text.StartsWith('if (-not [string]::IsNullOrWhiteSpace($StorageAccountName))') -and
+        $node.Extent.Text.StartsWith('if ($useMaester300)') -and
         $node.Extent.Text.Contains('Set-AzStorageBlobContent')
     }, $true)
     $publishStorage = [scriptblock]::Create($block.Extent.Text)
@@ -313,7 +313,7 @@ Describe 'Verified report archive and latest' {
     function Set-AzStorageBlobContent {
       [CmdletBinding()]
       param($File, $Container, $Blob, $Context, [switch]$Force)
-      if ($Container -eq 'archive') { throw 'synthetic archive write failed' }
+      if ($Container -eq 'archive') { if ($FailArchive) { throw 'synthetic archive write failed' }; return }
       Copy-Item -LiteralPath $File -Destination $verifiedLatest -Force
     }
 
@@ -324,8 +324,13 @@ Describe 'Verified report archive and latest' {
     Set-Content -LiteralPath $verifiedLatest 'last verified report'
     Set-Content -LiteralPath $latestHtmlPath 'new verified report'
     $useMaester300 = $false
-    { & $publishStorage } | Should -Throw '*synthetic archive write failed*'
-    Get-Content -LiteralPath $verifiedLatest | Should -BeExactly 'last verified report'
+    if ($FailArchive) {
+      { & $publishStorage } | Should -Throw '*synthetic archive write failed*'
+      Get-Content -LiteralPath $verifiedLatest | Should -BeExactly 'last verified report'
+    } else {
+      & $publishStorage
+      Get-Content -LiteralPath $verifiedLatest | Should -BeExactly 'new verified report'
+    }
   }
 }
 
@@ -334,22 +339,118 @@ Describe 'Maester 3.0 report publication boundaries' {
     $root = Split-Path $PSScriptRoot -Parent
     $script:reportEvidenceModule = Import-Module (Join-Path $root 'scripts/Maester.Assessment300.psm1') -Force -PassThru
     & $script:reportEvidenceModule {
-      function script:Get-AzStorageContainer {
-        [CmdletBinding()] param($Context, $Name)
-        throw 'Unexpected storage container read.'
+      function script:Get-AzContext {
+        [CmdletBinding()] param()
+        $f = $global:Maester300ReportFixture
+        $id = if ($f.Case -eq 'changed context' -and $f.Assessed) { 'wrong' } else { $f.Subscription }
+        @{ Tenant = @{ Id = $f.Tenant }; Subscription = @{ Id = $id } }
       }
-      function script:Get-AzStorageBlobContent {
-        [CmdletBinding()] param($Context, $Container, $Blob, $Destination, [switch]$Force)
-        throw 'Unexpected storage content read.'
+      function script:Get-AzAccessToken {
+        [CmdletBinding()] param($ResourceUrl, $TenantId, [switch]$AsSecureString)
+        $f = $global:Maester300ReportFixture
+        if ($TenantId -cne $f.Tenant -or !$AsSecureString -or $ResourceUrl -cnotin 'https://management.azure.com/','https://storage.azure.com/') {
+          throw 'Unbound token request'
+        }
+        @{ Token = ConvertTo-SecureString 'offline-only' -AsPlainText -Force }
+      }
+      function script:Invoke-RestMethod {
+        [CmdletBinding()] param($Uri, $Method, $Authentication, $Token, $MaximumRedirection, $MaximumRetryCount)
+        $f = $global:Maester300ReportFixture
+        if ($Method -ne 'Get' -or $Authentication -cne 'Bearer' -or $Token -isnot [securestring] -or
+            $MaximumRetryCount -ne 0 -or $MaximumRedirection -ne 0) { throw 'Unexpected ARM request' }
+        $prefix = 'https://management.azure.com'
+        if ($Uri -ceq "$prefix/subscriptions/$($f.Subscription)?api-version=2022-12-01") {
+          $f.Calls.Add('subscription')
+          $s = [pscustomobject]@{ subscriptionId = $f.Subscription; tenantId = $f.Tenant; state = 'Enabled' }
+          if ($f.Case -eq 'wrong tenant') { $s.tenantId = [guid]::NewGuid().ToString() }
+          if ($f.Case -eq 'wrong subscription') { $s.subscriptionId = [guid]::NewGuid().ToString() }
+          if ($f.Case -eq 'subscription disabled after assessment' -and $f.Assessed) { $s.state = 'Disabled' }
+          return $s
+        }
+        if ($Uri -ceq "$prefix$($f.Resource)?api-version=2023-05-01") {
+          $f.Calls.Add('account')
+          $s = [pscustomobject]@{
+            id = $f.Resource; name = 'isolated'; type = 'Microsoft.Storage/storageAccounts'
+            properties = @{ allowBlobPublicAccess = $false; primaryEndpoints = @{ blob = 'https://isolated.blob.core.windows.net/' } }
+          }
+          if ($f.Case -eq 'wrong account ID') { $s.id = $s.id.Replace('rg-test','rg-other') }
+          if ($f.Case -eq 'wrong account name') { $s.name = 'other' }
+          if ($f.Case -eq 'wrong blob endpoint') { $s.properties.primaryEndpoints.blob = 'https://other.example.invalid/' }
+          if ($f.Case -eq 'string privacy') { $s.properties.allowBlobPublicAccess = 'false' }
+          if ($f.Case -eq 'account public' -or ($f.Case -eq 'account became public' -and $f.Assessed)) {
+            $s.properties.allowBlobPublicAccess = $true
+          }
+          return $s
+        }
+        $container = "$($f.Resource)/blobServices/default/containers/archive"
+        if ($Uri -ceq "$prefix$($container)?api-version=2023-05-01") {
+          $f.Calls.Add('container')
+          $s = [pscustomobject]@{ id = $container; name = 'archive'; type = 'Microsoft.Storage/storageAccounts/blobServices/containers'; properties = @{ publicAccess = 'None' } }
+          if ($f.Case -eq 'wrong container') { $s.id = $container.Replace('/archive','/latest') }
+          if ($f.Case -eq 'public container' -or ($f.Case -eq 'container became public' -and $f.Assessed)) { $s.properties.publicAccess = 'Blob' }
+          return $s
+        }
+        throw 'Unexpected ARM target'
+      }
+      function script:Invoke-WebRequest {
+        [CmdletBinding()] param($Uri, $Method, $Headers, $Authentication, $Token, $ContentType, $Body,
+          $MaximumRedirection, $MaximumRetryCount, [switch]$SkipHttpErrorCheck)
+        $f = $global:Maester300ReportFixture
+        $f.Calls.Add($Method)
+        if ($Uri -cnotmatch "^https://isolated\.blob\.core\.windows\.net/archive/maester-report-\d{8}-\d{6}-$($f.RunId)\.html\.gz\z" -or
+            $MaximumRedirection -ne 0 -or $MaximumRetryCount -ne 0 -or !$SkipHttpErrorCheck -or
+            $Token -isnot [securestring] -or $Authentication -cne 'Bearer') { throw 'Unexpected data request' }
+        $etag = '"0x1234ABCD"'
+        if ($Method -eq 'Put') {
+          if ($Headers['If-None-Match'] -cne '*' -or $Headers['x-ms-blob-type'] -cne 'BlockBlob' -or
+              $Headers['x-ms-client-request-id'] -cne $f.RunId -or $ContentType -cne 'application/gzip' -or $Body -isnot [byte[]]) {
+            throw 'Unexpected create conditions'
+          }
+          if ($f.Case -eq 'collision') { return @{ StatusCode = 412 } }
+          if ($f.Case -eq 'conflict') { return @{ StatusCode = 409 } }
+          $f.Uri = $Uri
+          $f.Blobs.archive = $Body
+          if ($f.Case -eq 'uncertain write') { throw 'private error detail' }
+          if ($f.Case -eq 'unexpected acknowledgement') { return @{ StatusCode = 202 } }
+          if ($f.Case -eq 'missing write ETag') { return @{ StatusCode = 201; Headers = @{} } }
+          if ($f.Case -eq 'gzip drift during upload') {
+            [IO.File]::WriteAllBytes((Get-ChildItem $f.Root -Filter '*.gz').FullName, $f.Changed)
+          }
+          return @{ StatusCode = 201; Headers = @{ ETag = @($etag) } }
+        }
+        if ($Method -cne 'Get' -or $Headers['If-Match'] -cne $etag -or $Uri -cne $f.Uri) { throw 'Unexpected verification request' }
+        if ($f.Case -eq 'uncertain read') { throw 'private error detail' }
+        if ($f.Case -eq 'readback ETag changed') { $etag = '"0xABC"' }
+        if ($f.Case -eq 'HTML drift after readback') { [IO.File]::WriteAllBytes($f.Latest, $f.Changed) }
+        if ($f.Case -eq 'staged JSON drift after readback') { [IO.File]::WriteAllBytes($f.Staged, $f.Changed) }
+        $bytes = if ($f.Case -eq 'different readback') { $f.Changed } else { $f.Blobs.archive }
+        @{ StatusCode = 200; Headers = @{ ETag = @($etag) }; RawContentStream = [IO.MemoryStream]::new([byte[]]$bytes) }
       }
     }
     $source = Join-Path $root 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'
     $ast = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$null, [ref]$null)
-    $compress = $ast.Find({
+    $convert = $ast.Find({
       param($node)
-      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Compress-FileToGzip'
+      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'ConvertTo-Bool'
     }, $true)
-    . ([scriptblock]::Create($compress.Extent.Text))
+    $azure = $ast.Find({
+      param($node)
+      $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$includeAzureBool'
+    }, $true)
+    if (!$azure) { throw 'Missing Azure workload selection.' }
+    $binding = $ast.Find({
+      param($node)
+      $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$archiveTarget300'
+    }, $true)
+    $invocation = $ast.Find({
+      param($node)
+      $node -is [Management.Automation.Language.IfStatementAst] -and
+        $node.Clauses[0].Item1.Extent.Text -ceq '$useMaester300' -and
+        $node.Clauses[0].Item2.Extent.Text.Contains('Invoke-Maester300WithEngineEvidence')
+    }, $true)
+    $script:invokeAssessment = [scriptblock]::Create((@(
+      $convert.Extent.Text, $azure.Extent.Text, $binding.Extent.Text, $invocation.Extent.Text
+    ) -join [Environment]::NewLine))
     $reportSelection = $ast.Find({
       param($node)
       $node -is [Management.Automation.Language.IfStatementAst] -and
@@ -369,22 +470,36 @@ Describe 'Maester 3.0 report publication boundaries' {
 
   AfterAll { Remove-Module $script:reportEvidenceModule -Force }
 
-  It 'binds the actual 3.0 caller to validated bytes when <Case>' -ForEach @(
-    @{ Case = 'the files stay unchanged'; Expected = ''; Calls = 'write:archive,read:archive,write:latest,read:latest' }
-    @{ Case = 'HTML drifts before compression'; Expected = 'assessment.reportStagingMismatch'; Calls = '' }
-    @{ Case = 'the compressed file drifts during archive upload'; Expected = 'assessment.reportReadbackMismatch:archive'; Calls = 'write:archive,read:archive' }
-    @{ Case = 'HTML drifts after archive readback'; Expected = 'assessment.reportStagingMismatch'; Calls = 'write:archive,read:archive' }
-    @{ Case = 'gzip drifts after archive readback'; Expected = 'assessment.archiveStagingMismatch'; Calls = 'write:archive,read:archive' }
-    @{ Case = 'raw engine drifts before staging'; Expected = 'assessment.artifactMismatch'; Calls = '' }
-    @{ Case = 'staged JSON drifts after archive readback'; Expected = 'assessment.artifactMismatch'; Calls = 'write:archive,read:archive' }
-    @{ Case = 'archive read is uncertain'; Expected = 'uncertain archive'; Calls = 'write:archive,read:archive' }
-    @{ Case = 'latest write is uncertain'; Expected = 'uncertain latest'; Calls = 'write:archive,read:archive,write:latest' }
-    @{ Case = 'latest read is uncertain'; Expected = 'uncertain latest'; Calls = 'write:archive,read:archive,write:latest,read:latest' }
-    @{ Case = 'latest readback has different bytes'; Expected = 'assessment.reportReadbackMismatch:latest'; Calls = 'write:archive,read:archive,write:latest,read:latest' }
-    @{ Case = 'the report artifact drifts after latest readback'; Expected = 'assessment.reportStagingMismatch'; Calls = 'write:archive,read:archive,write:latest,read:latest' }
-    @{ Case = 'gzip drifts after latest readback'; Expected = 'assessment.archiveStagingMismatch'; Calls = 'write:archive,read:archive,write:latest,read:latest' }
-    @{ Case = 'archive readback has different bytes'; Expected = 'assessment.reportReadbackMismatch:archive'; Calls = 'write:archive,read:archive' }
-  ) {
+  It 'runs the real preflight and publication blocks for <Case>' -ForEach @(
+    @{ Case = 'verified archive'; Expected = ''; Outcome = 'verified' }
+    @{ Case = 'verified with Azure'; Expected = ''; Outcome = 'verified' }
+    @{ Case = 'wrong tenant'; Expected = 'archiveSubscriptionMismatch'; Early = $true }
+    @{ Case = 'wrong subscription'; Expected = 'archiveSubscriptionMismatch'; Early = $true }
+    @{ Case = 'wrong account ID'; Expected = 'archiveAccountMismatch'; Early = $true }
+    @{ Case = 'wrong account name'; Expected = 'archiveAccountMismatch'; Early = $true }
+    @{ Case = 'wrong blob endpoint'; Expected = 'archiveAccountMismatch'; Early = $true }
+    @{ Case = 'account public'; Expected = 'archiveAccountMismatch'; Early = $true }
+    @{ Case = 'string privacy'; Expected = 'archiveAccountMismatch'; Early = $true }
+    @{ Case = 'public container'; Expected = 'archiveContainerMismatch'; Early = $true }
+    @{ Case = 'wrong container'; Expected = 'archiveContainerMismatch'; Early = $true }
+    @{ Case = 'subscription disabled after assessment'; Expected = 'archiveSubscriptionMismatch' }
+    @{ Case = 'changed context'; Expected = 'archiveContextMismatch' }
+    @{ Case = 'account became public'; Expected = 'archiveAccountMismatch' }
+    @{ Case = 'container became public'; Expected = 'archiveContainerMismatch' }
+    @{ Case = 'HTML drifts before compression'; Expected = 'reportStagingMismatch' }
+    @{ Case = 'raw engine drifts before staging'; Expected = 'artifactMismatch' }
+    @{ Case = 'collision'; Expected = 'archiveCollision'; Outcome = 'collision' }
+    @{ Case = 'conflict'; Expected = 'archiveCollision'; Outcome = 'collision' }
+    @{ Case = 'uncertain write'; Expected = 'archiveWriteUnverified'; Outcome = 'writeUnknown' }
+    @{ Case = 'unexpected acknowledgement'; Expected = 'archiveWriteUnverified'; Outcome = 'writeUnknown' }
+    @{ Case = 'missing write ETag'; Expected = 'archiveWriteUnverified'; Outcome = 'writeUnknown' }
+    @{ Case = 'uncertain read'; Expected = 'archiveReadbackUnverified'; Outcome = 'readbackUnknown' }
+    @{ Case = 'readback ETag changed'; Expected = 'archiveReadbackUnverified'; Outcome = 'readbackUnknown' }
+    @{ Case = 'different readback'; Expected = 'reportReadbackMismatch:archive'; Outcome = 'digestMismatch' }
+    @{ Case = 'gzip drift during upload'; Expected = 'archiveStagingMismatch'; Outcome = 'verified' }
+    @{ Case = 'HTML drift after readback'; Expected = 'reportStagingMismatch'; Outcome = 'verified' }
+    @{ Case = 'staged JSON drift after readback'; Expected = 'artifactMismatch'; Outcome = 'verified' }
+  ).ForEach({ if (!$_.ContainsKey("Early")) { $_.Early = $false }; if (!$_.ContainsKey("Outcome")) { $_.Outcome = "" }; $_ }) {
     $outputFolder = (New-Item -ItemType Directory (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))).FullName
     $latestHtmlPath = Join-Path $outputFolder 'latest.html'
     $originalHtmlPath = Join-Path $outputFolder 'assessment.html'
@@ -400,8 +515,9 @@ Describe 'Maester 3.0 report publication boundaries' {
     if ($Case -ceq 'raw engine drifts before staging') { [IO.File]::WriteAllBytes((Join-Path $outputFolder 'pester-engine.xml'), $changed) }
     $global:Maester300ReportFixture = @{
       Staged = Join-Path $outputFolder 'verified/assessment.json'
+      Root = $outputFolder; Assessed = $false
       Case = $Case; Changed = $changed; Report = $originalHtmlPath; Latest = $latestHtmlPath; Archive = $null
-      Calls = [Collections.Generic.List[string]]::new(); Blobs = @{ latest = [Text.Encoding]::UTF8.GetBytes('previous latest') }
+      Calls = [Collections.Generic.List[string]]::new(); Blobs = @{ archive = [Text.Encoding]::UTF8.GetBytes('existing archive'); latest = [Text.Encoding]::UTF8.GetBytes('previous latest') }
     }
     $oldTf = $env:TF_BUILD
     $env:TF_BUILD = 'true'
@@ -411,60 +527,77 @@ Describe 'Maester 3.0 report publication boundaries' {
     $StorageAccountName = 'isolated'
     $runId = [guid]::NewGuid().ToString('D')
     $TenantId = '11111111-1111-4111-8111-111111111111'
-    $enabledWorkloads = @('Graph')
-    $assessmentOutput = @(@{ Fixture = $true })
+    $SubscriptionId = '22222222-2222-4222-8222-222222222222'
+    $f = $global:Maester300ReportFixture
+    $f.RunId = $runId
+    $f.Tenant = $TenantId
+    $f.Subscription = $SubscriptionId
+    $f.Resource = "/subscriptions/$SubscriptionId/resourceGroups/rg-test/providers/Microsoft.Storage/storageAccounts/isolated"
+    $envValues = @{
+      MAESTER300_ARCHIVE_ID = $f.Resource; MAESTER300_ARCHIVE_NAME = $StorageAccountName
+      MAESTER300_ARCHIVE_TENANT = $TenantId; MAESTER300_ARCHIVE_SUBSCRIPTION = $SubscriptionId
+    }
+    $saved = @{}
+    foreach ($key in $envValues.Keys) {
+      $saved[$key] = [Environment]::GetEnvironmentVariable($key)
+      [Environment]::SetEnvironmentVariable($key, $envValues[$key])
+    }
+    $includeExchangeBool = $includeTeamsBool = $false
+    $IncludeAzure = if ($Case -eq 'verified with Azure') { 'true' } else { 'false' }
+    $customProfile = @{ TestsPath = $TestDrive; ExpectedPesterIds = @('TEST.1') }
+    function Get-Maester300PinnedCatalog { @() }
+    function Get-Maester300ExcludedTestIdsForDisabledWorkloads {
+      param($IncludeAzure)
+      $f.AzureFlag = $IncludeAzure
+      'MT.1060'
+    }
+    function Invoke-Maester300WithEngineEvidence {
+      param($Parameters,$ExpectedPesterIds,$OutputDirectory,[ref]$VerifiedEngineSha256,[ref]$VerifiedNativePlan)
+      $VerifiedEngineSha256.Value = $originalDigest
+      $f.Calls.Add('assess')
+      $f.Assessed = $true
+      @{ Fixture = $true }
+    }
     $maesterModule = $script:reportFixtureModule
     $maester300OutputVerified = $false
     function Get-MaesterAssessmentEvidence {
       param($Output, $RunId, $OutputDirectory, $JunitPath, $ExpectedTenantIds, $EnabledWorkloads, $Catalog, [ref]$VerifiedReportBytes)
+      $f.Workloads = $EnabledWorkloads
       $VerifiedReportBytes.Value = $original
       @{ Counts = @{ FailedCount = 0 }; RunId = $RunId; ReportSha256 = $originalDigest; JsonSha256 = $originalDigest; JunitSha256 = $originalDigest }
     }
     function Assert-Maester300PrivateAdoProject {
       if ($Case -ceq 'HTML drifts before compression') { [IO.File]::WriteAllBytes($latestHtmlPath, $changed) }
     }
-    function New-AzStorageContext { param($StorageAccountName, [switch]$UseConnectedAccount) 'fixture-context' }
-    function Set-AzStorageBlobContent {
-      [CmdletBinding()]
-      param($File, $Container, $Blob, $Context, [switch]$Force)
-      $f = $global:Maester300ReportFixture
-      $f.Calls.Add("write:$Container")
-      if ($Container -ceq 'archive') {
-        $f.Archive = $File
-        if ($f.Case -ceq 'the compressed file drifts during archive upload') { [IO.File]::WriteAllBytes($File, $f.Changed) }
-      }
-      $f.Blobs[$Container] = [IO.File]::ReadAllBytes($File)
-      if ($Container -ceq 'latest' -and $f.Case -ceq 'latest write is uncertain') { throw 'uncertain latest' }
-    }
-    Mock Get-AzStorageContainer -ModuleName Maester.Assessment300 { [pscustomobject]@{ PublicAccess = 'None' } }
-    Mock Get-AzStorageBlobContent -ModuleName Maester.Assessment300 {
-      $f = $global:Maester300ReportFixture
-      $f.Calls.Add("read:$Container")
-      if ($f.Case -ceq "$Container read is uncertain") { throw "uncertain $Container" }
-      if ($Container -ceq 'archive' -and $f.Case -ceq 'staged JSON drifts after archive readback') { [IO.File]::WriteAllBytes($f.Staged, $f.Changed) }
-      $bytes = if ($f.Case -ceq "$Container readback has different bytes") { $f.Changed } else { $f.Blobs[$Container] }
-      [IO.File]::WriteAllBytes($Destination, $bytes)
-      if ($Container -ceq 'archive') {
-        if ($f.Case -ceq 'HTML drifts after archive readback') { [IO.File]::WriteAllBytes($f.Latest, $f.Changed) }
-        if ($f.Case -ceq 'gzip drifts after archive readback') { [IO.File]::WriteAllBytes($f.Archive, $f.Changed) }
-      } else {
-        if ($f.Case -ceq 'the report artifact drifts after latest readback') { [IO.File]::WriteAllBytes($f.Report, $f.Changed) }
-        if ($f.Case -ceq 'gzip drifts after latest readback') { [IO.File]::WriteAllBytes($f.Archive, $f.Changed) }
-      }
-    }
+    function New-AzStorageContext { throw 'Unexpected shared storage access' }
+    function Set-AzStorageBlobContent { throw 'Unexpected shared storage write' }
     try {
+      $log = [Collections.Generic.List[string]]::new()
+      $failure = ''
+      try {
+        . $script:invokeAssessment
+        . $script:publishAssessment 6>&1 | ForEach-Object { $log.Add($_.ToString()) }
+      } catch { $failure = $_.Exception.Message }
+      $messages = $log -join [Environment]::NewLine
+      $messages | Should -Not -Match 'private error detail|offline-only'
+      $f.Assessed | Should -Be (!$Early)
       if ($Expected) {
-        { . $script:publishAssessment } | Should -Throw "*$Expected*"
+        $failure | Should -BeExactly "assessment.$Expected"
         $maester300OutputVerified | Should -BeFalse
+        $messages | Should -Not -Match 'Maester300OutputReady|AZD_MAESTER_RESULT'
       } else {
-        $messages = (. $script:publishAssessment 6>&1) -join [Environment]::NewLine
+        $failure | Should -BeNullOrEmpty
+        $f.AzureFlag | Should -BeOfType ([bool])
+        $f.AzureFlag | Should -Be ($Case -eq 'verified with Azure')
+        ('Azure' -cin $f.Workloads) | Should -Be $f.AzureFlag
         $messages | Should -Match ([regex]::Escape("Maester300OutputDirectory;isReadOnly=true]$($artifact300.Directory)"))
         $messages | Should -Match ([regex]::Escape("Maester300RunId;isReadOnly=true]$runId"))
         $messages | Should -Match ([regex]::Escape("Maester300ManifestSha256;isReadOnly=true]$($artifact300.ManifestSha256)"))
         $messages | Should -Match 'Maester300OutputReady;isReadOnly=true\]true'
         $maester300OutputVerified | Should -BeTrue
         $f = $global:Maester300ReportFixture
-        [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($f.Blobs.latest)) | Should -BeExactly $originalDigest
+        [IO.File]::ReadAllText((Join-Path $artifact300.Directory 'latest.html')) | Should -BeExactly '<html>approved fixture</html>'
+        Assert-Maester300Artifact @artifact300
         $stream = [IO.MemoryStream]::new([byte[]]$f.Blobs.archive)
         $gzip = [IO.Compression.GZipStream]::new($stream, [IO.Compression.CompressionMode]::Decompress)
         $html = [IO.MemoryStream]::new()
@@ -473,11 +606,37 @@ Describe 'Maester 3.0 report publication boundaries' {
           [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($html.ToArray())) | Should -BeExactly $originalDigest
         } finally { $html.Dispose(); $gzip.Dispose(); $stream.Dispose() }
       }
-      if ($Calls -notmatch 'write:latest') {
-        [Text.Encoding]::UTF8.GetString($global:Maester300ReportFixture.Blobs.latest) | Should -BeExactly 'previous latest'
+      [Text.Encoding]::UTF8.GetString($f.Blobs.latest) | Should -BeExactly 'previous latest'
+      $receipts = @($log | Where-Object { $_.StartsWith('MAESTER300_ARCHIVE=') } |
+        ForEach-Object { $_.Substring('MAESTER300_ARCHIVE='.Length) | ConvertFrom-Json })
+      if ($Outcome) {
+        $calls = 'subscription,account,container,assess,subscription,account,container,Put'
+        if ($Outcome -notin 'collision','writeUnknown') { $calls += ',Get' }
+        ($f.Calls -join ',') | Should -BeExactly $calls
+        $receipts.Count | Should -Be 2
+        $receipts[0].outcome | Should -BeExactly 'attempt'
+        $receipts[1].outcome | Should -BeExactly $Outcome
+        $receipts[0].readSha256 | Should -BeNullOrEmpty
+        if ($Outcome -eq 'digestMismatch') {
+          $receipts[1].readSha256 | Should -BeExactly ([Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($f.Changed)))
+        } elseif ($Outcome -eq 'verified') {
+          $receipts[1].readSha256 | Should -BeExactly $reportFiles.ArchiveSha256
+        } else {
+          $receipts[1].readSha256 | Should -BeNullOrEmpty
+        }
+        foreach ($receipt in $receipts) {
+          $receipt.blob | Should -BeExactly "archive/$archiveName"
+          $receipt.runId | Should -BeExactly $runId
+          $receipt.sha256 | Should -BeExactly $reportFiles.ArchiveSha256
+          $receipt.targetSha256 | Should -Match '^[a-f0-9]{64}$'
+        }
+        if ($Outcome -eq 'collision') { [Text.Encoding]::UTF8.GetString($f.Blobs.archive) | Should -BeExactly 'existing archive' }
+      } else {
+        $receipts.Count | Should -Be 0
+        ($f.Calls -join ',') | Should -Not -Match 'Put|Get'
       }
-      ($global:Maester300ReportFixture.Calls -join ',') | Should -BeExactly $Calls
     } finally {
+      foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
       $env:TF_BUILD = $oldTf
       Remove-Variable Maester300ReportFixture -Scope Global
     }

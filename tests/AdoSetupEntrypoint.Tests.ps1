@@ -1123,7 +1123,9 @@ if ($Apply) {
     ($files | Where-Object Path -eq 'scripts/Maester.AssessmentAuthorization.psm1').Content | Should -BeExactly (Get-Content (Join-Path $script:entryScripts 'Maester.AssessmentAuthorization.psm1') -Raw)
     $yaml = ($files | Where-Object Path -eq 'azure-pipelines.yml').Content
     $yaml | Should -Not -Match '__[A-Z_]+__'
-    foreach ($text in @("ServiceConnection: 'connection'", "MailRecipient: 'reports@example.test'", "TenantId: '$($f.Tenant)'", "SubscriptionId: '$($f.Subscription)'", "ClientId: '$($f.Application.appId)'", "StorageAccountName: 'offlineaccount'", '15 6 * * 1')) { $yaml | Should -Match ([regex]::Escape($text)) }
+    foreach ($text in @("MAESTER300_ARCHIVE_ID: '$($f.Storage.id)'", "MAESTER300_ARCHIVE_NAME: 'offlineaccount'",
+        "MAESTER300_ARCHIVE_TENANT: '$($f.Tenant)'", "MAESTER300_ARCHIVE_SUBSCRIPTION: '$($f.Subscription)'",
+        "ServiceConnection: 'connection'", "MailRecipient: 'reports@example.test'", "TenantId: '$($f.Tenant)'", "SubscriptionId: '$($f.Subscription)'", "ClientId: '$($f.Application.appId)'", "StorageAccountName: 'offlineaccount'", '15 6 * * 1')) { $yaml | Should -Match ([regex]::Escape($text)) }
     Should -Invoke Push-RepositoryFiles -Times 1 -Exactly -ParameterFilter { $ExpectedBranchObjectId -ceq ('a' * 40) -and $Branch -ceq 'main' }
     Should -Invoke Start-ADOPSPipeline -Times 0 -Exactly
     @($f.Writes | Where-Object provider -eq ARM).Count | Should -Be 3

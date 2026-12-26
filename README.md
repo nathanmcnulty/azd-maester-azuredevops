@@ -128,12 +128,14 @@ set and digests. The hosted tasks still open the files after each check.
 Native artifact readback and the interval between verification and upload
 remain qualification gaps.
 
-Storage publication checks the archive readback and local files before the
-single latest upload. If that upload or its readback is uncertain, or the
-bytes differ, the runner stops without retrying or attempting restoration.
-The prior latest may already be overwritten, including if a later pipeline
-check fails. Preserve the run evidence and reconcile storage separately
-before authorizing any recovery.
+The staged 3.0 run requires a private archive. It checks the exact rendered
+account, tenant, enabled subscription and private container before assessment
+and again before writing. A single create-only gzip upload must pass ETag
+and SHA-256 readback before artifact readiness. `latest.html` stays local to
+the run and its artifact. Only the standard publication path updates shared
+`latest/latest.html`. A collision or uncertain outcome blocks readiness.
+Preserve the `MAESTER300_ARCHIVE` job records for
+[reconciliation and outstanding promotion acceptance](docs/maester-300-qualification.md#staged-archive-and-outstanding-shared-latest-acceptance).
 
 A scheduled or non-pipeline invocation cannot select 3.0. The 3.0 runner also
 rejects `enableCustomTests=true`, approved drift, a rendered `IncludeWebApp=true`
@@ -147,10 +149,8 @@ at their defaults makes the same selection. Check that the run records the
 
 This switch applies to the next run. It cannot cancel an already queued or
 running 3.0 assessment, delete its pipeline artifacts, test results or stored
-archive, or recover a previous `latest.html`. If a 3.0 run already replaced
-`latest.html`, a later successful standard run may publish a new 2.2 report.
-Recovering the earlier report bytes, if needed, is a separate operation using
-retained verified evidence.
+archive. Recovery of any earlier shared report is a separate operation
+requiring verified prior bytes and protection against concurrent writers.
 
 The original multi-variant catalog remains available at
 [`nathanmcnulty/azd-maester`](https://github.com/nathanmcnulty/azd-maester) while
