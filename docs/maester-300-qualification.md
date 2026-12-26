@@ -2,12 +2,23 @@
 
 ## Breaking change for administrators
 
-The deployable default uses Maester **3.0.0**. The scheduled assessment runs
-only MT.1068 and MT.1069 by default, using the existing `Policy.Read.All`
-application role. Other built-ins and packs appear as unselected coverage or
-are absent from the report. Exchange, Teams, Azure, entitlement, and other
-checks are outside this selection, even if their connectors are enabled.
+The deployable default uses Maester **3.0.0** with its broad built-in
+selection. Azure, Exchange Online, Security & Compliance, and Teams
+coverage follows the existing connector choices. Disabled connectors are
+excluded using the exact test IDs in the shipped catalog. Other disconnected
+services, licensing, preview and long-running controls follow Maester's
+default selection rules. Optional packs are disabled.
+
+The report verifies MT.1068 and MT.1069 as authorization-policy sentinels and
+requires other controls to execute before publication. MT.1060 stays outside
+the scheduled assessment because drift requires approved baseline inputs.
 Approved custom-package and drift pipelines retain Maester 2.2.0.
+
+The retained custom-package approvals bind Maester 2.x and a copied Pester
+suite. Approved drift also pins the exact 2.x Pester file and its result
+format. Maester 3.0 discovers native built-ins from its catalog and has
+different report contracts. The 3.0 cutover leaves those approved paths
+on the engine covered by their manifests.
 
 Select `enableAdditionalGraphChecks` when queuing the pipeline. This adds only
 the licensed checks below. Review and consent to their application roles

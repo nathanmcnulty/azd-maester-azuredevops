@@ -781,6 +781,7 @@ function Publish-ApprovedAdoCustomReport {
 
 $includeExchangeBool = ConvertTo-Bool -Value $IncludeExchange
 $includeTeamsBool = ConvertTo-Bool -Value $IncludeTeams
+$includeAzureBool = ConvertTo-Bool -Value $IncludeAzure
 $includeWebAppBool = ConvertTo-Bool -Value $IncludeWebApp
 $failOnTestFailuresBool = ConvertTo-Bool -Value $FailOnTestFailures
 if ($includeWebAppBool -and
@@ -1087,6 +1088,7 @@ try {
     $nativeOutput = (New-Item -ItemType Directory -Path (Join-Path $outputFolder 'native')).FullName
     $resultsXmlPath = Join-Path $outputFolder 'test-results.xml'
     $hostedAssessment = Invoke-MaesterHostedAssessment -OutputDirectory $nativeOutput -JUnitPath $resultsXmlPath `
+      -IncludeAzure $includeAzureBool -IncludeExchange $includeExchangeBool -IncludeTeams $includeTeamsBool `
       -IncludeAdditionalGraphChecks:($env:MAESTER_ENABLE_ADDITIONAL_GRAPH_CHECKS -ieq 'true')
     $latestHtmlPath = Join-Path $outputFolder 'latest.html'
     Copy-Item -LiteralPath $hostedAssessment.ReportPath -Destination $latestHtmlPath -ErrorAction Stop

@@ -107,21 +107,54 @@ function Assert-MaesterPesterSuiteHealth {
   }
 }
 
+function Get-MaesterHostedExclusions {
+  param(
+    [Parameter(Mandatory)][string]$CatalogPath,
+    [bool]$IncludeAzure,
+    [bool]$IncludeExchange,
+    [bool]$IncludeTeams,
+    [switch]$IncludeAdditionalGraphChecks
+  )
+
+  $catalog = Get-Content -LiteralPath $CatalogPath -Raw | ConvertFrom-Json -ErrorAction Stop
+  if ($catalog.CatalogVersion -cne '3.0.0' -or !$catalog.Tests.Count) { throw 'assessment.catalogInvalid' }
+  # Drift requires separately reviewed baseline data. Leave the general run on
+  # Maester's built-in selection, including the host's enabled workloads.
+  $excluded = @('MT.1060')
+  if (-not $IncludeAdditionalGraphChecks) {
+    $excluded += @('CIS.M365.5.3.2', 'CIS.M365.5.3.3') + (1238..1251 | ForEach-Object { "MT.$_" })
+  }
+  $disabledServices = @(
+    if (-not $IncludeAzure) { 'Azure' }
+    if (-not $IncludeExchange) { 'ExchangeOnline'; 'SecurityCompliance' }
+    if (-not $IncludeTeams) { 'Teams' }
+  )
+  foreach ($test in $catalog.Tests) {
+    if (@($test.Service | Where-Object { $_ -cin $disabledServices }).Count) {
+      $excluded += $test.Id
+      if ($test.InstanceSource) { $excluded += "$($test.Id).*" }
+    }
+  }
+  $excluded | Sort-Object -Unique
+}
+
 function Invoke-MaesterHostedAssessment {
   [CmdletBinding()]
   param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [Parameter(Mandatory)][string]$JUnitPath,
-    [switch]$IncludeAdditionalGraphChecks
+    [bool]$IncludeAzure,
+    [bool]$IncludeExchange,
+    [bool]$IncludeTeams,
+    [switch]$IncludeAdditionalGraphChecks,
+    [string]$CatalogPath = (Join-Path (Get-Module Maester).ModuleBase 'Maester.TestCatalog.json')
   )
 
   $ErrorActionPreference = 'Stop'
   $coreIds = @('MT.1068', 'MT.1069')
-  $testIds = $coreIds
-  if ($IncludeAdditionalGraphChecks) {
-    $testIds += @('CIS.M365.5.3.2', 'CIS.M365.5.3.3') + (1238..1251 | ForEach-Object { "MT.$_" })
-  }
-  Write-Host "Maester 3.0 selected Graph checks: $($testIds -join ', '). Other checks and packs are excluded."
+  $excluded = @(Get-MaesterHostedExclusions -CatalogPath $CatalogPath -IncludeAzure $IncludeAzure `
+    -IncludeExchange $IncludeExchange -IncludeTeams $IncludeTeams -IncludeAdditionalGraphChecks:$IncludeAdditionalGraphChecks)
+  Write-Host "Maester 3.0 built-in assessment. Azure=$IncludeAzure, Exchange=$IncludeExchange, Teams=$IncludeTeams, additional Graph checks=$IncludeAdditionalGraphChecks."
 
   $output = Get-Item -LiteralPath $OutputDirectory -Force
   if ($output -isnot [IO.DirectoryInfo] -or $output.LinkType -or @(Get-ChildItem -LiteralPath $OutputDirectory -Force).Count) {
@@ -133,7 +166,7 @@ function Invoke-MaesterHostedAssessment {
   $parameters = @{
     Path = $testRoot
     Config = @{}
-    TestId = $testIds
+    ExcludeTestId = $excluded
     OutputFolder = $OutputDirectory
     OutputFolderFileName = 'assessment'
     PesterConfiguration = @{ TestResult = @{ Enabled = $true; OutputFormat = 'NUnit3'; OutputPath = $enginePath } }
@@ -160,8 +193,8 @@ function Invoke-MaesterHostedAssessment {
     throw 'assessment.resultInvalid'
   }
 
-  # The selected built-ins are native. Any Pester discovery must have an
-  # independent witness rather than relying on Maester's converted JUnit.
+  # Native-only runs need no raw Pester file. Any Pester discovery must have
+  # independent evidence rather than relying on Maester's converted JUnit.
   $rows = @($result.Tests)
   if (Test-Path -LiteralPath $enginePath) {
     $engine = [Xml.XmlDocument]::new()
@@ -186,8 +219,18 @@ function Invoke-MaesterHostedAssessment {
     throw 'assessment.executionErrors'
   }
   $selectedRows = @($rows | Where-Object Result -CNE 'NotRun')
-  if (@($selectedRows | Where-Object { $_.Format -cne 'Native' -or $_.Id -cnotin $testIds }).Count) {
-    throw 'assessment.selectionMismatch'
+  if (@($selectedRows | Where-Object Format -CEQ 'Pester').Count -and
+      -not (Test-Path -LiteralPath $enginePath -PathType Leaf)) {
+    throw 'assessment.pesterEngineMissing'
+  }
+  $excludedMatchers = @($excluded | ForEach-Object { [WildcardPattern]::new($_, 'IgnoreCase') })
+  foreach ($row in $selectedRows) {
+    if ($row.Result -cin @('Passed', 'Failed', 'Investigate') -and $excludedMatchers.Where({ $_.IsMatch($row.Id) }, 'First').Count) {
+      throw 'assessment.selectionMismatch'
+    }
+  }
+  if (($counts.PassedCount + $counts.FailedCount + $counts.InvestigateCount) -le $coreIds.Count) {
+    throw 'assessment.coverageIncomplete'
   }
   $core = [ordered]@{}
   foreach ($id in $coreIds) {
@@ -217,4 +260,4 @@ function Invoke-MaesterHostedAssessment {
   }
 }
 
-Export-ModuleMember -Function Invoke-MaesterHostedAssessment, Assert-MaesterAssessmentRequests, Assert-MaesterAuthorizationSensitiveFinding, Assert-MaesterPesterSuiteHealth
+Export-ModuleMember -Function Get-MaesterHostedExclusions, Invoke-MaesterHostedAssessment, Assert-MaesterAssessmentRequests, Assert-MaesterAuthorizationSensitiveFinding, Assert-MaesterPesterSuiteHealth

@@ -30,6 +30,9 @@ Describe 'Inert reviewed package' {
   $lock = Get-Content -LiteralPath (Join-Path $repo 'runtime-packages.lock.json') -Raw | ConvertFrom-Json
   $lock.packages = @($lock.packages | Where-Object name -in @('Pester', 'Microsoft.Graph.Authentication', 'Maester'))
   if ($lock.packages.Count -ne 3) { throw 'The offline test needs all three runtime lock entries.' }
+  $legacyMaester = $lock.packages | Where-Object name -CEQ 'Maester'
+  $legacyMaester.version = '2.2.0'
+  $legacyMaester.sha256 = '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C'
   $fixtureLock = Join-Path $work 'offline-module-subset.json'
   $lock | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $fixtureLock
   & (Join-Path $repo 'scripts/Install-LockedModules.ps1') -LockPath $fixtureLock `

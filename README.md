@@ -13,7 +13,7 @@ Deploys a production-style Maester monitoring solution using Azure DevOps Pipeli
 Local setup and pipeline execution require **PowerShell 7.6 or newer**. See
 [development validation](docs/development.md) for the test and agent requirements.
 
-The deployed assessment uses Maester **3.0.0** and defaults to two Entra authorization-policy checks. See the [coverage and permission changes](docs/maester-300-qualification.md).
+The deployed assessment uses Maester **3.0.0** with the broad built-in assessment and the configured connectors. See the [coverage and permission changes](docs/maester-300-qualification.md).
 
 ## Quickstart (existing Azure DevOps project)
 

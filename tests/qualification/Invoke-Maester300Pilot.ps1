@@ -246,6 +246,23 @@ Describe 'Undiscovered fixture' {
     }
 
     Import-Module (Join-Path $repo 'scripts/Maester.AssessmentAuthorization.psm1') -Force
+    $catalogPath = Join-Path $module.ModuleBase 'Maester.TestCatalog.json'
+    $hostedExclusions = @(Get-MaesterHostedExclusions -CatalogPath $catalogPath -IncludeAzure $true -IncludeExchange $true -IncludeTeams $true)
+    $hostedOutput = (New-Item -ItemType Directory -Path (Join-Path $output 'hosted-selection')).FullName
+    $hostedPlan = Get-TypedResult @(Invoke-Maester @common -DryRun -Path $emptyPath -OutputFolder $hostedOutput `
+        -ExcludeTestId $hostedExclusions)
+    $excludedRows = @($hostedPlan.Tests | Where-Object ReasonCode -CEQ 'ExcludedById')
+    if ($hostedPlan.TotalCount -lt 800 -or $excludedRows.Count -ne $hostedExclusions.Count -or
+        @($excludedRows | Where-Object Id -CNotIn $hostedExclusions).Count -or
+        'CIS.M365.5.3.2' -cnotin $excludedRows.Id -or 'MT.1238' -cnotin $excludedRows.Id) {
+        throw 'The hosted plan lost built-in coverage or excluded checks outside the reviewed list.'
+    }
+    foreach ($service in 'Graph', 'ExchangeOnline', 'SecurityCompliance', 'Teams', 'Azure') {
+        if (-not @($hostedPlan.Tests | Where-Object { $service -cin $_.Service -and $_.ReasonCode -cne 'ExcludedById' }).Count) {
+            throw "The enabled $service catalog lost coverage."
+        }
+    }
+
     $rejectedDiscovery = $false
     try {
         Assert-MaesterPesterSuiteHealth -Result $engine.DocumentElement
@@ -263,6 +280,7 @@ Describe 'Undiscovered fixture' {
             ExcludedTags = $catalog.Selection.ExcludeTag
         }
         TransportAttempts = $transport.Count; Checks = @($checks)
+        HostedBuiltInSelection = [ordered]@{ CatalogRows = $hostedPlan.TotalCount; Excluded = @($excludedRows.Id) }
         MixedDiscovery = [ordered]@{
             StructuredFailures = $mixed.FailedCount; StructuredErrors = $mixed.ErrorCount
             RawNUnit3SuiteFailure = $true; ReportGateRejectedRun = $rejectedDiscovery
