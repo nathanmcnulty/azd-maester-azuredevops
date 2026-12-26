@@ -70,7 +70,8 @@ function Invoke-AdoRestMethod {
     [Parameter(Mandatory = $false)]
     [string]$TenantId,
 
-    [switch]$ExactPermissionInventory
+    [switch]$ExactPermissionInventory,
+    [switch]$ExactEndpointInventory
   )
 
   $token = Get-AzureDevOpsAccessToken -TenantId $TenantId
@@ -84,15 +85,21 @@ function Invoke-AdoRestMethod {
     $invokeParams['ContentType'] = 'application/json'
   }
 
-  if ($ExactPermissionInventory) {
+  if ($ExactPermissionInventory -or $ExactEndpointInventory) {
     # Retain the wire JSON: Invoke-RestMethod can normalize duplicate names
     # before the exact-object decoder has a chance to reject them.
     $response = Invoke-WebRequest @invokeParams -SkipHttpErrorCheck -MaximumRedirection 0
-    $continuation = $response.Headers.GetEnumerator() | Where-Object Key -IEQ 'x-ms-continuationtoken'
+    # A range contradicts a complete response even on HTTP 200. Inspect
+    # header names before decoding so empty or null values cannot hide it.
+    $continuation = $false
+    foreach ($header in $response.Headers.GetEnumerator()) {
+      if ($header.Key -ieq 'Content-Range') { throw 'Azure DevOps exact inventory cannot accept Content-Range.' }
+      if ($header.Key -ieq 'x-ms-continuationtoken') { $continuation = $true }
+    }
     return [pscustomobject]@{
       StatusCode = [int]$response.StatusCode
       Content = $response.Content
-      ContinuationToken = [bool]$continuation
+      ContinuationToken = $continuation
     }
   }
 
@@ -129,13 +136,73 @@ function Assert-MaesterAdoGuid {
   $guid = [guid]::Empty
   if (-not [guid]::TryParse($Value, [ref]$guid) -or $guid -eq [guid]::Empty) { throw "$Name must be a non-empty GUID." }
 }
+function Assert-MaesterEndpointObject {
+  param($Object)
+  if ($Object -isnot [Collections.IDictionary]) { throw 'Incomplete Azure DevOps endpoint inventory object.' }
+  foreach ($key in $Object.psbase.Keys) {
+    if ($key -iin @('error','errors','@odata.nextLink','nextLink','continuationToken')) {
+      throw 'Azure DevOps endpoint inventory contains an error or continuation member.'
+    }
+  }
+}
+
+function Read-MaesterEndpointResponse {
+  param($Response, [switch]$BindingWrite)
+  if ($Response.StatusCode -ne 200 -or (Get-MaesterAdoProperty $Response 'ContinuationToken')) {
+    throw 'Azure DevOps endpoint inventory requires HTTP 200 without continuation.'
+  }
+  try { $item = ConvertFrom-MaesterExactJsonObject -Json $Response.Content }
+  catch { throw 'Azure DevOps endpoint inventory is not an exact JSON object.' }
+  Assert-MaesterEndpointObject $item
+  if ($BindingWrite) {
+    # This ID is provisional. Only the independent snapshot can complete the intent.
+    if ($item['id'] -isnot [string]) { throw 'Azure DevOps endpoint binding returned no exact identifier.' }
+    return $item
+  }
+
+  $rows = $item['value']
+  if ($rows -isnot [array] -or ($item.Contains('count') -and
+      (($item['count'] -isnot [int] -and $item['count'] -isnot [long]) -or $item['count'] -ne $rows.Length))) {
+    throw 'Incomplete Azure DevOps endpoint inventory array or count.'
+  }
+  foreach ($row in $rows) {
+    # Check shapes before PowerShell can project a field across an array or
+    # coerce a null inventory row into apparent absence.
+    Assert-MaesterEndpointObject $row
+    Assert-MaesterEndpointObject $row['data']
+    Assert-MaesterEndpointObject $row['authorization']
+    $parameters = $row['authorization']['parameters']
+    Assert-MaesterEndpointObject $parameters
+    $references = $row['serviceEndpointProjectReferences']
+    if ($row['id'] -isnot [string] -or $row['name'] -isnot [string] -or $row['type'] -isnot [string] -or
+        $row['url'] -isnot [string] -or $row['isReady'] -isnot [bool] -or $row['isShared'] -isnot [bool] -or
+        $row['data']['subscriptionId'] -isnot [string] -or $row['data']['isDraft'] -isnot [bool] -or
+        $row['authorization']['scheme'] -isnot [string] -or $parameters['tenantid'] -isnot [string] -or
+        $parameters['workloadIdentityFederationIssuer'] -isnot [string] -or
+        $parameters['workloadIdentityFederationSubject'] -isnot [string] -or
+        ($parameters.Contains('serviceprincipalid') -and $parameters['serviceprincipalid'] -isnot [string]) -or
+        ($parameters.Contains('scope') -and $parameters['scope'] -isnot [string]) -or
+        $references -isnot [array] -or $references.Length -ne 1) {
+      throw 'Incomplete Azure DevOps endpoint inventory row.'
+    }
+    Assert-MaesterEndpointObject $references[0]
+    Assert-MaesterEndpointObject $references[0]['projectReference']
+    if ($references[0]['projectReference']['id'] -isnot [string]) { throw 'Incomplete Azure DevOps endpoint inventory project.' }
+  }
+  return [pscustomobject]@{ value = $rows }
+}
+
 function Invoke-MaesterAdoRequest {
   param([string]$Uri, [string]$TenantId, [string]$Method = 'GET', $Body)
   $parameters = @{ Method = $Method; Uri = $Uri; TenantId = $TenantId }
   if ($null -ne $Body) { $parameters.Payload = $Body | ConvertTo-Json -Depth 40 -Compress }
   $permissionRead = $Method -ceq 'GET' -and $Uri -cmatch '/_apis/pipelines/pipelinePermissions/(endpoint|repository)/[0-9a-fA-F.-]+\?api-version=7\.1-preview\.1\z'
   if ($permissionRead) { $parameters.ExactPermissionInventory = $true }
+  $endpointRead = $Method -ceq 'GET' -and $Uri -cmatch '/_apis/serviceendpoint/endpoints\?endpointNames=[^&]+&api-version=7\.1\z'
+  $bindingWrite = $Method -ceq 'PUT' -and $Uri -cmatch '/_apis/serviceendpoint/endpoints/[^/?]+\?api-version=7\.1\z'
+  if ($endpointRead -or $bindingWrite) { $parameters.ExactEndpointInventory = $true }
   $response = Invoke-AdoRestMethod @parameters
+  if ($endpointRead -or $bindingWrite) { return Read-MaesterEndpointResponse $response -BindingWrite:$bindingWrite }
   if ($permissionRead) {
     if ($response.StatusCode -ne 200 -or (Get-MaesterAdoProperty $response 'ContinuationToken')) {
       throw 'Azure DevOps pipeline authorization inventory requires HTTP 200 without continuation.'
@@ -341,7 +408,9 @@ function Get-MaesterAdoBootstrapSnapshot {
   $safeEndpoint = if ($endpoint) {
     $data = [ordered]@{}
     foreach ($field in @('subscriptionId','subscriptionName','environment','scopeLevel','creationMode','isDraft')) {
-      if ($endpoint.data.PSObject.Properties[$field]) { $data[$field] = $endpoint.data.$field }
+      $present = if ($endpoint.data -is [Collections.IDictionary]) { $endpoint.data.Contains($field) }
+        else { $endpoint.data.PSObject.Properties[$field] }
+      if ($present) { $data[$field] = $endpoint.data.$field }
     }
     [pscustomobject][ordered]@{
       id = $endpoint.id; name = $endpoint.name; type = $endpoint.type; url = $endpoint.url
