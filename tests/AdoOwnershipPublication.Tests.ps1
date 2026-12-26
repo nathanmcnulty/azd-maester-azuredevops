@@ -4,7 +4,7 @@ BeforeAll {
   $root = Split-Path $PSScriptRoot -Parent
   Import-Module (Join-Path $root 'scripts/vendor/Azd.MaesterHooks/Maester-OwnershipJournal.psm1')
   $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'scripts/Setup-PostDeploy.ps1'), [ref]$null, [ref]$null)
-  foreach ($name in @('Push-RepositoryFiles', 'Remove-DirectoryQuiet')) {
+  foreach ($name in @('Assert-AdoPublicationResolved', 'Push-RepositoryFiles', 'Remove-DirectoryQuiet')) {
     $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     . ([scriptblock]::Create($definition.Extent.Text))
   }
@@ -22,6 +22,12 @@ BeforeAll {
     }
     if ('checkout' -in $args -or 'add' -in $args) { return }
     if ('commit' -in $args) { $f.Committed = $true; $f.LocalHead = $f.NextCommit; $f.Commits++; return }
+    if ('ls-tree' -in $args) { return }
+    if ('ls-remote' -in $args) {
+      if ($args[-2] -cne 'https://dev.azure.com/org/33333333-3333-4333-8333-333333333333/_git/44444444-4444-4444-8444-444444444444' -or
+          $args[-1] -cne 'refs/heads/main') { throw 'Unexpected remote readback target.' }
+      return "$($f.CurrentHead)`trefs/heads/main"
+    }
     if ('hash-object' -in $args) { return ('b' * 40) }
     if ('rev-parse' -in $args) {
       if ($args[-1] -like ':*') { return ('b' * 40) }
@@ -69,7 +75,7 @@ Describe 'Publication ownership boundaries (offline)' {
     $journalRoot = New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))
     $script:publicationSession = Open-MaesterOwnershipJournal -ProjectRoot $journalRoot.FullName -Binding @{
       environmentName = 'test'; tenantId = '11111111-1111-4111-8111-111111111111'; subscriptionId = '22222222-2222-4222-8222-222222222222'
-      solutionName = 'azure-devops'; resourceGroupId = '/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-test'
+      adoOrganizationUrl = 'https://dev.azure.com/org'; solutionName = 'azure-devops'; resourceGroupId = '/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-test'
       setupClientId = '99999999-9999-4999-8999-999999999999'; organizationId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; projectId = '33333333-3333-4333-8333-333333333333'
     }
     $script:publication = @{ Key = 'Publication:repo:main'; Kind = 'AdoRepositoryPublication'; Ownership = 'Mutation'; PlanHash = ('a' * 64)
@@ -95,7 +101,8 @@ Describe 'Publication ownership boundaries (offline)' {
     $records[0].after.commitId | Should -BeExactly ('c' * 40)
     $records[0].exactIds.commitId | Should -BeExactly ('c' * 40)
     $records[0].key | Should -BeExactly "Publication:repo:main:$('c' * 40)"
-    $records[0].after.files | Should -Be @('azure-pipelines.yml')
+    $records[0].after.files[0].path | Should -BeExactly 'azure-pipelines.yml'
+    $records[0].after.files[0].blobId | Should -BeExactly ('b' * 40)
     ($records | ConvertTo-Json -Depth 20) | Should -Not -Match 'secret-fixture|reviewed'
   }
   It 'links publication to a previously checkpointed owned repository' {
@@ -218,6 +225,9 @@ Describe 'Publication ownership boundaries (offline)' {
     $global:PublicationJournalFixture.CheckedPushes | Should -Be 2
     $before = (Get-MaesterOwnershipJournal -Session $script:publicationSession) | ConvertTo-Json -Depth 30 -Compress
     $global:PublicationJournalFixture.FailPush = $false
+    $global:PublicationJournalFixture.Changed = $false
+    { Push-RepositoryFiles @publicationArguments -ExpectedBranchObjectId ('c' * 40) } | Should -Throw '*prior publication outcome is unresolved*'
+    $global:PublicationJournalFixture.Changed = $true
     $global:PublicationJournalFixture.NextCommit = 'e' * 40
     $failure = { Push-RepositoryFiles @publicationArguments -ExpectedBranchObjectId ('c' * 40) } | Should -Throw '*prior publication outcome is unresolved*' -PassThru
     $failure.Exception.Data['MaesterPublicationBindingChanged'] | Should -BeTrue
@@ -230,6 +240,10 @@ Describe 'Publication ownership boundaries (offline)' {
     $records = (Get-MaesterOwnershipJournal -Session $script:publicationSession).records
     $records.Count | Should -Be 1
     $records[0].state | Should -BeExactly pending
+    $id = $script:publication.Expected.repositoryId
+    { Assert-AdoPublicationResolved $script:publicationSession $id 'main' } | Should -Throw '*unresolved*'
+    { Assert-AdoPublicationResolved $script:publicationSession $id 'Main' } | Should -Not -Throw
+    { Assert-AdoPublicationResolved $script:publicationSession '55555555-5555-4555-8555-555555555555' 'main' } | Should -Not -Throw
     $records[0].exactIds.Count | Should -Be 0
     $global:PublicationJournalFixture.Pushes | Should -Be 1
   }

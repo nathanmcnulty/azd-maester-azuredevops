@@ -69,7 +69,20 @@ Describe 'Azure DevOps setup entrypoint and reviewed planner integration (offlin
       }
       throw "Unexpected offline azd invocation: $($args -join ' ')"
     }
-    function global:git { throw 'No real git may run in offline setup tests.' }
+    function global:git {
+      $f = $global:AdoEntrypointFixture
+      if (!$f.ContainsKey('Remote')) { throw 'Unexpected Git call.' }
+      if ('clone' -in $args -or 'ls-remote' -in $args) {
+        if ($args[-2] -cne "https://dev.azure.com/org/$($f.Project.id)/_git/$($f.Repository.id)") { throw 'Unexpected Git target.' }
+        if ('clone' -in $args) { $f.CloneCount++ }
+        $args[-2] = $f.Remote
+      }
+      & $f.Git -c protocol.allow=never -c protocol.file.allow=always @args
+      if ('push' -in $args -and $LASTEXITCODE -eq 0) {
+        $f.PushCount++
+        $global:LASTEXITCODE = 1
+      }
+    }
     function global:Invoke-AdoEntrypointGraphFixture {
       param($Method, $Uri, $Body)
       $f = $global:AdoEntrypointFixture
@@ -137,6 +150,7 @@ Describe 'Azure DevOps setup entrypoint and reviewed planner integration (offlin
       if ($Uri -like '*/refs?*') {
         $f.BranchReads++
         $head = if ($f.DriftBranchAt -gt 0 -and $f.BranchReads -ge $f.DriftBranchAt) { 'b' * 40 } else { $f.BranchHead }
+        if (!$head) { return [pscustomobject]@{value=@()} }
         return [pscustomobject]@{ value = @([pscustomobject]@{ name = "refs/heads/$($f.Branch)"; objectId = $head }) }
       }
       throw "Unexpected offline ADO read: $Uri"
@@ -327,13 +341,15 @@ if ($Apply) {
       throw "Unexpected validation request: $Method $Uri"
     }
     Mock Start-Sleep { throw 'No polling delay is allowed in offline tests.' }
-    Mock Push-RepositoryFiles {
-      $f = $global:AdoEntrypointFixture; $f.PushedFiles = @($Files)
-      $f.Writes.Add([pscustomobject]@{ provider = 'Git'; uri = $RepositoryUrl; body = @{ branch = $Branch; expectedHead = $ExpectedBranchObjectId } })
-      [pscustomobject]@{ Pushed = $true; Changed = $true; Branch = $Branch; Repository = $RepositoryUrl; CommitId = $f.BranchHead }
+    if (-not (Get-Variable -Name ConnectedPublisher -ValueOnly -ErrorAction SilentlyContinue)) {
+      Mock Push-RepositoryFiles {
+        $f = $global:AdoEntrypointFixture; $f.PushedFiles = @($Files)
+        $f.Writes.Add([pscustomobject]@{ provider = 'Git'; uri = $RepositoryUrl; body = @{ branch = $Branch; expectedHead = $ExpectedBranchObjectId } })
+        [pscustomobject]@{ Pushed = $true; Changed = $true; Branch = $Branch; Repository = $RepositoryUrl; CommitId = $f.BranchHead }
+      }
+      Mock New-Item { } -ParameterFilter { $Path -like '*/outputs*' }
+      Mock Set-Content { $global:AdoEntrypointFixture.Writes.Add([pscustomobject]@{ provider = 'File'; uri = $Path; body = $Value }) } -ParameterFilter { $Path -like '*/outputs/*' }
     }
-    Mock New-Item { } -ParameterFilter { $Path -like '*/outputs*' }
-    Mock Set-Content { $global:AdoEntrypointFixture.Writes.Add([pscustomobject]@{ provider = 'File'; uri = $Path; body = $Value }) } -ParameterFilter { $Path -like '*/outputs/*' }
     Mock Invoke-GraphRestRequest -ModuleName Maester-AdoBootstrap { param($Method, $Uri, $Body) Invoke-AdoEntrypointGraphFixture @PSBoundParameters }
     Mock Invoke-GraphRestRequest -ModuleName Maester-SetupConsent { param($Method, $Uri, $Body) Invoke-AdoEntrypointGraphFixture @PSBoundParameters }
     Mock Invoke-MaesterAdoRequest -ModuleName Maester-AdoBootstrap { param($Method = 'GET', $Uri, $Body) Invoke-AdoEntrypointAdoFixture -Method $Method -Uri $Uri -Body $Body }
@@ -361,6 +377,50 @@ if ($Apply) {
     Remove-Module Maester-AdoBootstrap, Maester-SetupConsent, Maester-SetupHelpers, Maester-ConsentPlan -Force -ErrorAction SilentlyContinue
     Remove-Item function:az, function:azd, function:git, function:Invoke-AdoEntrypointGraphFixture, function:Invoke-AdoEntrypointAdoFixture -ErrorAction SilentlyContinue
     Remove-Variable AdoEntrypointFixture, AdoEntrypointTransportRequest -Scope Global -ErrorAction SilentlyContinue
+  }
+
+  It 'blocks every setup apply after a real preparation push lands without acknowledgement' -ForEach @(@{ConnectedPublisher=$true}) {
+    $f = $global:AdoEntrypointFixture
+    $f.OwnAccessTargets = $false
+    $f.Pipeline = $null
+    $f.Remote = Join-Path $TestDrive 'setup.git'
+    $f.Git = (Get-Command git -CommandType Application | Select-Object -First 1).Source
+    $f.PushCount = 0
+    $f.CloneCount = 0
+    & $f.Git init --quiet --bare -b main $f.Remote
+    $LASTEXITCODE | Should -Be 0
+    $f.Repository.defaultBranch = ''
+    $f.BranchHead = ''
+    $prepare = @{ PreparePipeline=$true; ScheduleCron=''; ValidatePipelineRun=$false }
+    $first = Invoke-OfflineAdoEntrypoint $prepare -ActualFile
+    { Invoke-OfflineAdoEntrypoint @{ ApplyPipeline=$true; ApprovedPipelinePlanHash=$first.planHash; ScheduleCron=''; ValidatePipelineRun=$false } -ActualFile } |
+      Should -Throw '*unresolved*'
+    $f.PushCount | Should -Be 1
+    $path = Join-Path $f.OwnershipRoot '.azure/offline/maester-setup-ownership.json'
+    $pending = Get-Content -Raw $path | ConvertFrom-Json
+    $pending.records.Count | Should -Be 1
+    $pending.records[0].state | Should -BeExactly 'pending'
+    $f.BranchHead = & $f.Git -C $f.Remote rev-parse refs/heads/main
+    $f.BranchHead | Should -BeExactly $pending.records[0].after.commitId
+    $digest = (Get-FileHash $path).Hash
+    $retry = Invoke-OfflineAdoEntrypoint $prepare -ActualFile
+    { Invoke-OfflineAdoEntrypoint @{ ApplyPipeline=$true; ApprovedPipelinePlanHash=$retry.planHash; ScheduleCron=''; ValidatePipelineRun=$false } -ActualFile } |
+      Should -Throw '*prior publication outcome is unresolved*'
+    $bootstrap = Invoke-OfflineAdoEntrypoint @{ Bootstrap=$true } -ActualFile
+    { Invoke-OfflineAdoEntrypoint @{ ApplyBootstrap=$true; ApprovedBootstrapPlanHash=$bootstrap.planHash } -ActualFile } |
+      Should -Throw '*prior publication outcome is unresolved*'
+    # A visible definition and a fresh access approval cannot bypass the pending write.
+    $f.Pipeline = $f.NewPipeline
+    $access = Invoke-OfflineAdoEntrypoint -ActualFile
+    { Invoke-OfflineAdoEntrypoint @{ Apply=$true; ApprovedPlanHash=$access.planHash } -ActualFile } |
+      Should -Throw '*prior publication outcome is unresolved*'
+    $f.CloneCount | Should -Be 1
+    $f.PushCount | Should -Be 1
+    $f.Writes.Count | Should -Be 0
+    $f.GraphApplied.Count | Should -Be 0
+    (Get-FileHash $path).Hash | Should -BeExactly $digest
+    Should -Invoke Start-ADOPSPipeline -Times 0 -Exactly
+    Should -Invoke New-ADOPSPipeline -Times 0 -Exactly
   }
 
   It 'runs the entire default entrypoint as a stable no-write aggregate plan' {
