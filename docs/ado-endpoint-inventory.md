@@ -4,9 +4,11 @@
 
 The bootstrap snapshot uses the same endpoint name GET for planning, apply,
 the fresh check before a binding PUT and independent readback. The name GET
-and binding PUT response require HTTP 200, no redirect, no
-`x-ms-continuationtoken` header and one exact JSON object. Duplicate keys
-at any depth and error or pagination members on the response are rejected,
+and binding PUT response require HTTP 200, no redirect and one exact
+JSON object. Reject any `Content-Range` or `x-ms-continuationtoken` header
+by name regardless of casing or value, even on HTTP 200. The same header
+rule applies to setup permission GETs for endpoints and repositories.
+Duplicate keys at any depth and error or pagination members on the response are rejected,
 even when the marker value is empty or null. A collection requires an array,
 matching integer count if supplied and typed endpoint and project data.
 Only a complete empty array can represent absence. The normal identity,
@@ -36,8 +38,8 @@ change in `components/powershell/maester-azd-hooks/Maester-PreDownCleanup.psm1`
 
 1. In `Invoke-MaesterCleanupAdoRequest`, retain raw JSON specifically on the
    endpoint and repository pipeline-permission GETs. Require HTTP 200 and
-   reject any continuation header by presence. Keep other routes, deletion
-   statuses and independent absence checks separate.
+   reject any continuation or `Content-Range` header by presence.
+   Keep other routes, deletion statuses and independent absence checks separate.
 2. Decode with the component's exact JSON object helper before any lossy
    conversion. In `Assert-MaesterCleanupPipelinePermissions`, reject
    `error`, `errors`, `continuationToken`, `nextLink` and `@odata.nextLink`

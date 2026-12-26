@@ -45,6 +45,23 @@ Describe 'Repository inventory transport before bootstrap' {
       Should -Invoke Invoke-RestMethod -Times 0 -Exactly
     }
   }
+  It 'rejects Content-Range on an HTTP 200 exact <_> permission GET' -ForEach @('endpoint','repository') {
+    InModuleScope Maester-AdoBootstrap -Parameters @{ resourceType=$_ } {
+      Mock Get-AzureDevOpsAccessToken { 'offline-token' }
+      Mock Invoke-RestMethod { throw 'Expected the exact permission reader.' }
+      Mock Invoke-WebRequest {
+        [pscustomobject]@{StatusCode=200;Headers=@{'cOnTeNt-RaNgE'=$null};Content=$script:permissionBody}
+      }
+      $id='44444444-4444-4444-8444-444444444444'
+      if ($resourceType -eq 'repository') { $id="33333333-3333-4333-8333-333333333333.$id" }
+      $uri="https://dev.azure.com/org/project/_apis/pipelines/pipelinePermissions/$resourceType/${id}?api-version=7.1-preview.1"
+      $script:permissionBody=@{ resource=@{type=$resourceType;id=$id};allPipelines=@{authorized=$false};pipelines=@() } |
+        ConvertTo-Json -Compress
+      { Invoke-MaesterAdoRequest -Uri $uri } | Should -Throw '*Content-Range*'
+      Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter { $Method -eq 'GET' -and $MaximumRedirection -eq 0 }
+      Should -Invoke Invoke-RestMethod -Times 0 -Exactly
+    }
+  }
   It 'allows a complete empty endpoint wire inventory for an escaped name with or without a count' {
     InModuleScope Maester-AdoBootstrap {
       Mock Get-AzureDevOpsAccessToken { 'offline-token' }
@@ -333,6 +350,11 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
   }
   It 'checks endpoint wire evidence at <stage> for <fault>' -ForEach @(
     @{stage='complete';fault='none'}
+    foreach ($stage in 'before PUT','PUT response','readback') {
+      foreach ($fault in 'Content-Range','empty Content-Range','null Content-Range') {
+        @{stage=$stage;fault=$fault}
+      }
+    }
     foreach ($stage in 'before PUT','readback') {
       foreach ($fault in '206','empty header','null marker','error','duplicate','wrong endpoint') {
         @{stage=$stage;fault=$fault}
@@ -358,6 +380,11 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
           $payload=@{ count=1; value=@($s.endpoint) }
         } elseif ($Method -eq 'PUT') {
           $phase='PUT response'
+          $intent=(Get-MaesterOwnershipJournal -Session $global:MaesterBootstrapTestSession).records |
+            Where-Object kind -CEQ AdoServiceConnectionBinding
+          $intent.state | Should -BeExactly pending
+          $s.intentId=$intent.operationId
+          $s.pendingHash=(Get-FileHash $global:MaesterBootstrapTestSession.JournalPath).Hash
           $s.writes.Add($Method)
           $s.endpoint=$Body | ConvertFrom-Json
           $payload=@{id=$s.endpoint.id}
@@ -365,6 +392,9 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
         $wire=[pscustomobject]@{StatusCode=200;Headers=@{};Content=($payload|ConvertTo-Json -Compress -Depth 20)}
         if ($s.point -eq $phase) {
           switch ($s.defect) {
+            'Content-Range' { $wire.Headers['Content-Range']='items 0-0/2' }
+            'empty Content-Range' { $wire.Headers['CONTENT-RANGE']='' }
+            'null Content-Range' { $wire.Headers['cOnTeNt-RaNgE']=$null }
             '206' { $wire.StatusCode=206 }
             'empty header' { $wire.Headers['X-MS-ContinuationToken']='' }
             'null header' { $wire.Headers['x-ms-continuationtoken']=$null }
@@ -390,7 +420,8 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
           if ($point -eq 'before PUT') { '*recorded exact endpoint*' }
           elseif ($point -eq 'PUT response') { '*outside the approved target*' }
           else { '*binding readback differs*' }
-        } else { '*endpoint inventory*' }
+        } elseif ($defect -like '*Content-Range') { '*Content-Range*' }
+        else { '*endpoint inventory*' }
         $apply | Should -Throw $reason
       }
       $records=@((Get-MaesterOwnershipJournal -Session $global:MaesterBootstrapTestSession).records | Where-Object kind -CEQ AdoServiceConnectionBinding)
@@ -400,6 +431,7 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
         $state.reads | Should -Be 3
       } else {
         $records.Count | Should -Be 1
+        $records[0].operationId | Should -BeExactly $state.intentId
         $state.writes.Count | Should -Be 1
         [string]$state.writes[0] | Should -BeExactly Put
         $state.reads | Should -Be $(if ($point -eq 'PUT response') {3} else {4})
@@ -411,7 +443,10 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
           $records[0].before.isReady | Should -BeFalse
           $records[0].after.isReady | Should -BeTrue
           $hash=(Get-FileHash $global:MaesterBootstrapTestSession.JournalPath).Hash
+          if ($expected -eq 'pending') { $hash | Should -BeExactly $state.pendingHash }
+          $reads=$state.reads
           $apply | Should -Throw '*unresolved outcome or conflict*'
+          $state.reads | Should -Be $reads
           (Get-FileHash $global:MaesterBootstrapTestSession.JournalPath).Hash | Should -BeExactly $hash
           $state.writes.Count | Should -Be 1
         }

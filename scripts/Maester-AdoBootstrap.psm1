@@ -89,11 +89,17 @@ function Invoke-AdoRestMethod {
     # Retain the wire JSON: Invoke-RestMethod can normalize duplicate names
     # before the exact-object decoder has a chance to reject them.
     $response = Invoke-WebRequest @invokeParams -SkipHttpErrorCheck -MaximumRedirection 0
-    $continuation = $response.Headers.GetEnumerator() | Where-Object Key -IEQ 'x-ms-continuationtoken'
+    # A range contradicts a complete response even on HTTP 200. Inspect
+    # header names before decoding so empty or null values cannot hide it.
+    $continuation = $false
+    foreach ($header in $response.Headers.GetEnumerator()) {
+      if ($header.Key -ieq 'Content-Range') { throw 'Azure DevOps exact inventory cannot accept Content-Range.' }
+      if ($header.Key -ieq 'x-ms-continuationtoken') { $continuation = $true }
+    }
     return [pscustomobject]@{
       StatusCode = [int]$response.StatusCode
       Content = $response.Content
-      ContinuationToken = [bool]$continuation
+      ContinuationToken = $continuation
     }
   }
 

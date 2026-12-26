@@ -380,7 +380,7 @@ if ($Apply) {
   }
 
   It 'stops on incomplete endpoint wire evidence in actual bootstrap apply before any write for <_>' -ForEach @(
-    'partial HTTP','empty header','missing value','null value','empty object','array root','duplicate key','wrong count',
+    'partial HTTP','Content-Range','empty header','missing value','null value','empty object','array root','duplicate key','wrong count',
     'null row','nested array','null token','empty next','odata','null error','empty errors','wrong project','array id'
   ) {
     $scenario=$_
@@ -392,6 +392,7 @@ if ($Apply) {
     $expected='*endpoint inventory*'
     switch ($scenario) {
       'partial HTTP' { $wire.StatusCode=206 }
+      'Content-Range' { $wire.Headers['content-range']=@(); $expected='*Content-Range*' }
       'empty header' { $wire.Headers['X-MS-CONTINUATIONTOKEN']=@() }
       'missing value' { $wire.Content='{"count":0}' }
       'null value' { $wire.Content='{"value":null}' }
