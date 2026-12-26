@@ -38,6 +38,25 @@ jobs:
           "PSModulePath=$testModules$([IO.Path]::PathSeparator)$env:PSModulePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Run repository tests
         run: ./scripts/Test-Repository.ps1
+      - name: Verify approved jobs with locked Maester 3.0.0
+        run: |
+          $scratch = [IO.Directory]::CreateTempSubdirectory('ado-maester3-fixture-').FullName
+          try {
+            $packages = (Get-Content ./runtime-packages.lock.json -Raw | ConvertFrom-Json).packages |
+              Where-Object name -In 'Maester', 'Pester', 'Microsoft.Graph.Authentication'
+            foreach ($pin in $packages) {
+              $archive = Join-Path $scratch "$($pin.name).$($pin.version).nupkg"
+              Invoke-WebRequest -Uri "https://www.powershellgallery.com/api/v2/package/$($pin.name)/$($pin.version)" -OutFile $archive
+            }
+            foreach ($test in @(
+              @{ Path = './tests/Invoke-AdoCustomPackageCompatibility.ps1'; Parameter = '-ModulePackageDirectory' }
+              @{ Path = './tests/Invoke-AdoApprovedDriftCompatibility.ps1'; Parameter = '-PackageDirectory' }
+            )) {
+              pwsh -NoLogo -NoProfile -NonInteractive -File $test.Path $test.Parameter $scratch
+              if ($LASTEXITCODE -ne 0) { throw "Offline Maester 3 fixture failed: $($test.Path)" }
+            }
+          }
+          finally { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop }
       - name: Parse PowerShell
         run: |
           $errors = @()

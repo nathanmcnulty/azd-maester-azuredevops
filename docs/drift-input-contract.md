@@ -1,18 +1,9 @@
 # Approved drift input preparation
 
-`scripts/Maester.DriftInputs.psm1` implements the input boundary for MADO-012.
-The host-local modules port the exact reviewed Container Apps Job implementation
-at commit `5132a5320969d15ff8b707b5f4b97e2817aee3f3`; Azure DevOps changes only the
-manifest host binding and runner integration. They are not a shared component or
-evidence of native-host qualification.
-`scripts/Maester.DriftRun.psm1` and the runner provide a manual, default-off
-CLI opt-in for the locked Maester drift suite. The opt-in validates trusted
-operator arguments, binds both connected Graph and Azure tenants, stages the
-receipt, accounts for exact drift checks and private JUnit container errors,
-then removes the stage before existing private blob publication routes run.
-It does not provision or upload input packages, enable the scheduled/Bicep path,
-or change permissions. MCAT-011 coordinates the wider host rollout; this host
-task remains in progress.
+The manual Azure DevOps runner uses Maester 3.0.0's native MT.1060 family.
+Prepare data-only schema 2.0 manifests and obtain both approved SHA-256 digests
+from the trusted orchestration configuration. Older approvals and results are
+rejected.
 
 Use PowerShell 7.6+ and import the module from this checkout. The exported
 `Initialize-MaesterDriftInput` command requires:
@@ -21,7 +12,7 @@ Use PowerShell 7.6+ and import the module from this checkout. The exported
 | --- | --- |
 | `InputRoot` | Existing directory containing only the files below. |
 | `StagingParent` | Existing caller-owned normal directory outside InputRoot, protected from untrusted replacement; a fresh private child is allocated. |
-| `ExpectedBaselineManifestSha256` | Lowercase SHA-256 supplied from an independently reviewed approval record, outside the artifact. |
+| `ExpectedBaselineManifestSha256`, `ExpectedCurrentManifestSha256` | Lowercase digests from an independently reviewed approval record outside the artifact. |
 | `TenantId`, `Environment`, `RunId` | Exact expected target/environment and selected run. GUIDs must be nonzero. |
 | `ProducerId`, `ProducerRevision` | Expected export producer label and immutable lowercase Git revision. |
 | `MaxAgeMinutes` | Current-input age bound, 1–60 minutes; default 30. At most one minute of future clock skew is tolerated. |
@@ -53,7 +44,8 @@ case-1.current.json
 
 ```json
 {
-  "schemaVersion": "1.0",
+  "schemaVersion": "2.0",
+  "maesterVersion": "3.0.0",
   "tenantId": "00000000-0000-0000-0000-000000000001",
   "environment": "fixture",
   "host": "azuredevops",
@@ -79,7 +71,7 @@ case-1.current.json
 This is a synthetic format illustration, not approval evidence. SHA placeholders
 must be replaced with actual lowercase digests before validation.
 
-`current-manifest.json` has exactly `schemaVersion`, `tenantId`, `environment`,
+`current-manifest.json` has exactly `schemaVersion`, `maesterVersion`, `tenantId`, `environment`,
 `host`, `runId`, `baselineManifestSha256`, `producerId`, `producerRevision`,
 `normalizationRevision`, `capturedAt` and `cases`. Binding values must match the
 explicit caller and approved baseline. `capturedAt` is an explicit UTC `Z`
@@ -131,24 +123,13 @@ receipt-bound directory after invocation and before external publication. Its
 outer lifecycle deletes the owned private run root, including JSON, Markdown and
 JUnit reports, after success or failure. Input baselines and other runs remain.
 
-The runner's `-EnableApprovedDrift` path verifies the locked built-in suite's
-SHA-256 and requires exactly four results per expected case from that file.
-Input-validity checks must pass. Comparison mismatches can report genuine
-findings. The locked suite can represent a comparator exception as a failed
-assertion with a `ComparisonError` result row. The adapter rejects that case
-before report publication. Missing, extra, duplicate, skipped or error results fail the gate.
-Supported Pester JUnit output must report zero discovery/container/setup errors;
-the XML reader prohibits DTDs and limits the document to 4 MiB. Ordinary
-assessments continue to run in the same invocation. Both genuine ordinary and
-drift findings remain in the report; missing reports and required latest-blob
-publication failures fail the runner. Ambient process state is restored exactly,
-including the distinction between an absent and an empty environment variable.
-The first opt-in refuses configured mail and Web App destinations because their
-audience and in-call delivery boundaries are not qualified for data-bearing
-reports. No native scheduled job, workload identity, report access, source
-transport/retention, rollback or live collection is qualified by this local
-adapter or its fixtures. A second real host integration is required before
-extracting a shared adapter into `azd-reference`.
+The runner selects the native `MT.1060` family from the hash-verified module.
+It requires exactly four results per approved case, validates their native
+provenance, requires both input-validity checks to pass, and rejects comparator
+exceptions even if upstream presents them as failed comparisons. The adapter
+restores the prior process setting and removes the exact private stage before
+publishing the compressed report to the archive. It does not replace the
+scheduled broad report. The dedicated local evidence includes native JUnit.
 
 ## Manual CLI opt-in
 
@@ -158,12 +139,14 @@ The runner accepts these explicit arguments in addition to `-EnableApprovedDrift
 | --- | --- |
 | `-DriftInputRoot` | `InputRoot` |
 | `-DriftExpectedBaselineManifestSha256` | `ExpectedBaselineManifestSha256` |
+| `-DriftExpectedCurrentManifestSha256` | `ExpectedCurrentManifestSha256` |
 | `-DriftExpectedTenantId` | `TenantId`; also checked against connected Graph and Az tenant contexts |
 | `-DriftEnvironment` | `Environment` |
 | `-DriftRunId` | `RunId` |
 | `-DriftProducerId` | `ProducerId` |
 | `-DriftProducerRevision` | `ProducerRevision` |
 | `-DriftMaxAgeMinutes` | `MaxAgeMinutes`, optional, default 30 |
+| `-StorageAccountName` | The configured private report account bound to the existing service connection. |
 
 Partial arguments without the switch are refused. Bicep, schedules and environment
 variables do not enable this feature. Setup uploads the two helper modules beside
@@ -182,31 +165,3 @@ must preserve that recovery context privately and verify cleanup instead of
 claiming success. Input errors that occur before allocation never delete a
 pre-existing staging-name collision. Trailing directory separators are normalized
 before overlap and cleanup checks.
-
-## Local qualification and pipeline publication boundary
-
-Source-bound qualification with the real locked Maester 2.2.0/Pester 6.2.0 suite
-ran two synthetic drift cases plus one ordinary synthetic finding. For absent,
-empty and inherited drift environment values, each run produced nine checks:
-seven passed, two intentional findings, and zero execution errors. The original
-input hashes and exact ambient state were preserved; receipt-bound staging and
-the owned output root were removed. An additional real BeforeDiscovery failure
-was rejected by the JUnit error gate. HTTP and authentication tripwires recorded
-zero attempts. This exercised production configuration/invocation and cleanup
-blocks, with offline connection/telemetry/version flags and Pester TestRegistry
-disabled for the qualification; it did not execute the full runner bootstrap or
-a native Azure DevOps pipeline.
-
-Both planted baseline/current string values appeared in the successful HTML,
-JSON and Markdown reports. They were absent from the captured log, summary and
-JUnit files in this fixture. This is data-bearing output, not a general redactor.
-Use only reviewed synthetic non-sensitive exports until a real-data privacy,
-reader-access and retention pilot is explicitly approved.
-
-The normal pipeline always publishes workspace `test-results` and scans workspace
-NUnit files. The enabled adapter rejects an allocated temporary root equal to or
-beneath the current working directory, `BUILD_SOURCESDIRECTORY`, or
-`SYSTEM_DEFAULTWORKINGDIRECTORY` before staging input or writing reports. This
-also covers an agent whose TEMP/TMP points inside the checkout: even if cleanup
-then fails, that newly allocated tree contains no input/report files to publish.
-A configured temporary directory outside those workspace roots is required.

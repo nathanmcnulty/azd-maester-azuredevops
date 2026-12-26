@@ -2,44 +2,8 @@
 
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '../scripts/Maester.DriftRun.psm1') -Force
-    $script:suite = Join-Path $TestDrive 'MT1060Drift.tests.ps1'
-    'synthetic suite path' | Set-Content -LiteralPath $script:suite
-
-    function New-SyntheticResult {
-        param([string]$Result3 = 'Passed', [string]$Result4 = 'Failed', [string]$File = $script:suite)
-        [pscustomobject]@{
-            Tests = @(
-                [pscustomobject]@{ Id='MT1060.case-1.1'; ScriptBlockFile=$File; Result='Passed' }
-                [pscustomobject]@{ Id='MT1060.case-1.2'; ScriptBlockFile=$File; Result='Passed' }
-                [pscustomobject]@{ Id='MT1060.case-1.3'; ScriptBlockFile=$File; Result=$Result3 }
-                [pscustomobject]@{ Id='MT1060.case-1.4'; ScriptBlockFile=$File; Result=$Result4 }
-                [pscustomobject]@{ Id='ORDINARY.1'; ScriptBlockFile='ordinary.Tests.ps1'; Result='Failed' }
-            )
-        }
-    }
-
-    function New-JunitFile {
-        param([string]$Path, [int]$Errors = 0)
-        [IO.File]::WriteAllText($Path, ('<testsuites name="MaesterApprovedDrift" errors="{0}" />' -f $Errors))
-    }
-
     $runnerPath = Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAzureDevOpsRun.ps1'
     $source = [IO.File]::ReadAllText($runnerPath)
-    $start = $source.IndexOf("Write-Host 'Running Maester tests...'")
-    $end = $source.IndexOf("Write-Host 'Maester execution completed.'", $start)
-    $fixtureFunction = @'
-    function Invoke-MaesterApprovedDrift {
-        [CmdletBinding()]
-        param($Receipt, $RunRoot, $OutputParent, $TestsPath, $SuitePath, $MaesterInvokeParameters)
-        $global:observedApprovedDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')
-        if ($global:approvedRecommendationFixture) {
-            try { & $global:approvedRecommendationFixture } catch {}
-        }
-        if ($global:approvedInvocationFails) { throw $global:approvedInvocationFails }
-        [pscustomobject]@{ Result = [pscustomobject]@{ Tests = @() } }
-    }
-'@
-    $script:invokeBlock = [scriptblock]::Create($fixtureFunction + [Environment]::NewLine + $source.Substring($start, $end-$start))
     $ast = [Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$null, [ref]$null)
     Import-Module (Join-Path $PSScriptRoot '../scripts/Maester.AssessmentAuthorization.psm1') -Force
     $options = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-ApprovedDriftCliOptions'}, $true)
@@ -52,145 +16,10 @@ BeforeAll {
 }
 
 Describe 'Approved drift run boundary' {
-    It 'uses captured request failure evidence even when approved drift reports raw discovery failure' {
-        $EnableApprovedDrift = $true
-        $approvedDriftReceipt = [pscustomobject]@{ StageRoot='approved-private-root' }
-        $approvedDriftRun = [pscustomobject]@{ Root='owned-run'; OutputParent='owned-output' }
-        $testsRoot = Join-Path $TestDrive 'approved-recommendations'
-        $recommendations = Join-Path $testsRoot 'Maester/Entra/Test-EntraRecommendations.Tests.ps1'
-        $null = New-Item -ItemType Directory -Path (Split-Path $recommendations) -Force
-        Set-Content -LiteralPath $recommendations -Value @(
-            (@('# Fixture') * 12) +
-            'throw [Net.Http.HttpRequestException]::new("Synthetic request denial", $null, [Net.HttpStatusCode]::Unauthorized)'
-        )
-        $maesterInvokeParameters = @{}
-        $global:approvedRecommendationFixture = $recommendations
-        $global:approvedInvocationFails = 'drift.junitErrors'
-        try {
-            { & $script:invokeBlock } | Should -Throw '*could not read the Entra recommendations*'
-            $global:approvedInvocationFails = 'drift.stagingCleanupFailed'
-            { & $script:invokeBlock } | Should -Throw '*drift.runFailed*'
-        }
-        finally {
-            Remove-Variable approvedRecommendationFixture,approvedInvocationFails,observedApprovedDriftRoot -Scope Global -ErrorAction SilentlyContinue
-        }
-    }
-
-    It 'accepts complete drift accounting while retaining ordinary findings' {
-        $junit = Join-Path $TestDrive 'results.xml'
-        New-JunitFile $junit
-        $receipt = [pscustomobject]@{ CaseCount=1; CaseIds=@('case-1') }
-        $result = Assert-MaesterDriftResults -MaesterResult (New-SyntheticResult) -Receipt $receipt -SuitePath $script:suite -JunitPath $junit
-        @($result.Tests | Where-Object Id -eq 'ORDINARY.1').Count | Should -Be 1
-    }
-
-    It 'rejects a comparator exception rendered as a failed assertion by the locked suite' {
-        $junit = Join-Path $TestDrive 'comparison-error.xml'
-        New-JunitFile $junit
-        $receipt = [pscustomobject]@{ CaseCount=1; CaseIds=@('case-1') }
-        $result = New-SyntheticResult
-        $result.Tests[3] | Add-Member -NotePropertyName ResultDetail -NotePropertyValue @{
-            TestResult = '| `` | ComparisonError | `N/A` | `N/A` | An error occurred while comparing JSON objects: synthetic exception |'
-        }
-        { Assert-MaesterDriftResults -MaesterResult $result -Receipt $receipt -SuitePath $script:suite -JunitPath $junit } |
-            Should -Throw '*drift.comparisonExecutionError*'
-    }
-
-    It 'discards a generated report when Maester emits a provider error and removes the stage' {
-        InModuleScope Maester.DriftRun { function script:Invoke-Maester { [CmdletBinding()] param([switch]$PassThru,$DriftRoot,$OutputFolder,$OutputFolderFileName,$PesterConfiguration) } }
-        Mock -ModuleName Maester.DriftRun Assert-MaesterDriftSuite { $SuitePath }
-        Mock -ModuleName Maester.DriftRun Invoke-Maester {
-            Write-Error 'synthetic provider error outside the structured result' -ErrorAction Continue
-            [pscustomobject]@{ Tests = @() }
-        }
-        $work = Join-Path $TestDrive 'emitted-error'
-        $stage = Join-Path $work ('staging/maester-drift-' + ('a' * 32))
-        $output = Join-Path $work 'output'
-        $tests = Join-Path $work 'tests'
-        $null = New-Item -ItemType Directory -Path $stage,$output,$tests -Force
-        $received = $null
-        try {
-            $null = Invoke-MaesterApprovedDrift -Receipt ([pscustomobject]@{StageRoot=$stage}) -RunRoot $work `
-                -OutputParent $output -TestsPath $tests -SuitePath (Join-Path $tests 'MT1060Drift.tests.ps1') `
-                -MaesterInvokeParameters @{PesterConfiguration=(New-PesterConfiguration)}
-        } catch {
-            $received = $_.Exception
-        } finally {
-            InModuleScope Maester.DriftRun { Remove-Item Function:script:Invoke-Maester }
-        }
-        $received.Message | Should -BeExactly 'drift.runFailed'
-        $received.Data['InvocationException'].Message | Should -BeExactly 'drift.assessmentOutputInvalid'
-        Test-Path -LiteralPath $stage | Should -BeFalse
-    }
-
-    It 'does not accept a previous private report or NUnit XML as current drift evidence' {
-        $work = Join-Path $TestDrive 'stale-drift'
-        $stage = Join-Path $work ('staging/maester-drift-' + ('b' * 32))
-        $output = Join-Path $work 'output'
-        $tests = Join-Path $work 'tests'
-        $null = New-Item -ItemType Directory -Path $stage,$output,$tests -Force
-        Set-Content -LiteralPath (Join-Path $output 'pester-junit.xml') '<testsuites errors="0" failures="0" />'
-        Set-Content -LiteralPath (Join-Path $output 'approved-drift.html') 'stale report'
-        $caught = $null
-        try {
-            $null = Invoke-MaesterApprovedDrift -Receipt ([pscustomobject]@{StageRoot=$stage}) -RunRoot $work `
-                -OutputParent $output -TestsPath $tests -SuitePath (Join-Path $tests 'MT1060Drift.tests.ps1') `
-                -MaesterInvokeParameters @{PesterConfiguration=(New-PesterConfiguration)}
-        } catch {
-            $caught = $_.Exception
-        }
-        $caught.Message | Should -BeExactly 'drift.runFailed'
-        $caught.Data['InvocationException'].Message | Should -BeExactly 'drift.outputNotFresh'
-        Test-Path -LiteralPath $stage | Should -BeFalse
-        Get-Content -LiteralPath (Join-Path $output 'approved-drift.html') | Should -BeExactly 'stale report'
-    }
-
-    It 'rejects JUnit container errors, extra IDs, and wrong suite files' {
-        $receipt = [pscustomobject]@{ CaseCount=1; CaseIds=@('case-1') }
-        $junit = Join-Path $TestDrive 'results.xml'
-        New-JunitFile $junit -Errors 1
-        { Assert-MaesterDriftResults -MaesterResult (New-SyntheticResult) -Receipt $receipt -SuitePath $script:suite -JunitPath $junit } | Should -Throw '*drift.junitErrors*'
-        New-JunitFile $junit
-        $extra = New-SyntheticResult
-        $extra.Tests = @($extra.Tests | Where-Object Id -ne 'MT1060.case-1.4') + [pscustomobject]@{Id='MT1060.case-1.5';ScriptBlockFile=$script:suite;Result='Passed'}
-        { Assert-MaesterDriftResults -MaesterResult $extra -Receipt $receipt -SuitePath $script:suite -JunitPath $junit } | Should -Throw '*drift.resultAccounting*'
-        $wrong = New-SyntheticResult -File (Join-Path $TestDrive 'other.Tests.ps1')
-        { Assert-MaesterDriftResults -MaesterResult $wrong -Receipt $receipt -SuitePath $script:suite -JunitPath $junit } | Should -Throw '*drift.resultAccounting*'
-    }
-
-    It 'rejects invalid drift accounting: <variant>' -ForEach @(
-        @{variant='missing'}, @{variant='duplicate'}, @{variant='skipped'},
-        @{variant='error'}, @{variant='invalid-input'}, @{variant='lookalike-result'}
-    ) {
-        $receipt = [pscustomobject]@{ CaseCount=1; CaseIds=@('case-1') }
-        $junit = Join-Path $TestDrive 'results-structural.xml'
-        New-JunitFile $junit
-        $candidate = New-SyntheticResult
-        switch ($variant) {
-            missing { $candidate.Tests = @($candidate.Tests | Where-Object Id -ne 'MT1060.case-1.4') }
-            duplicate { $candidate.Tests += $candidate.Tests[3] }
-            skipped { $candidate.Tests[2].Result = 'Skipped' }
-            error { $candidate.Tests[2].Result = 'Error' }
-            invalid-input { $candidate.Tests[0].Result = 'Failed' }
-            lookalike-result { $candidate.Tests[2].Result = "Pass$([char]0xAD)ed" }
-        }
-        { Assert-MaesterDriftResults -MaesterResult $candidate -Receipt $receipt -SuitePath $script:suite -JunitPath $junit } | Should -Throw '*drift.resultAccounting*'
-    }
-
-    It 'rejects missing or unsafe JUnit instead of accepting the Maester summary' {
-        $receipt = [pscustomobject]@{CaseCount=1;CaseIds=@('case-1')}
-        $path = Join-Path $TestDrive 'unsafe.xml'
-        { Assert-MaesterDriftResults -MaesterResult (New-SyntheticResult) -Receipt $receipt -SuitePath $script:suite -JunitPath $path } | Should -Throw '*drift.junitMissing*'
-        foreach ($xml in @('<testsuites />', '<testsuites errors="-1" />', '<!DOCTYPE testsuites [<!ENTITY x "0">]><testsuites errors="&x;" />')) {
-            [IO.File]::WriteAllText($path,$xml)
-            { Assert-MaesterDriftResults -MaesterResult (New-SyntheticResult) -Receipt $receipt -SuitePath $script:suite -JunitPath $path } | Should -Throw '*drift.junitInvalid*'
-        }
-    }
-
     It 'refuses partial opt-ins and unsupported publication before authentication' {
         { Assert-ApprovedDriftCliOptions -Enabled $false -BoundParameters @{DriftInputRoot='incoming'} } | Should -Throw '*drift.optionsRequireEnablement*'
         { Assert-ApprovedDriftCliOptions -Enabled $true -BoundParameters @{} } | Should -Throw '*drift.optionsIncomplete*'
-        $optionsArgs = @{Enabled=$true;StorageAccountName='privatefixture';BoundParameters=@{};InputRoot='incoming';ExpectedBaselineManifestSha256=('a'*64);ExpectedTenantId='00000000-0000-0000-0000-000000000001';ConfiguredTenantId='00000000-0000-0000-0000-000000000001';Environment='fixture';RunId='00000000-0000-0000-0000-000000000002';ProducerId='fixture';ProducerRevision=('b'*40)}
+        $optionsArgs = @{Enabled=$true;StorageAccountName='privatefixture';BoundParameters=@{};InputRoot='incoming';ExpectedBaselineManifestSha256=('a'*64);ExpectedCurrentManifestSha256=('c'*64);ExpectedTenantId='00000000-0000-0000-0000-000000000001';ConfiguredTenantId='00000000-0000-0000-0000-000000000001';Environment='fixture';RunId='00000000-0000-0000-0000-000000000002';ProducerId='fixture';ProducerRevision=('b'*40)}
         Assert-ApprovedDriftCliOptions @optionsArgs
         $optionsArgs.StorageAccountName=''
         { Assert-ApprovedDriftCliOptions @optionsArgs } | Should -Throw '*drift.storageDestinationRequired*'
@@ -215,38 +44,6 @@ Describe 'Approved drift run boundary' {
         $pipeline | Should -Match "testResultsFiles: 'test-results\.xml'"
         $source | Should -Match '\$outputFolder = \$approvedDriftRun\.OutputParent'
         $source | Should -Not -Match 'Copy-Item[^\r\n]+approved-drift'
-    }
-
-    It 'restores exact ambient state <ambient> when enabled invocation throws: <fails>' -ForEach @(
-        @{ambient='absent';fails=$false}, @{ambient='absent';fails=$true},
-        @{ambient='empty';fails=$false}, @{ambient='empty';fails=$true},
-        @{ambient='inherited';fails=$false}, @{ambient='inherited';fails=$true}
-    ) {
-        $old = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')
-        try {
-            $value = switch ($ambient) { absent {[NullString]::Value}; empty {''}; inherited {'unapproved-root'} }
-            [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT',$value,'Process')
-            $expected = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')
-            $EnableApprovedDrift=$true
-            $approvedDriftReceipt=[pscustomobject]@{StageRoot='approved-private-root'}
-            $approvedDriftRun=[pscustomobject]@{Root='owned-run';OutputParent='owned-output'}
-            $testsRoot='locked-tests'; $maesterInvokeParameters=@{}
-            $global:approvedInvocationFails = if ($fails) { 'synthetic invocation error' }
-            if ($fails) { { & $script:invokeBlock } | Should -Throw '*drift.runFailed*' }
-            else { & $script:invokeBlock | Out-Null }
-            $global:observedApprovedDriftRoot | Should -BeExactly 'approved-private-root'
-            $actual = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT','Process')
-            ($null -eq $actual) | Should -Be ($null -eq $expected)
-            $actual | Should -BeExactly $expected
-        }
-        finally {
-            Remove-Variable approvedInvocationFails,observedApprovedDriftRoot -Scope Global -ErrorAction SilentlyContinue
-            [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT',$(if ($null -eq $old) {[NullString]::Value} else {$old}),'Process')
-        }
-    }
-
-    It 'rejects a changed locked suite hash' {
-        { Assert-MaesterDriftSuite -SuitePath $script:suite } | Should -Throw '*drift.suiteHashMismatch*'
     }
 
     It 'creates and removes only its private owned run root' {

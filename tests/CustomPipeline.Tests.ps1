@@ -29,7 +29,7 @@ Describe 'Approved Azure DevOps package selection' -Skip:(-not $IsLinux) {
     '<html>fixture report</html>' | Set-Content -LiteralPath $report
     $assessment = @{
       ReportPath = $report
-      Evidence = @{ ManifestSha256 = ('a' * 64); ArchiveSha256 = ('b' * 64); SourceRevision = ('c' * 40) }
+      Evidence = @{ ManifestSha256 = ('a' * 64); ArchiveSha256 = ('b' * 64); SourceRevision = ('c' * 40); Maester = '3.0.0'; ResultSchema = '2.1' }
     }
     function Get-AzAccessTokenPlainText { 'synthetic-token' }
   }
@@ -90,6 +90,8 @@ Describe 'Approved Azure DevOps package selection' -Skip:(-not $IsLinux) {
       $Headers['x-ms-meta-manifestsha256'] | Should -Be ('a' * 64)
       $Headers['x-ms-meta-archivesha256'] | Should -Be ('b' * 64)
       $Headers['x-ms-meta-sourcerevision'] | Should -Be ('c' * 40)
+      $Headers['x-ms-meta-maesterversion'] | Should -BeExactly '3.0.0'
+      $Headers['x-ms-meta-resultschema'] | Should -BeExactly '2.1'
       Test-Path -LiteralPath $InFile | Should -BeTrue
     }
     Publish-ApprovedAdoCustomReport $assessment $TestDrive $tenant $subscription fixturestorage

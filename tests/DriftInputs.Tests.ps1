@@ -9,6 +9,7 @@ BeforeAll {
         if ($ApproveBaseline) { $Fixture.Args.ExpectedBaselineManifestSha256 = (Get-FileHash (Join-Path $Fixture.Args.InputRoot 'baseline-manifest.json')).Hash.ToLowerInvariant() }
         $Fixture.Current.baselineManifestSha256 = $Fixture.Args.ExpectedBaselineManifestSha256
         Write-FixtureJson (Join-Path $Fixture.Args.InputRoot 'current-manifest.json') $Fixture.Current
+        $Fixture.Args.ExpectedCurrentManifestSha256 = (Get-FileHash (Join-Path $Fixture.Args.InputRoot 'current-manifest.json')).Hash.ToLowerInvariant()
     }
     function New-DriftFixture {
         param([int]$Count=1, $Data=@{enabled=$true}, $Schema=@{type='object';properties=@{enabled=@{type='boolean'}};required=@('enabled');additionalProperties=$false})
@@ -16,8 +17,8 @@ BeforeAll {
         $parent = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $root,$parent
         $args = @{InputRoot=$root;StagingParent=$parent;ExpectedBaselineManifestSha256=('0'*64);TenantId='00000000-0000-0000-0000-000000000001';Environment='fixture';RunId='00000000-0000-0000-0000-000000000002';ProducerId='fixture-export';ProducerRevision=('a'*40);Now=[datetimeoffset]'2026-10-16T12:00:00Z'}
-        $b = @{schemaVersion='1.0';tenantId=$args.TenantId;environment='fixture';host='azuredevops';revision=('b'*40);approvalReference='fixture-only';normalizationRevision='identity.v1';cases=@()}
-        $c = @{schemaVersion='1.0';tenantId=$args.TenantId;environment='fixture';host='azuredevops';runId=$args.RunId;baselineManifestSha256=('0'*64);producerId='fixture-export';producerRevision=('a'*40);normalizationRevision='identity.v1';capturedAt='2026-10-16T11:59:00Z';cases=@()}
+        $b = @{schemaVersion='2.0';maesterVersion='3.0.0';tenantId=$args.TenantId;environment='fixture';host='azuredevops';revision=('b'*40);approvalReference='fixture-only';normalizationRevision='identity.v1';cases=@()}
+        $c = @{schemaVersion='2.0';maesterVersion='3.0.0';tenantId=$args.TenantId;environment='fixture';host='azuredevops';runId=$args.RunId;baselineManifestSha256=('0'*64);producerId='fixture-export';producerRevision=('a'*40);normalizationRevision='identity.v1';capturedAt='2026-10-16T11:59:00Z';cases=@()}
         foreach ($index in 1..$Count) {
             $id = "case-$index"
             foreach ($side in 'baseline','current') { Write-FixtureJson (Join-Path $root "$id.$side.json") $Data }
@@ -61,6 +62,21 @@ Describe 'Approved data-only drift input preparation' {
         $p=$f.Args; { Initialize-MaesterDriftInput @p } | Should -Throw '*drift.baselineApprovalMismatch*'
         @(Get-ChildItem $p.StagingParent).Count | Should -Be 0
     }
+    It 'rejects a current manifest whose bytes no longer match the new approval' {
+        $f = New-DriftFixture
+        $f.Args.ExpectedCurrentManifestSha256 = '1' * 64
+        $parameters = $f.Args
+        { Initialize-MaesterDriftInput @parameters } | Should -Throw '*drift.currentApprovalMismatch*'
+    }
+    It 'rejects the previous drift manifest contract even with independently pinned bytes' {
+        $f = New-DriftFixture
+        $f.Baseline.schemaVersion = '1.0'
+        $f.Current.schemaVersion = '1.0'
+        Update-Fixture $f -ApproveBaseline
+        $parameters = $f.Args
+        { Initialize-MaesterDriftInput @parameters } | Should -Throw '*drift.targetBinding*'
+    }
+
     It 'rejects a foreign or stale current manifest for <field>' -ForEach @(
         @{field='tenantId';value='00000000-0000-0000-0000-000000000003'},@{field='environment';value='foreign'},@{field='host';value='containerappjob'},@{field='runId';value='00000000-0000-0000-0000-000000000003'},@{field='producerId';value='foreign'},@{field='producerRevision';value=('c'*40)},@{field='normalizationRevision';value='foreign'},@{field='capturedAt';value='2026-10-16T10:00:00Z'},@{field='capturedAt';value='2026-10-16T12:02:00Z'},@{field='capturedAt';value='2026-10-16T12:00:00+00:00'}
     ) {
@@ -161,6 +177,7 @@ Describe 'Approved data-only drift input preparation' {
         foreach ($value in @($true,42)) {
             $f=New-DriftFixture; $f.Current[$header]=$value
             Write-FixtureJson (Join-Path $f.Args.InputRoot 'current-manifest.json') $f.Current
+            $f.Args.ExpectedCurrentManifestSha256 = (Get-FileHash (Join-Path $f.Args.InputRoot 'current-manifest.json')).Hash.ToLowerInvariant()
             $p=$f.Args; { Initialize-MaesterDriftInput @p } | Should -Throw '*drift.manifestType*'
             @(Get-ChildItem $p.StagingParent).Count | Should -Be 0
         }
@@ -174,6 +191,7 @@ Describe 'Approved data-only drift input preparation' {
         }
         $f=New-DriftFixture; $f.Current.environment="fix$([char]0x00AD)ture"
         Write-FixtureJson (Join-Path $f.Args.InputRoot 'current-manifest.json') $f.Current
+        $f.Args.ExpectedCurrentManifestSha256 = (Get-FileHash (Join-Path $f.Args.InputRoot 'current-manifest.json')).Hash.ToLowerInvariant()
         $p=$f.Args; { Initialize-MaesterDriftInput @p } | Should -Throw '*drift.targetBinding*'
     }
     It 'rejects same-directory staging with trailing separators in either orientation' {
@@ -260,6 +278,7 @@ Describe 'Approved data-only drift input preparation' {
         $f.Current["p$([char]0x00AD)roducerId"]=$f.Current.producerId
         $f.Current.Remove('producerId')
         Write-FixtureJson (Join-Path $f.Args.InputRoot 'current-manifest.json') $f.Current
+        $f.Args.ExpectedCurrentManifestSha256 = (Get-FileHash (Join-Path $f.Args.InputRoot 'current-manifest.json')).Hash.ToLowerInvariant()
         $p=$f.Args; { Initialize-MaesterDriftInput @p } | Should -Throw '*drift.manifestShape*'
     }
 }

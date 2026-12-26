@@ -36,7 +36,7 @@ Describe 'Deployable Maester 3.0 assessments' {
             Set-Content -LiteralPath $PesterConfiguration.TestResult.OutputPath
         }
         [pscustomobject]@{
-          CatalogVersion = '3.0.0'; SchemaVersion = '2.1'; EndOfJson = 'EndOfJson'
+          CurrentVersion = [version]'3.0.0'; CatalogVersion = '3.0.0'; SchemaVersion = '2.1'; EndOfJson = 'EndOfJson'
           Selection = [pscustomobject]@{ DryRun = $false }
           OutputFiles = [pscustomobject]@{ OutputHtmlFile = $report }
           Tests = @(
@@ -72,6 +72,7 @@ Describe 'Deployable Maester 3.0 assessments' {
     $global:HostedMaesterFixture.Excluded | Should -Contain 'MT.1238'
     $global:HostedMaesterFixture.Excluded | Should -Contain 'CIS.M365.5.3.2'
     $global:HostedMaesterFixture.Excluded | Should -Contain 'MT.1060'
+    $global:HostedMaesterFixture.Excluded | Should -Contain 'MT.1060.*'
     $global:HostedMaesterFixture.Excluded | Should -Contain 'AZ.Fixture.*'
     $global:HostedMaesterFixture.Excluded | Should -Not -Contain 'EXO.Fixture'
     $global:HostedMaesterFixture.Excluded | Should -Not -Contain 'TEAMS.Fixture'
@@ -88,6 +89,7 @@ Describe 'Deployable Maester 3.0 assessments' {
     $global:HostedMaesterFixture.Excluded | Should -Not -Contain 'MT.1251'
     $global:HostedMaesterFixture.Excluded | Should -Not -Contain 'AZ.Fixture'
     $global:HostedMaesterFixture.Excluded | Should -Contain 'MT.1060'
+    $global:HostedMaesterFixture.Excluded | Should -Contain 'MT.1060.*'
     $global:HostedMaesterFixture.Excluded | Should -Contain 'EXO.Fixture'
   }
 

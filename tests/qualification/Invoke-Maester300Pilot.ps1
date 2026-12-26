@@ -1,14 +1,11 @@
 #Requires -Version 7.6
-[CmdletBinding(DefaultParameterSetName = 'Pilot')]
+[CmdletBinding()]
 param(
     [Parameter(Mandatory)]
     [string]$PackageDirectory,
 
-    [Parameter(Mandatory, ParameterSetName = 'Pilot')]
-    [string]$OutputDirectory,
-
-    [Parameter(Mandatory, ParameterSetName = 'Rollback')]
-    [switch]$VerifyRollback
+    [Parameter(Mandatory)]
+    [string]$OutputDirectory
 )
 
 Set-StrictMode -Version Latest
@@ -52,12 +49,8 @@ if (Get-Module Maester, Pester, Microsoft.Graph.Authentication) {
 
 $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $lock = Get-Content -LiteralPath (Join-Path $repo 'runtime-packages.lock.json') -Raw | ConvertFrom-Json
-$maesterPin = if ($VerifyRollback) {
-    @{ name = 'Maester'; version = '2.2.0'; sha256 = '8C8A9757771177BD89785262E6B38385CF5E5C19BB799E4399E77F6439AD699C' }
-} else {
-    $lock.packages | Where-Object name -CEQ 'Maester'
-}
-if (-not $VerifyRollback -and $maesterPin.version -cne '3.0.0') { throw 'Expected the deployable Maester 3.0.0 pin.' }
+$maesterPin = $lock.packages | Where-Object name -CEQ 'Maester'
+if ($maesterPin.version -cne '3.0.0') { throw 'Expected the deployable Maester 3.0.0 pin.' }
 $dependencies = @($lock.packages | Where-Object name -In 'Microsoft.Graph.Authentication','Pester')
 $packages = $dependencies + @($maesterPin)
 $temp = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "maester-ado-pilot-$([guid]::NewGuid())")
@@ -76,13 +69,6 @@ try {
     }
     if (Get-MgContext) { throw 'Offline qualification requires an empty Graph context.' }
     $module = Get-Module Maester
-    if ($VerifyRollback) {
-        $legacyTests = @(Get-ChildItem -LiteralPath (Join-Path $module.ModuleBase 'maester-tests') -Recurse -File -Filter '*.Tests.ps1')
-        if (-not $legacyTests.Count) { throw 'Rollback package has no embedded Pester tests.' }
-        [ordered]@{ Mode = 'RollbackImport'; Version = [string]$module.Version; SHA256 = $maesterPin.sha256; EmbeddedTestFiles = $legacyTests.Count } | ConvertTo-Json
-        return
-    }
-
     # These tripwires detect unexpected command-based transport. Run in an
     # environment with network access disabled as an independent boundary.
     $transport = [Collections.Generic.List[string]]::new()
@@ -252,7 +238,7 @@ Describe 'Undiscovered fixture' {
     $hostedPlan = Get-TypedResult @(Invoke-Maester @common -DryRun -Path $emptyPath -OutputFolder $hostedOutput `
         -ExcludeTestId $hostedExclusions)
     $excludedRows = @($hostedPlan.Tests | Where-Object ReasonCode -CEQ 'ExcludedById')
-    if ($hostedPlan.TotalCount -lt 800 -or $excludedRows.Count -ne $hostedExclusions.Count -or
+    if ($hostedPlan.TotalCount -lt 800 -or $excludedRows.Count -ne @($hostedExclusions | Where-Object { -not $_.EndsWith('.*') }).Count -or
         @($excludedRows | Where-Object Id -CNotIn $hostedExclusions).Count -or
         'CIS.M365.5.3.2' -cnotin $excludedRows.Id -or 'MT.1238' -cnotin $excludedRows.Id) {
         throw 'The hosted plan lost built-in coverage or excluded checks outside the reviewed list.'
@@ -265,7 +251,9 @@ Describe 'Undiscovered fixture' {
 
     $rejectedDiscovery = $false
     try {
-        Assert-MaesterPesterSuiteHealth -Result $engine.DocumentElement
+        if ($engine.DocumentElement.SelectSingleNode(".//test-suite[failure or @runstate='NotRunnable' or @result='Error'] | .//error")) {
+            throw 'Pester reported a discovery or suite execution error.'
+        }
     } catch {
         if ($_.Exception.Message -cne 'Pester reported a discovery or suite execution error.') { throw }
         $rejectedDiscovery = $true
