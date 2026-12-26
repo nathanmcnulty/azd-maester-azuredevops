@@ -32,6 +32,11 @@ BeforeAll {
     @{commit=(& git -C $generated rev-parse HEAD);tree=(& git -C $generated rev-parse 'HEAD^{tree}')}
   }
   & git init -q -b main $generated
+  $strictYaml=$yaml.Replace("FailOnTestFailures: 'false'","FailOnTestFailures: 'true'")
+  [IO.File]::WriteAllText("$generated/azure-pipelines.yml",$strictYaml)
+  $strictPolicy=Save-Generated
+  $strictHash=(Get-FileHash "$generated/azure-pipelines.yml").Hash.ToLowerInvariant()
+  [IO.File]::WriteAllText("$generated/azure-pipelines.yml",$yaml)
   $approved=Save-Generated
   # A later commit is deliberately present. Follow the approved object only.
   Add-Content "$generated/scripts/Invoke-MaesterAzureDevOpsRun.ps1" 'changed'
@@ -124,6 +129,75 @@ Describe 'Approved offline 2.2 generated rollback baseline' {
     ($receipt|ConvertTo-Json) | Should -Not -Match "private|fixture|$tenant|$client|0xA1"
     (Get-ChildItem $folder -File | Get-FileHash).Hash | Should -Be $hashes
     (& git -C $generated rev-parse HEAD) | Should -BeExactly $later.commit
+  }
+
+  It 'reconciles runner classifications, policy and publishers for <_>' -ForEach @(
+    'strict clean','strict finding','permitted finding','strict investigate','mixed findings',
+    'missing evidence','unknown outcome','execution error','row error','NUnit error','not runnable',
+    'unexecuted assertion','ambiguous name','wrong assertion','missing assertion','repeated assertion',
+    'wrong runner','other XML','wrong assertion count','wrong finding count','publisher hides failure',
+    'failed publisher','wrong publisher','policy mismatch') {
+    $scenario=$_
+    if ($scenario -like 'strict*' -or $scenario -in 'mixed findings','policy mismatch','missing evidence') {
+      $plan.commit=$capture.build.sourceVersion=$capture.repository.commitId=$strictPolicy.commit
+      $plan.tree=$capture.repository.treeId=$strictPolicy.tree
+      $plan.files['azure-pipelines.yml']=$strictHash
+      $plan.failOnFindings=$true
+    }
+    $run=$capture.ingestion.value[0]
+    if ($scenario -ne 'strict clean') {
+      $row=@{caseName='second';result='Failed';errorId='PesterAssertionFailed'}
+      $assessment=@{taskId=$records[1].id;errorCount=0;pesterExitCode=1;failedCount=1;assertions=@($row)}
+      $run.assessment=$assessment
+      $run.failedTests=1
+      $run.otherTests=0
+      $text=[Text.Encoding]::UTF8.GetString($xml).Replace('Ignored','Failure').Replace('failures="0"','failures="1"')
+      switch ($scenario) {
+        'strict investigate' { $row.result='Investigate'; $assessment.failedCount=0 }
+        'mixed findings' {
+          $text=$text.Replace('Success','Failure').Replace('failures="1"','failures="2"')
+          $run.passedTests=0
+          $run.failedTests=$assessment.pesterExitCode=2
+          $assessment.assertions+=@{caseName='first';result='Investigate';errorId='PesterAssertionFailed'}
+        }
+        'missing evidence' { $run.Remove('assessment') }
+        'unknown outcome' { $row.result='Unknown' }
+        'execution error' { $assessment.errorCount=1 }
+        'row error' { $row.errorId='RuntimeException' }
+        'NUnit error' { $text=$text.Replace('errors="0"','errors="1"') }
+        'not runnable' { $text=$text.Replace('Success','NotRunnable'); $run.passedTests=0; $run.otherTests=1 }
+        'unexecuted assertion' { $text=$text.Replace('result="Failure"','executed="False" result="Failure"') }
+        'ambiguous name' { $text=$text.Replace('first','second') }
+        'wrong assertion' { $row.caseName='Second' }
+        'missing assertion' { $assessment.assertions=@() }
+        'repeated assertion' {
+          $text=$text.Replace('Success','Failure').Replace('failures="1"','failures="2"')
+          $run.passedTests=0
+          $run.failedTests=$assessment.pesterExitCode=$assessment.failedCount=2
+          $assessment.assertions+=$row
+        }
+        'wrong runner' { $assessment.taskId=$records[3].id }
+        'wrong assertion count' { $assessment.pesterExitCode=0 }
+        'wrong finding count' { $assessment.failedCount=0 }
+        'publisher hides failure' { $run.failedTests=0; $run.otherTests=1 }
+        'failed publisher' { $records[3].result='failed' }
+        'wrong publisher' { $capture.ingestion.taskId=$records[2].id }
+        'policy mismatch' { $plan.failOnFindings=$false }
+      }
+      $entries[3].bytes=[Text.Encoding]::UTF8.GetBytes($text)
+      $assessment.xmlSha256=$plan.xmlSha256=$run.xmlSha256=Get-Hash $entries[3].bytes
+      if ($scenario -eq 'other XML') { $assessment.xmlSha256='b'*64 }
+    }
+    Save-Sample
+    if ($scenario -in 'strict clean','permitted finding','strict investigate') {
+      (Test-Maester22RollbackBaseline @arguments).state | Should -BeExactly OfflineBaselineVerified
+    } elseif ($scenario -in 'strict finding','mixed findings') {
+      { Test-Maester22RollbackBaseline @arguments } | Should -Throw '*baseline.findingsPolicy*'
+    } elseif ($scenario -eq 'missing evidence') {
+      { Test-Maester22RollbackBaseline @arguments } | Should -Throw '*baseline.assertionEvidence*'
+    } else {
+      { Test-Maester22RollbackBaseline @arguments } | Should -Throw '*baseline.*'
+    }
   }
 
   It 'rejects <_> even when the synthetic record pair itself is trusted' -ForEach @(

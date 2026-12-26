@@ -228,7 +228,7 @@ function Assert-BaselineBuild($p,$c) {
   }
 
   # Require the exact successful job and all three publication tasks on the
-  # same attempt. A partially successful or findings-only run is insufficient.
+  # same attempt. Both publishers can run even after a failed assessment.
   Assert-BaselineEqual $c.timeline.buildId $p.buildId
   $records = $c.timeline.records
   if ($records -isnot [array] -or !$records.Count -or $c.timeline.complete -isnot [bool] -or !$c.timeline.complete) { throw 'baseline.timeline' }
@@ -270,7 +270,17 @@ function Assert-BaselineBuild($p,$c) {
   Assert-BaselineEqual $artifact.name 'TestResults'
   Assert-BaselineEqual $artifact.resource.type 'PipelineArtifact'
   $run = $c.ingestion.value[0]
-  Assert-CaptureFields $run 'id build state totalTests passedTests failedTests otherTests xmlSha256'
+  $fields = 'id build state totalTests passedTests failedTests otherTests xmlSha256'
+  if ($null -ne $run.PSObject.Properties['assessment']) {
+    $fields += ' assessment'
+    $assessment = $run.assessment
+    Assert-CaptureFields $assessment 'taskId xmlSha256 errorCount pesterExitCode failedCount assertions'
+    $runner = $records | Where-Object { $_.type -ceq 'Task' -and $_.name -ceq 'Run Maester' }
+    Assert-BaselineEqual $assessment.taskId $runner.id
+    Assert-BaselineEqual $assessment.xmlSha256 $p.xmlSha256
+    Assert-BaselineEqual $assessment.errorCount 0
+  }
+  Assert-CaptureFields $run $fields
   Assert-CaptureFields $run.build 'id'
   Assert-BaselineEqual $run.id $p.testRunId
   Assert-BaselineEqual $run.build.id $p.buildId
@@ -278,7 +288,43 @@ function Assert-BaselineBuild($p,$c) {
   Assert-BaselineEqual $run.xmlSha256 $p.xmlSha256
 }
 
-function Assert-BaselineNUnit([byte[]]$Bytes,$Run) {
+# The pinned runner counts assertions for Pester reconciliation, but only
+# Maester Failed rows trigger FailOnTestFailures. NUnit cannot distinguish
+# those rows from Investigate assertions. Never infer a classification.
+function Assert-BaselineAssertions($Run,$Cases,[bool]$FailOnFindings) {
+  $failed = @($Cases | Where-Object { $_.GetAttribute('result') -ceq 'Failure' })
+  if ($null -eq $Run.PSObject.Properties['assessment']) {
+    if ($failed.Count) { throw 'baseline.assertionEvidence' }
+    return
+  }
+  $assessment = $Run.assessment
+  Assert-BaselineEqual $assessment.pesterExitCode $failed.Count
+  $assertions = $assessment.assertions
+  if ($assertions -isnot [array] -or $assertions.Count -ne $failed.Count) { throw 'baseline.assertionEvidence' }
+  $names = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+  foreach ($case in $Cases) {
+    $name = $case.GetAttribute('name')
+    if (!$names.ContainsKey($name)) { $names[$name] = 0 }
+    $names[$name]++
+  }
+  $pending = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($case in $failed) {
+    $name = $case.GetAttribute('name')
+    if ([string]::IsNullOrWhiteSpace($name) -or $names[$name] -ne 1 -or !$pending.Add($name)) { throw 'baseline.ambiguousCase' }
+  }
+  $findings = 0
+  foreach ($row in $assertions) {
+    Assert-CaptureFields $row 'caseName result errorId'
+    if ($row.caseName -isnot [string] -or !$pending.Remove($row.caseName)) { throw 'baseline.assertionCase' }
+    Assert-BaselineEqual $row.errorId 'PesterAssertionFailed'
+    if ($row.result -isnot [string] -or $row.result -cnotin 'Failed','Investigate') { throw 'baseline.assertionResult' }
+    if ($row.result -ceq 'Failed') { $findings++ }
+  }
+  Assert-BaselineEqual $assessment.failedCount $findings
+  if ($FailOnFindings -and $findings) { throw 'baseline.findingsPolicy' }
+}
+
+function Assert-BaselineNUnit([byte[]]$Bytes,$Run,[Parameter(Mandatory)][bool]$FailOnFindings) {
   $settings = [Xml.XmlReaderSettings]::new()
   $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
   $settings.XmlResolver = $null
@@ -296,14 +342,19 @@ function Assert-BaselineNUnit([byte[]]$Bytes,$Run) {
   foreach ($case in $tests) {
     $result = $case.GetAttribute('result')
     if ($result -ceq 'Success') { $passed++ }
-    elseif ($result -ceq 'Failure') { $failed++ }
-    elseif ($result -cnotin 'Ignored','Inconclusive','Skipped','NotRunnable') { throw 'baseline.nunitOutcome' }
+    elseif ($result -ceq 'Failure') {
+      if (($case.HasAttribute('executed') -and $case.GetAttribute('executed') -ine 'true') -or
+          ($case.HasAttribute('success') -and $case.GetAttribute('success') -ine 'false')) { throw 'baseline.nunitOutcome' }
+      $failed++
+    }
+    elseif ($result -cnotin 'Ignored','Inconclusive','Skipped') { throw 'baseline.nunitOutcome' }
   }
   if ($passed + $failed -eq 0 -or $root.GetAttribute('failures') -cne [string]$failed) { throw 'baseline.nunitTotals' }
   Assert-BaselineEqual $Run.totalTests $tests.Count
   Assert-BaselineEqual $Run.passedTests $passed
   Assert-BaselineEqual $Run.failedTests $failed
   Assert-BaselineEqual $Run.otherTests ($tests.Count - $passed - $failed)
+  Assert-BaselineAssertions $Run $tests $FailOnFindings
 }
 
 function Assert-BaselineReports($p,$c,$Directory) {
@@ -324,7 +375,7 @@ function Assert-BaselineReports($p,$c,$Directory) {
       $digest = Get-BaselineHash $bytes
       if ($name -ceq 'test-results.xml') {
         Assert-BaselineEqual $p.xmlSha256 $digest
-        Assert-BaselineNUnit $bytes $c.ingestion.value[0]
+        Assert-BaselineNUnit $bytes $c.ingestion.value[0] $p.failOnFindings
       } elseif ($name -ceq $p.archiveName) {
         Assert-BaselineEqual $p.archiveSha256 $digest
       } else { Assert-BaselineEqual $p.reportSha256 $digest }
@@ -377,8 +428,8 @@ function Test-Maester22RollbackBaseline {
     $observed = [Text.Encoding]::UTF8.GetString($capture) | ConvertFrom-Json -DateKind String
     Assert-BaselineEqual $observed.approvalSha256 $approvalHash
     Assert-BaselineBuild $plan $observed
-    Assert-BaselineReports $plan $observed $PacketDirectory
     Assert-BaselineSource $plan $GeneratedRepository
+    Assert-BaselineReports $plan $observed $PacketDirectory
     [pscustomobject]@{
       state='OfflineBaselineVerified'; nativeRollback='Held'; approvalSha256=$approvalHash; captureSha256=$captureHash
       buildId=$plan.buildId; artifactId=$plan.artifactId; testRunId=$plan.testRunId

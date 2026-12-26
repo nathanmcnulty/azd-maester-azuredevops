@@ -56,6 +56,30 @@ history. The registered boundary tests work in a shallow checkout.
   bytes, whose digest must match both HTML entries. The 2.2 timestamp
   does not establish a build ID. Never select a most recent blob or build.
 
+## Findings and publisher consistency
+
+The verifier reconstructs the approved YAML including `FailOnTestFailures`.
+The pinned runner checks Pester assertions against the XML and fails a strict
+run for verified Maester `Failed` findings. An `Investigate` assertion can
+also appear as an NUnit failure. Both publishers may run after the runner
+fails, and the results publisher has `failTaskOnFailedTests: false`. Publisher
+success alone cannot establish a successful assessment.
+
+When NUnit contains failures, the independent capture must also include
+`ingestion.value[0].assessment` from the exact runner. Bind `taskId` to the
+same job's Run Maester task and `xmlSha256` to the artifact and completed
+ingestion. Require zero `errorCount`, the exact `pesterExitCode` assertion
+count and Maester `failedCount`. Each item in `assertions` must identify one
+unique, exact failed NUnit `caseName`, the runner's `result` of `Failed` or
+`Investigate` and `errorId` of `PesterAssertionFailed`. The publisher's
+failed count includes both categories. Only `Failed` contributes to the
+policy count. A successful strict run must have zero such findings.
+Execution errors are never allowed, including when findings are permitted.
+
+An XML failure alone cannot establish this classification. If the independent
+runner evidence is missing, incomplete or ambiguous, leave rollback held.
+No production source for this additional evidence has been qualified.
+
 ## Bounded acceptance
 
 Only the ordinary 2.2 pipeline generated from the specified main source
