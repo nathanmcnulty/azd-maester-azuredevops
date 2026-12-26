@@ -180,16 +180,27 @@ Describe 'Manual 3.0 scope and read-only preflight' {
               'partial permissions' {$perms.continuationToken=$null}
               'changed permission' {if ($f.permissions -gt 2){$perms.pipelines=@()}}
             }
-          } elseif ($f.mode -eq 'repository denied') { $perms.pipelines=@() }
+          } elseif ($f.mode -eq 'repository broad') { $perms.allPipelines.authorized=$true }
+          elseif ($f.mode -eq 'repository denied') { $perms.pipelines=@() }
           $perms
         }
         '*/connectionData' { @{instanceId=$plan.organizationId} }
         '*/projects/*' { if ($f.mode -eq 'public project') {$project.visibility='public'}; $project }
         '*/definitions/42' {
           $f.definitions++
-          $d=@{id=42;name='Maester';revision=7;queueStatus='enabled';project=$project;repository=$repo;process=@{type=2;yamlFilename='/azure-pipelines.yml'}}
+          $d=@{id=42;name='Maester';revision=7;variables=@{};variableGroups=@();queueStatus='enabled';project=$project;repository=$repo;process=@{type=2;yamlFilename='/azure-pipelines.yml'}}
           switch ($f.mode) {
             'definition' { $d.id=43 }
+            'definition overrides' { $d.variables=@{IncludeAzure=@{value='true';allowOverride=$true}}; $d.variableGroups=@(@{id=99}) }
+            'variable' { $d.variables=@{IncludeAzure=@{value='true'}} }
+            'group' { $d.variableGroups=@(@{id=99}) }
+            'later variable' { if ($f.definitions -eq 2) { $d.variables=@{ClientId=@{isSecret=$true}} } }
+            'later group' { if ($f.definitions -eq 2) { $d.variableGroups=@(@{id=99}) } }
+            'missing variables' { $d.Remove('variables') }
+            'missing groups' { $d.Remove('variableGroups') }
+            'null variables' { $d.variables=$null }
+            'invalid groups' { $d.variableGroups=@{} }
+            'invalid variables' { $d.variables=@() }
             'revision' { $d.revision=8 }
             'moved' { if ($f.definitions -eq 2){ $d.revision=8 } }
             'repository' { $repo.id=$plan.projectId }
@@ -245,7 +256,18 @@ Describe 'Manual 3.0 scope and read-only preflight' {
     Should -Invoke Invoke-WebRequest -Times 0 -Exactly -ParameterFilter { $Method -ne 'Get' }
   }
 
+  It 'requires explicit empty definition inventories on both reads for <_>' -ForEach @(
+      'definition overrides','variable','group','later variable','later group','missing variables','missing groups',
+      'null variables','invalid groups','invalid variables') {
+    $f.mode=$_
+    { Test-Dispatch } | Should -Throw '*dispatch.definitionOverrides*'
+    if ($f.mode -like 'later *') { $f.definitions | Should -Be 2; $f.files | Should -Be 13 }
+    else { $f.definitions | Should -Be 1; $f.files | Should -Be 0 }
+    Should -Invoke Invoke-WebRequest -Times 0 -Exactly -ParameterFilter { $Method -ne 'Get' }
+  }
+
   It 'rejects signed profile bytes in both dispatch and the runtime parser for <_>' -ForEach @(
+      '[/* synthetic comment */"FIXTURE.1",]','["FIXTURE.1",]','[/* comment */"FIXTURE.1"]','["FIXTURE.1"]//note',
       '{"Unexpected":"fixture"}','[]','[42]','["FIXTURE.1","FIXTURE.1"]','["not-an-id"]','["FIXTURE.1",null]') {
     $bad=$_
     $texts['maester300-pester-ids.json']=$bad
@@ -262,7 +284,7 @@ Describe 'Manual 3.0 scope and read-only preflight' {
       'missing endpoint','named id','endpoint id','moved endpoint','ambiguous name','missing client','foreign client','foreign tenant',
       'scheme','foreign scope','foreign subject','foreign issuer','shared','draft','other subscription','unready','missing project',
       'wrong resource','denied','missing inventory','broad','duplicate','unexpected authorization','other pipeline',
-      'partial permissions','changed permission','repository denied') {
+      'partial permissions','changed permission','repository denied','repository broad') {
     $f.mode=$_
     { Test-Dispatch } | Should -Throw
     $f.endpoints | Should -BeGreaterThan 0

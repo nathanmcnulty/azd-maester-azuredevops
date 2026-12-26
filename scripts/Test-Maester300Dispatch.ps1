@@ -103,6 +103,14 @@ function Assert-DispatchBinding {
   $d = Read-DispatchSource "$($p.projectId)/_apis/build/definitions/$($p.definitionId)?api-version=7.1"
   if ($d.id -isnot [long] -or $d.id -ne $p.definitionId -or $d.revision -isnot [long] -or $d.revision -ne $p.revision -or
       $d.process.type -isnot [long] -or $d.process.type -ne 2) { throw 'dispatch.definitionMismatch' }
+  # The approved source profile has no definition-level variables or groups.
+  # Missing inventory cannot prove absence on either side of the file reads.
+  if (!$d.PSObject.Properties['variables'] -or !$d.PSObject.Properties['variableGroups'] -or
+      $null -eq $d.variables -or $d.variables.GetType() -ne [System.Management.Automation.PSCustomObject] -or
+      @($d.variables.PSObject.Properties).Count -ne 0 -or
+      $d.variableGroups -isnot [array] -or $d.variableGroups.Count -ne 0) {
+    throw 'dispatch.definitionOverrides'
+  }
   Assert-DispatchValue $d.queueStatus 'enabled'
   Assert-DispatchValue $d.name $p.definitionName
   Assert-DispatchValue $d.project.id $p.projectId

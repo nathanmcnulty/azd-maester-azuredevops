@@ -705,15 +705,23 @@ function Assert-MaesterPesterEngineEvidence {
 function ConvertFrom-Maester300PesterProfile {
   param([Parameter(Mandatory)][byte[]]$Bytes)
 
-  $ids = [Text.UTF8Encoding]::new($false,$true).GetString($Bytes).TrimStart([char]0xfeff) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
-  if ($ids -isnot [array] -or $ids.Count -eq 0) { throw 'assessment.expectedPesterIdsInvalid' }
-  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-  foreach ($id in $ids) {
-    if ($id -isnot [string] -or $id -cnotmatch '^[a-zA-Z][a-zA-Z0-9_-]*(\.[a-zA-Z0-9_-]+)+\z' -or -not $seen.Add($id)) {
-      throw 'assessment.expectedPesterIdsInvalid'
+  $document = $null
+  try {
+    # JsonDocument rejects comments and trailing commas by default. Keep
+    # identical UTF-8 and array semantics for staged and checked-out bytes.
+    $document = [Text.Json.JsonDocument]::Parse([ReadOnlyMemory[byte]]::new($Bytes))
+    $root = $document.RootElement
+    if ($root.ValueKind -ne 'Array' -or $root.GetArrayLength() -eq 0) { throw }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $ids = foreach ($element in $root.EnumerateArray()) {
+      if ($element.ValueKind -ne 'String') { throw }
+      $id = $element.GetString()
+      if ($id -cnotmatch '\A[a-zA-Z][a-zA-Z0-9_-]*(\.[a-zA-Z0-9_-]+)+\z' -or !$seen.Add($id)) { throw }
+      $id
     }
-  }
-  return ,([string[]]$ids)
+    return ,([string[]]$ids)
+  } catch { throw 'assessment.expectedPesterIdsInvalid' }
+  finally { if ($document) { $document.Dispose() } }
 }
 
 function Get-Maester300CustomProfile {

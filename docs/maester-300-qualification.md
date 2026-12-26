@@ -185,11 +185,17 @@ matching the four approved parameters. No variable, stage, header, resource
 or YAML overrides are accepted. The digest is lowercase SHA-256 of the method,
 LF, exact URI, LF and unmodified body bytes. The private receipt includes
 this digest and the endpoint statement digest. Dispatch and runtime parse
-expected Pester IDs with the same strict parser.
+expected Pester IDs with the same strict UTF-8 JSON array parser. Comments,
+trailing commas and duplicate IDs fail at both boundaries.
+
+Both definition reads require an explicit empty variables object and an
+explicit empty variableGroups array. Missing, malformed, redacted or nonempty
+inventories block inspection. No owner-approved definition overrides exist in
+this profile. Do not edit a definition to clear a failed inspection.
 
 The request is data only. The verifier sends only GETs. It does not enforce
 the inspected request at queue time or prove the absence of external
-overrides, protected resource changes, variable groups or UI edits. The
+overrides, protected resource changes, subsequent group bindings or UI edits. The
 runtime does not consume this receipt. Keep queue attribution, native endpoint
 response shapes, federation, effective access and hosted execution on hold.
 
