@@ -1,0 +1,88 @@
+{
+  "schema": "maester-applicability/v1",
+  "version": "1.0.0",
+  "maester": "3.0.0",
+  "packageSha256": "56803c2bfe4091dd25f9a3e2be5b946805ddc8794d08c24c9835b096ef663c10",
+  "catalogSha256": "dc4546eecd832ca249893d7ff64211aa89ffcf7db6fef7194cb0300964aaed0a",
+  "engineSha256": "e7b540cd4fd1d7044d6d219e717d69f9c9599de4adaae7008a7a7a3d2275d9e5",
+  "eligibility": {
+    "disposition": "Run",
+    "singleton": true
+  },
+  "expected": {
+    "disposition": "NotRun",
+    "reasonCode": "ExcludedById",
+    "executed": false
+  },
+  "controls": [
+    {
+      "id": "CISA.MS.AAD.5.4",
+      "functionName": "Test-MtCisaAppGroupOwnerConsent",
+      "file": "tests/cisa/entra/Test.CISA.MS.AAD.5.4.ps1",
+      "lifecycle": "Deprecated",
+      "allowedDispositions": [
+        "Retirement",
+        "Successor"
+      ],
+      "requiresManualEvidence": true,
+      "bodyBehavior": "UnconditionalCustomSkip"
+    },
+    {
+      "id": "CISA.MS.EXO.14.4",
+      "functionName": "Test-MtCisaSpamAlternative",
+      "file": "tests/cisa/exchange/Test.CISA.MS.EXO.14.4.ps1",
+      "lifecycle": "Stable",
+      "allowedDispositions": [
+        "Manual"
+      ],
+      "requiresManualEvidence": true,
+      "bodyBehavior": "UnconditionalCustomSkip"
+    },
+    {
+      "id": "CISA.MS.EXO.16.2",
+      "functionName": "Test-MtCisaExoAlertSiem",
+      "file": "tests/cisa/exchange/Test.CISA.MS.EXO.16.2.ps1",
+      "lifecycle": "Stable",
+      "allowedDispositions": [
+        "Manual"
+      ],
+      "requiresManualEvidence": true,
+      "bodyBehavior": "UnconditionalCustomSkip"
+    },
+    {
+      "id": "CISA.MS.EXO.17.2",
+      "functionName": "Test-MtCisaAuditLogPremium",
+      "file": "tests/cisa/exchange/Test.CISA.MS.EXO.17.2.ps1",
+      "lifecycle": "Deprecated",
+      "allowedDispositions": [
+        "Retirement",
+        "Successor"
+      ],
+      "requiresManualEvidence": true,
+      "bodyBehavior": "UnconditionalCustomSkip"
+    },
+    {
+      "id": "CISA.MS.EXO.2.1",
+      "functionName": "Test-MtCisaSpfRestriction",
+      "file": "tests/cisa/exchange/Test.CISA.MS.EXO.2.1.ps1",
+      "lifecycle": "Deprecated",
+      "allowedDispositions": [
+        "Retirement",
+        "Successor"
+      ],
+      "requiresManualEvidence": true,
+      "bodyBehavior": "UnconditionalCustomSkip"
+    },
+    {
+      "id": "CISA.MS.EXO.8.3",
+      "functionName": "Test-MtCisaDlpAlternate",
+      "file": "tests/cisa/exchange/Test.CISA.MS.EXO.8.3.ps1",
+      "lifecycle": "Stable",
+      "allowedDispositions": [
+        "Manual"
+      ],
+      "requiresManualEvidence": true,
+      "bodyBehavior": "UnconditionalCustomSkip"
+    }
+  ]
+}

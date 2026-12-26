@@ -12,6 +12,14 @@ parameters:
   type: string
   default: none
 
+- name: maesterVersion
+  displayName: Maester version (3.0.0 is a manual opt-in)
+  type: string
+  default: '2.2.0'
+  values:
+  - '2.2.0'
+  - '3.0.0'
+
 trigger: none
 pr: none
 
@@ -44,6 +52,7 @@ variables:
   MailRecipient: '__MAIL_RECIPIENT__'
   FailOnTestFailures: '__FAIL_ON_TEST_FAILURES__'
   MaesterDiagnosticOutputReady: 'false'
+  Maester300OutputReady: 'false'
 
 jobs:
 - job: MaesterRun
@@ -71,9 +80,30 @@ jobs:
         }
       displayName: Check the approved custom test runtime
 
+  - ${{ if eq(parameters.maesterVersion, '3.0.0') }}:
+    - pwsh: |
+        if ($env:BUILD_REASON -cne 'Manual' -or $env:MAESTER_CUSTOM_ENABLED -ieq 'true') {
+          throw 'Maester 3.0.0 requires a manual run without the 2.2 approved custom package.'
+        }
+      env:
+        MAESTER_CUSTOM_ENABLED: ${{ parameters.enableCustomTests }}
+      displayName: Check the Maester 3.0 manual profile
+
   - task: AzureCLI@2
     displayName: Run Maester
-    ${{ if eq(parameters.enableCustomTests, true) }}:
+    ${{ if eq(parameters.maesterVersion, '3.0.0') }}:
+      env:
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+        MAESTER300_APPROVAL: $(Maester300ApprovedScope)
+        MAESTER300_EFFECTIVE: $(Maester300EffectiveScope)
+        MAESTER300_CONNECTION: $(ServiceConnection)
+        MAESTER300_CHECKOUT: ${{ parameters.approvedCheckout }}
+        MAESTER300_MANIFEST: ${{ parameters.approvedManifest }}
+        MAESTER300_ARCHIVE_ID: '__STORAGE_ACCOUNT_RESOURCE_ID__'
+        MAESTER300_ARCHIVE_NAME: '__STORAGE_ACCOUNT_NAME__'
+        MAESTER300_ARCHIVE_TENANT: '__TENANT_ID__'
+        MAESTER300_ARCHIVE_SUBSCRIPTION: '__SUBSCRIPTION_ID__'
+    ${{ elseif eq(parameters.enableCustomTests, true) }}:
       env:
         MAESTER_APPROVED_CHECKOUT: ${{ parameters.approvedCheckout }}
         MAESTER_APPROVED_MANIFEST: ${{ parameters.approvedManifest }}
@@ -97,9 +127,10 @@ jobs:
         -ClientId "$(ClientId)"
         -MailRecipient "$(MailRecipient)"
         -FailOnTestFailures $(FailOnTestFailures)
+        -MaesterVersion "${{ parameters.maesterVersion }}"
         ${{ iif(parameters.enableCustomTests, '-EnableCustomTests', '') }}
 
-  - ${{ if eq(parameters.enableCustomTests, false) }}:
+  - ${{ if and(eq(parameters.enableCustomTests, false), eq(parameters.maesterVersion, '2.2.0')) }}:
     - publish: $(System.DefaultWorkingDirectory)/test-results
       displayName: Publish Maester Html Report
       artifact: TestResults
@@ -112,6 +143,40 @@ jobs:
         testResultsFormat: NUnit
         searchFolder: '$(System.DefaultWorkingDirectory)/test-results'
         testResultsFiles: 'test-results.xml'
+        failTaskOnFailedTests: false
+        failTaskOnFailureToPublishResults: true
+        failTaskOnMissingResultsFile: true
+
+  - ${{ if eq(parameters.maesterVersion, '3.0.0') }}:
+    - pwsh: |
+        $ErrorActionPreference = 'Stop'
+        Import-Module ./scripts/Maester.Assessment300.psm1 -Force
+        Assert-Maester300Artifact -Directory $env:MAESTER300OUTPUTDIRECTORY -RunId $env:MAESTER300RUNID -ManifestSha256 $env:MAESTER300MANIFESTSHA256
+        Write-Host '##vso[task.setvariable variable=verified;isOutput=true;isReadOnly=true]true'
+      name: VerifyReport
+      condition: and(always(), eq(variables['Maester300OutputReady'], 'true'))
+
+    - publish: $(Maester300OutputDirectory)
+      displayName: Publish verified Maester 3.0 report
+      artifact: TestResults
+      condition: and(always(), eq(variables['Maester300OutputReady'], 'true'), eq(variables['VerifyReport.verified'], 'true'))
+
+    - pwsh: |
+        $ErrorActionPreference = 'Stop'
+        Import-Module ./scripts/Maester.Assessment300.psm1 -Force
+        Assert-Maester300Artifact -Directory $env:MAESTER300OUTPUTDIRECTORY -RunId $env:MAESTER300RUNID -ManifestSha256 $env:MAESTER300MANIFESTSHA256
+        Write-Host '##vso[task.setvariable variable=verified;isOutput=true;isReadOnly=true]true'
+      name: VerifyEngine
+      condition: and(always(), eq(variables['Maester300OutputReady'], 'true'), eq(variables['VerifyReport.verified'], 'true'))
+
+    - task: PublishTestResults@2
+      displayName: Publish Maester 3.0 Pester engine results
+      condition: and(always(), eq(variables['Maester300OutputReady'], 'true'), eq(variables['VerifyEngine.verified'], 'true'))
+      inputs:
+        testResultsFormat: NUnit
+        searchFolder: '$(Maester300OutputDirectory)'
+        testResultsFiles: 'pester-engine.xml'
+        publishRunAttachments: false
         failTaskOnFailedTests: false
         failTaskOnFailureToPublishResults: true
         failTaskOnMissingResultsFile: true

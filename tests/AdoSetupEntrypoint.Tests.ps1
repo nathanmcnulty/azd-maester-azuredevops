@@ -1107,8 +1107,14 @@ if ($Apply) {
     $f.GraphApplied[0].MaesterVersion | Should -BeExactly '2.2.0'
     $f.GraphApplied[0].ApprovedPlanHash | Should -BeExactly $plan.details.graphPlanHash
     $files = @($f.PushedFiles)
-    $files.Count | Should -Be 8
+    $files.Count | Should -Be 11
+    ($files | Where-Object Path -CEQ 'scripts/Maester.Scope300.psm1').Content |
+      Should -BeExactly (Get-Content -LiteralPath (Join-Path $script:entryScripts 'Maester.Scope300.psm1') -Raw)
     @($files.Path) | Should -Contain 'scripts/Maester.AssessmentAuthorization.psm1'
+    ($files | Where-Object Path -CEQ 'scripts/Maester.Assessment300.psm1').Content |
+      Should -BeExactly (Get-Content -LiteralPath (Join-Path $script:entryScripts 'Maester.Assessment300.psm1') -Raw)
+    ($files | Where-Object Path -CEQ 'runtime-packages.maester300.lock.json').Content |
+      Should -BeExactly (Get-Content -LiteralPath (Join-Path (Split-Path $script:entryScripts) 'runtime-packages.maester300.lock.json') -Raw)
     @($files.Path | Where-Object { $_ -match 'Setup|Grant|Bootstrap|vendor' }).Count | Should -Be 0
     foreach ($file in $files) {
       $evidence = @($plan.details.pipelineConfiguration.files | Where-Object path -eq $file.Path)
@@ -1119,7 +1125,9 @@ if ($Apply) {
     ($files | Where-Object Path -eq 'scripts/Maester.AssessmentAuthorization.psm1').Content | Should -BeExactly (Get-Content (Join-Path $script:entryScripts 'Maester.AssessmentAuthorization.psm1') -Raw)
     $yaml = ($files | Where-Object Path -eq 'azure-pipelines.yml').Content
     $yaml | Should -Not -Match '__[A-Z_]+__'
-    foreach ($text in @("ServiceConnection: 'connection'", "MailRecipient: 'reports@example.test'", "TenantId: '$($f.Tenant)'", "SubscriptionId: '$($f.Subscription)'", "ClientId: '$($f.Application.appId)'", "StorageAccountName: 'offlineaccount'", '15 6 * * 1')) { $yaml | Should -Match ([regex]::Escape($text)) }
+    foreach ($text in @("MAESTER300_ARCHIVE_ID: '$($f.Storage.id)'", "MAESTER300_ARCHIVE_NAME: 'offlineaccount'",
+        "MAESTER300_ARCHIVE_TENANT: '$($f.Tenant)'", "MAESTER300_ARCHIVE_SUBSCRIPTION: '$($f.Subscription)'",
+        "ServiceConnection: 'connection'", "MailRecipient: 'reports@example.test'", "TenantId: '$($f.Tenant)'", "SubscriptionId: '$($f.Subscription)'", "ClientId: '$($f.Application.appId)'", "StorageAccountName: 'offlineaccount'", '15 6 * * 1')) { $yaml | Should -Match ([regex]::Escape($text)) }
     Should -Invoke Push-RepositoryFiles -Times 1 -Exactly -ParameterFilter { $ExpectedBranchObjectId -ceq ('a' * 40) -and $Branch -ceq 'main' }
     Should -Invoke Start-ADOPSPipeline -Times 0 -Exactly
     @($f.Writes | Where-Object provider -eq ARM).Count | Should -Be 3

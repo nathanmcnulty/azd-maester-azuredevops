@@ -40,6 +40,9 @@ param(
   [Parameter(Mandatory = $false)]
   [switch]$EnableApprovedDrift,
 
+  [ValidateSet('2.2.0', '3.0.0')]
+  [string]$MaesterVersion = '2.2.0',
+
   [Parameter(Mandatory = $false)]
   [string]$DriftInputRoot,
 
@@ -802,6 +805,28 @@ Assert-ApprovedDriftCliOptions `
   -MailRecipient $MailRecipient `
   -IncludeWebApp $includeWebAppBool
 
+$useMaester300 = $MaesterVersion -ceq '3.0.0'
+if ($useMaester300 -and ($EnableApprovedDrift -or $EnableCustomTests -or $includeWebAppBool)) {
+  throw 'Maester 3.0.0 opt-in does not accept approved drift, the 2.2 approved custom package, or web-app publishing.'
+}
+if ($useMaester300 -and ($env:TF_BUILD -ne 'true' -or $env:BUILD_REASON -cne 'Manual')) {
+  throw 'The Maester 3.0.0 opt-in is only available in a manually queued pipeline run.'
+}
+if ($useMaester300) {
+  Import-Module (Join-Path $PSScriptRoot 'Maester.Assessment300.psm1') -Force -ErrorAction Stop
+  $includeAzureBool = ConvertTo-Bool -Value $IncludeAzure
+  $archiveTarget300 = Get-Maester300ArchiveTarget -Name $StorageAccountName -TenantId $TenantId -SubscriptionId $SubscriptionId
+  Import-Module (Join-Path $PSScriptRoot 'Maester.Scope300.psm1') -Force -ErrorAction Stop
+  $scope300 = Read-Maester300Scope -Phase runtime -Approval $env:MAESTER300_APPROVAL -Effective $env:MAESTER300_EFFECTIVE
+  $job300 = @{
+    Scope=$scope300; Target=$archiveTarget300; ClientId=$ClientId; Root=(Split-Path $PSScriptRoot -Parent)
+    MailRecipient=$MailRecipient
+    Flags=@{ exchange=$IncludeExchange; teams=$IncludeTeams; azure=$IncludeAzure; web=$IncludeWebApp; failOnFindings=$FailOnTestFailures }
+  }
+  Assert-Maester300Job @job300
+  $customProfile = Get-Maester300CustomProfile -ProjectRoot (Split-Path $PSScriptRoot -Parent)
+}
+$lockName = if ($useMaester300) { 'runtime-packages.maester300.lock.json' } else { 'runtime-packages.lock.json' }
 if ($EnableApprovedDrift -and $EnableCustomTests) {
   throw 'Approved drift and custom tests require separate assessments.'
 }
@@ -813,10 +838,13 @@ if ($EnableCustomTests) {
 $customPackage = Get-ApprovedAdoCustomPackage -RepoRoot (Split-Path $PSScriptRoot -Parent) -TenantId $TenantId `
   -SubscriptionId $SubscriptionId -StorageAccountName $StorageAccountName -Enabled:$EnableCustomTests
 Write-Host 'Installing hash-verified PowerShell modules...'
-$lockPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'runtime-packages.lock.json'
+$lockPath = Join-Path (Split-Path $PSScriptRoot -Parent) $lockName
 $lock = Get-Content -LiteralPath $lockPath -Raw -ErrorAction Stop | ConvertFrom-Json
 $versions = @{}
 foreach ($package in $lock.packages) { $versions[[string]$package.name] = [string]$package.version }
+if ($versions['Maester'] -cne $MaesterVersion) {
+  throw "The runtime package lock does not specify Maester $MaesterVersion."
+}
 $tempRoot = if ([string]::IsNullOrWhiteSpace($env:AGENT_TEMPDIRECTORY)) { [IO.Path]::GetTempPath() } else { $env:AGENT_TEMPDIRECTORY }
 $moduleRoot = Join-Path $tempRoot "maester-modules-$([guid]::NewGuid().ToString('N'))"
 & (Join-Path $PSScriptRoot 'Install-LockedModules.ps1') -LockPath $lockPath -DestinationRoot $moduleRoot
@@ -857,6 +885,11 @@ Write-Host 'Acquiring Microsoft Graph token and connecting...'
 $graphAccessToken = Get-AzAccessTokenPlainText -ResourceUrl 'https://graph.microsoft.com' -Tenant $TenantId
 $graphSecureToken = ConvertTo-SecureString -String $graphAccessToken -AsPlainText -Force
 Connect-MgGraph -AccessToken $graphSecureToken -NoWelcome
+if ($useMaester300) {
+  Assert-Maester300GraphContext -Context (Get-MgContext)
+  Assert-Maester300Access -Scope $scope300 -Context (Get-MgContext) -AzContext $azCtx -GraphToken $graphAccessToken
+  $ippsConnected = $teamsConnected = $exoConnected = $false
+}
 if ($EnableCustomTests) {
   $graphContext = Get-MgContext
   Assert-MaesterCustomTarget $customPackage $graphContext.TenantId $azCtx.Tenant.Id $azCtx.Subscription.Id
@@ -880,9 +913,11 @@ if ($includeExchangeBool) {
     }
   }
   catch {
+    if ($useMaester300) { throw 'scope.workloadUnavailable' }
     Write-Warning ("Could not resolve tenant initial domain for Exchange. Error: {0}" -f $_.Exception.Message)
   }
 
+  if ($useMaester300 -and !$exoOrganization) { throw 'scope.workloadUnavailable' }
   $exoBaseArgs = @{
     AccessToken = $outlookToken
     ShowBanner  = $false
@@ -906,6 +941,7 @@ if ($includeExchangeBool) {
           $connectedThisAttempt = $true
         }
         catch {
+          if ($useMaester300) { throw 'scope.workloadUnavailable' }
           Write-Verbose ("Exchange connection with Organization '{0}' failed. Retrying without Organization. Error: {1}" -f $exoOrganization, $_.Exception.Message)
         }
       }
@@ -922,6 +958,7 @@ if ($includeExchangeBool) {
       }
     }
     catch {
+      if ($useMaester300) { throw 'scope.workloadUnavailable' }
       if ($exoAttempt -lt $exoMaxAttempts) {
         Write-Warning ("Exchange Online connection attempt {0}/{1} failed: {2}. Retrying in {3}s..." -f $exoAttempt, $exoMaxAttempts, $_.Exception.Message, $exoRetryDelay)
         Start-Sleep -Seconds $exoRetryDelay
@@ -947,9 +984,11 @@ if ($includeExchangeBool) {
       }
       Connect-IPPSSession @ippsConnectArgs | Out-Null
 
+      $ippsConnected = $true
       Write-Host 'Security & Compliance (IPPS) connection established.'
     }
     catch {
+      if ($useMaester300) { throw 'scope.workloadUnavailable' }
       Write-Warning ("Security & Compliance (IPPS) connection failed. Compliance-related tests may be skipped. Error: {0}" -f $_.Exception.Message)
     }
   }
@@ -960,17 +999,19 @@ if ($includeTeamsBool) {
   try {
     $teamsToken = Get-AzAccessTokenPlainText -ResourceUrl '48ac35b8-9aa8-4d74-927d-1f4a14a0b239' -Tenant $TenantId
 
-    $graphTokenSummary = Get-JwtTokenSummary -Token $graphAccessToken
-    $teamsTokenSummary = Get-JwtTokenSummary -Token $teamsToken
-    Write-Host ("Teams token summary: Graph(idtyp={0}, appid={1}, aud={2}); Teams(idtyp={3}, appid={4}, aud={5})" -f $graphTokenSummary.IdType, $graphTokenSummary.AppId, $graphTokenSummary.Aud, $teamsTokenSummary.IdType, $teamsTokenSummary.AppId, $teamsTokenSummary.Aud)
-    Write-Host ("Teams token format: GraphIsJwt={0}, TeamsIsJwt={1}, GraphLength={2}, TeamsLength={3}, GraphDots={4}, TeamsDots={5}" -f $graphTokenSummary.IsJwt, $teamsTokenSummary.IsJwt, $graphTokenSummary.Length, $teamsTokenSummary.Length, $graphTokenSummary.DotCount, $teamsTokenSummary.DotCount)
+    if (-not $useMaester300) {
+      $graphTokenSummary = Get-JwtTokenSummary -Token $graphAccessToken
+      $teamsTokenSummary = Get-JwtTokenSummary -Token $teamsToken
+      Write-Host ("Teams token summary: Graph(idtyp={0}, appid={1}, aud={2}); Teams(idtyp={3}, appid={4}, aud={5})" -f $graphTokenSummary.IdType, $graphTokenSummary.AppId, $graphTokenSummary.Aud, $teamsTokenSummary.IdType, $teamsTokenSummary.AppId, $teamsTokenSummary.Aud)
+      Write-Host ("Teams token format: GraphIsJwt={0}, TeamsIsJwt={1}, GraphLength={2}, TeamsLength={3}, GraphDots={4}, TeamsDots={5}" -f $graphTokenSummary.IsJwt, $teamsTokenSummary.IsJwt, $graphTokenSummary.Length, $teamsTokenSummary.Length, $graphTokenSummary.DotCount, $teamsTokenSummary.DotCount)
 
-    if (-not [string]::IsNullOrWhiteSpace($ClientId)) {
-      if (-not [string]::IsNullOrWhiteSpace($graphTokenSummary.AppId) -and $graphTokenSummary.AppId -ne $ClientId) {
-        Write-Warning ("Graph access token appid '{0}' does not match expected workload identity client id '{1}'." -f $graphTokenSummary.AppId, $ClientId)
-      }
-      if (-not [string]::IsNullOrWhiteSpace($teamsTokenSummary.AppId) -and $teamsTokenSummary.AppId -ne $ClientId) {
-        Write-Warning ("Teams access token appid '{0}' does not match expected workload identity client id '{1}'." -f $teamsTokenSummary.AppId, $ClientId)
+      if (-not [string]::IsNullOrWhiteSpace($ClientId)) {
+        if (-not [string]::IsNullOrWhiteSpace($graphTokenSummary.AppId) -and $graphTokenSummary.AppId -ne $ClientId) {
+          Write-Warning ("Graph access token appid '{0}' does not match expected workload identity client id '{1}'." -f $graphTokenSummary.AppId, $ClientId)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($teamsTokenSummary.AppId) -and $teamsTokenSummary.AppId -ne $ClientId) {
+          Write-Warning ("Teams access token appid '{0}' does not match expected workload identity client id '{1}'." -f $teamsTokenSummary.AppId, $ClientId)
+        }
       }
     }
 
@@ -983,7 +1024,9 @@ if ($includeTeamsBool) {
 
     $legacyGraphToken = $null
     try {
-      $legacyGraphToken = ConvertTo-PlainTextToken -TokenValue (Get-AzAccessToken -ResourceTypeName MSGraph).Token
+      if (-not $useMaester300) {
+        $legacyGraphToken = ConvertTo-PlainTextToken -TokenValue (Get-AzAccessToken -ResourceTypeName MSGraph).Token
+      }
       if (-not [string]::IsNullOrWhiteSpace($legacyGraphToken) -and $legacyGraphToken -ne $graphAccessToken) {
         $tokenAttempts += [pscustomobject]@{
           Name   = 'graph-resource-type'
@@ -1007,6 +1050,7 @@ if ($includeTeamsBool) {
       }
     )
 
+    if ($useMaester300) { $teamsConnectionModes = @($teamsConnectionModes | Where-Object UseTenant) }
     foreach ($attempt in $tokenAttempts) {
       foreach ($mode in $teamsConnectionModes) {
         if ($mode.UseTenant -and [string]::IsNullOrWhiteSpace($TenantId)) {
@@ -1025,6 +1069,7 @@ if ($includeTeamsBool) {
           break
         }
         catch {
+          if ($useMaester300) { throw 'scope.workloadUnavailable' }
           Write-Warning ("Microsoft Teams connection attempt '{0}/{1}' failed: {2}" -f $attempt.Name, $mode.Name, $_.Exception.Message)
         }
       }
@@ -1039,6 +1084,7 @@ if ($includeTeamsBool) {
     }
   }
   catch {
+    if ($useMaester300) { throw 'scope.workloadUnavailable' }
     Write-Warning ("Microsoft Teams connection failed. Teams-related tests may be skipped. Error: {0}" -f $_.Exception.Message)
   }
 }
@@ -1048,6 +1094,8 @@ $approvedDriftRun = $null
 $approvedDriftReceipt = $null
 $approvedDriftRunResult = $null
 $approvedDriftPrimaryFailure = $null
+$outputFolder = $null
+$maester300OutputVerified = $false
 $recommendationStage = $null
 
 try {
@@ -1061,6 +1109,13 @@ try {
     )
     $outputFolder = $approvedDriftRun.OutputParent
   }
+  elseif ($useMaester300) {
+    $outputFolder = [IO.Directory]::CreateTempSubdirectory('maester300-assessment-').FullName
+    Assert-ApprovedDriftOutputScope -RunRoot $outputFolder -WorkspaceRoots @(
+      $workingDirectory.Path, $env:BUILD_SOURCESDIRECTORY, $env:SYSTEM_DEFAULTWORKINGDIRECTORY
+    )
+    $runId = [guid]::NewGuid().ToString('D')
+  }
   elseif (-not $EnableCustomTests) {
     $outputFolder = Initialize-MaesterPipelineOutputFolder -Path (Join-Path $workingDirectory.Path 'test-results')
     if ($env:TF_BUILD -eq 'true') {
@@ -1069,38 +1124,40 @@ try {
   }
 
   $maesterModule = (Get-Command Invoke-Maester -ErrorAction Stop).Module
-  $expectedMaesterRoot = Join-Path $moduleRoot 'Maester/2.2.0'
+  $expectedMaesterRoot = Join-Path $moduleRoot "Maester/$MaesterVersion"
   $pathComparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
-  if (-not $maesterModule -or $maesterModule.Version -ne [version]'2.2.0' -or
+  if (-not $maesterModule -or $maesterModule.Version -ne [version]$MaesterVersion -or
       -not [string]::Equals($maesterModule.ModuleBase, $expectedMaesterRoot, $pathComparison)) {
-    throw 'The active Invoke-Maester command is outside the verified Maester 2.2.0 module.'
+    throw "The active Invoke-Maester command is outside the verified Maester $MaesterVersion module."
   }
 
-  $testsCandidates = @(
-    (Join-Path -Path $expectedMaesterRoot -ChildPath 'maester-tests')
-    (Join-Path -Path $expectedMaesterRoot -ChildPath 'tests')
-  )
-  $testsRoot = $null
-  foreach ($candidate in $testsCandidates) {
-    if (-not (Test-Path -Path $candidate -PathType Container)) {
-      continue
+  if (-not $useMaester300) {
+    $testsCandidates = @(
+      (Join-Path -Path $expectedMaesterRoot -ChildPath 'maester-tests')
+      (Join-Path -Path $expectedMaesterRoot -ChildPath 'tests')
+    )
+    $testsRoot = $null
+    foreach ($candidate in $testsCandidates) {
+      if (-not (Test-Path -Path $candidate -PathType Container)) {
+        continue
+      }
+
+      $testFile = Get-ChildItem -Path $candidate -Recurse -Filter '*.Tests.ps1' -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($testFile) {
+        $testsRoot = $candidate
+        break
+      }
     }
 
-    $testFile = Get-ChildItem -Path $candidate -Recurse -Filter '*.Tests.ps1' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($testFile) {
-      $testsRoot = $candidate
-      break
+    if (-not $testsRoot) {
+      throw "Could not locate the embedded Maester 2.2.0 tests under module path '$expectedMaesterRoot'."
     }
-  }
 
-  if (-not $testsRoot) {
-    throw "Could not locate the embedded Maester 2.2.0 tests under module path '$expectedMaesterRoot'."
+    $recommendationStage = [IO.Directory]::CreateTempSubdirectory('maester-recommendations-').FullName
+    $testsRoot = Copy-MaesterRecommendationSuite -SourcePath $testsRoot -StageRoot $recommendationStage
+    Repair-Maester22MdiDiscovery -TestsPath $testsRoot
+    Write-Host "Using embedded Maester 2.2.0 tests from '$testsRoot'."
   }
-
-  $recommendationStage = [IO.Directory]::CreateTempSubdirectory('maester-recommendations-').FullName
-  $testsRoot = Copy-MaesterRecommendationSuite -SourcePath $testsRoot -StageRoot $recommendationStage
-  Repair-Maester22MdiDiscovery -TestsPath $testsRoot
-  Write-Host "Using embedded Maester 2.2.0 tests from '$testsRoot'."
 
   if ($EnableCustomTests) {
     $armToken = Get-AzAccessTokenPlainText -ResourceUrl 'https://management.azure.com/' -Tenant $TenantId
@@ -1152,24 +1209,26 @@ try {
   $resultsXmlPath = if ($EnableApprovedDrift) { $null } else { Join-Path -Path $outputFolder -ChildPath 'test-results.xml' }
   $latestHtmlPath = if ($EnableApprovedDrift) { $null } else { Join-Path -Path $outputFolder -ChildPath 'latest.html' }
 
-  $pesterConfiguration = New-PesterConfiguration
-  # Exclude ambient drift before discovery. The explicit approved adapter removes
-  # only this exclusion after validating and privately staging approved bytes.
-  $pesterConfiguration.Run.ExcludePath = @((Join-Path -Path $testsRoot -ChildPath 'Maester/Drift/MT1060Drift.tests.ps1'))
-  if (-not $EnableApprovedDrift) {
-    $pesterConfiguration.TestResult.Enabled = $true
-    $pesterConfiguration.TestResult.OutputFormat = 'NUnitXml'
-    $pesterConfiguration.TestResult.OutputPath = $resultsXmlPath
-  }
+  if (-not $useMaester300) {
+    $pesterConfiguration = New-PesterConfiguration
+    # Exclude ambient drift before discovery. The explicit approved adapter removes
+    # only this exclusion after validating and privately staging approved bytes.
+    $pesterConfiguration.Run.ExcludePath = @((Join-Path -Path $testsRoot -ChildPath 'Maester/Drift/MT1060Drift.tests.ps1'))
+    if (-not $EnableApprovedDrift) {
+      $pesterConfiguration.TestResult.Enabled = $true
+      $pesterConfiguration.TestResult.OutputFormat = 'NUnitXml'
+      $pesterConfiguration.TestResult.OutputPath = $resultsXmlPath
+    }
 
-  $maesterInvokeParameters = @{
-    Path = $testsRoot
-    PesterConfiguration = $pesterConfiguration
-    OutputFolder = $outputFolder
-    OutputFolderFileName = 'assessment'
-    NonInteractive = $true
-    DisableTelemetry = $true
-    WarningAction = 'SilentlyContinue'
+    $maesterInvokeParameters = @{
+      Path = $testsRoot
+      PesterConfiguration = $pesterConfiguration
+      OutputFolder = $outputFolder
+      OutputFolderFileName = 'assessment'
+      NonInteractive = $true
+      DisableTelemetry = $true
+      WarningAction = 'SilentlyContinue'
+    }
   }
 
   Write-Host 'Running Maester tests...'
@@ -1191,7 +1250,41 @@ try {
     }
     else {
       [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', [System.Management.Automation.Language.NullString]::Value, 'Process')
-      $assessmentOutput = @(Invoke-Maester @maesterInvokeParameters -PassThru -ErrorVariable assessmentInvocationErrors 2>&1)
+      if ($useMaester300) {
+        $enabledWorkloads = @('Graph')
+        if ($includeExchangeBool) { $enabledWorkloads += @('ExchangeOnline', 'SecurityCompliance') }
+        if ($includeTeamsBool) { $enabledWorkloads += 'Teams' }
+        if ($includeAzureBool) { $enabledWorkloads += 'Azure' }
+        $catalog300 = Get-Maester300PinnedCatalog
+        $nativePlan = $null
+        $engineSha256 = $null
+        $assessment300Parameters = @{
+          Path = $customProfile.TestsPath
+          Config = @{ Metadata = @{ RunId = $runId } }
+          ExcludeTestId = Get-Maester300ExcludedTestIdsForDisabledWorkloads -Catalog $catalog300 -IncludeExchange $includeExchangeBool -IncludeTeams $includeTeamsBool -IncludeAzure $includeAzureBool
+          SkipPack = $true
+          SkipGraphConnect = $true
+          NonInteractive = $true
+          NoLogo = $true
+          DisableTelemetry = $true
+          SkipVersionCheck = $true
+          OutputMode = 'Plain'
+          WarningAction = 'SilentlyContinue'
+        }
+        if (($includeTeamsBool -and !$teamsConnected) -or ($includeExchangeBool -and (!$exoConnected -or !$ippsConnected))) {
+          throw 'scope.workloadUnavailable'
+        }
+        Assert-Maester300Selection -Scope $scope300 -Workloads $enabledWorkloads -Exclusions $assessment300Parameters.ExcludeTestId
+        Assert-Maester300Job @job300
+        Assert-Maester300Access -Scope $scope300 -Context (Get-MgContext) -AzContext (Get-AzContext) -GraphToken $graphAccessToken
+        Assert-Maester300PrivateArchive -Target $archiveTarget300
+        Write-Host ('MAESTER300_SCOPE=' + (Get-Maester300ScopeReceipt $scope300 | ConvertTo-Json -Compress))
+        $assessmentOutput = @(Invoke-Maester300WithEngineEvidence -Parameters $assessment300Parameters -OutputDirectory $outputFolder `
+          -ExpectedPesterIds $customProfile.ExpectedPesterIds -VerifiedEngineSha256 ([ref]$engineSha256) -VerifiedNativePlan ([ref]$nativePlan))
+      }
+      else {
+        $assessmentOutput = @(Invoke-Maester @maesterInvokeParameters -PassThru -ErrorVariable assessmentInvocationErrors 2>&1)
+      }
     }
     $assessmentExitCode = $global:LASTEXITCODE
   }
@@ -1207,7 +1300,7 @@ try {
   finally {
     $restoreDriftRoot = if ($null -eq $previousDriftRoot) { [System.Management.Automation.Language.NullString]::Value } else { $previousDriftRoot }
     [Environment]::SetEnvironmentVariable('MAESTER_FOLDER_DRIFT', $restoreDriftRoot, 'Process')
-    if ($null -eq $invocationException -or $invocationException.Message -cne 'drift.stagingCleanupFailed') {
+    if (-not $useMaester300 -and ($null -eq $invocationException -or $invocationException.Message -cne 'drift.stagingCleanupFailed')) {
       Assert-MaesterAssessmentRequests -TestsPath $testsRoot -InvocationErrors $assessmentInvocationErrors
     }
   }
@@ -1222,6 +1315,28 @@ try {
       throw 'No nonempty approved drift HTML report was generated.'
     }
     Write-Host 'Selected approved drift HTML report.'
+  }
+  elseif ($useMaester300) {
+    $resultsXmlPath = Join-Path $outputFolder 'assessment-junit.xml'
+    # With raw NUnit3 enabled, Maester leaves the XML destination to Pester.
+    # Produce the merged format independently and reconcile it with structured results.
+    & $maesterModule {
+      param($Result, $Path)
+      Export-MtTestResultXml -MaesterResults $Result -Path $Path -Format JUnitXml -ErrorAction Stop
+    } $assessmentOutput[0] $resultsXmlPath
+    $verifiedReport = $null
+    $evidence = Get-MaesterAssessmentEvidence -NativePlan $nativePlan -Catalog $catalog300 -Output $assessmentOutput -RunId $runId -OutputDirectory $outputFolder `
+      -JunitPath $resultsXmlPath -ExpectedTenantIds @($TenantId) -EnabledWorkloads $enabledWorkloads -VerifiedReportBytes ([ref]$verifiedReport)
+    $failureCount = $evidence.Counts.FailedCount
+    $reportFiles = @{
+      ReportPath = Join-Path $outputFolder 'assessment.html'
+      LatestPath = $latestHtmlPath
+      ReportSha256 = $evidence.ReportSha256
+    }
+    [IO.File]::WriteAllBytes($latestHtmlPath, $verifiedReport)
+    if ($env:TF_BUILD -eq 'true') {
+      Assert-Maester300PrivateAdoProject
+    }
   }
   else {
     $failureCount = Get-VerifiedMaesterFindingCount -Output $assessmentOutput -PesterExitCode $assessmentExitCode -ResultPath $resultsXmlPath
@@ -1241,14 +1356,25 @@ try {
   }
 
   $timestamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
-  $archiveGzipPath = Join-Path -Path $outputFolder -ChildPath "maester-report-$timestamp.html.gz"
-  Compress-FileToGzip -InputFilePath $latestHtmlPath -OutputFilePath $archiveGzipPath
+  $archiveName = if ($useMaester300) { "maester-report-$timestamp-$runId.html.gz" } else { "maester-report-$timestamp.html.gz" }
+  $archiveGzipPath = Join-Path -Path $outputFolder -ChildPath $archiveName
+  if ($useMaester300) {
+    Assert-Maester300PublicationFiles @reportFiles
+    $reportFiles.ArchiveSha256 = New-Maester300ReportArchive -ReportBytes $verifiedReport -ExpectedReportSha256 $reportFiles.ReportSha256 -ArchivePath $archiveGzipPath
+    $reportFiles.ArchivePath = $archiveGzipPath
+    $artifact300 = New-Maester300Artifact -Evidence $evidence -EngineSha256 $engineSha256 -OutputDirectory $outputFolder -ReportFiles $reportFiles
+  } else {
+    Compress-FileToGzip -InputFilePath $latestHtmlPath -OutputFilePath $archiveGzipPath
+  }
 
-  if (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
+  if ($useMaester300) {
+    Publish-Maester300Archive -Target $archiveTarget300 -ReportFiles $reportFiles -Artifact $artifact300
+  }
+  elseif (-not [string]::IsNullOrWhiteSpace($StorageAccountName)) {
     Write-Host "Uploading reports to storage account '$StorageAccountName'..."
     $storageContext = New-AzStorageContext -StorageAccountName $StorageAccountName -UseConnectedAccount
-
-    Set-AzStorageBlobContent -File $archiveGzipPath -Container 'archive' -Blob (Split-Path -Path $archiveGzipPath -Leaf) -Context $storageContext -Force -ErrorAction Stop | Out-Null
+    $archiveBlob = Split-Path -Path $archiveGzipPath -Leaf
+    Set-AzStorageBlobContent -File $archiveGzipPath -Container 'archive' -Blob $archiveBlob -Context $storageContext -Force -ErrorAction Stop | Out-Null
     Set-AzStorageBlobContent -File $latestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force -ErrorAction Stop | Out-Null
   }
   else {
@@ -1274,6 +1400,19 @@ try {
     Publish-AzWebApp -ResourceGroupName $WebAppResourceGroup -Name $WebAppName -ArchivePath $zipPath -Force | Out-Null
   }
 
+  if ($useMaester300) {
+    Assert-Maester300PublicationFiles @reportFiles
+    Assert-Maester300Artifact @artifact300
+  }
+  $maester300OutputVerified = $useMaester300
+  if ($useMaester300 -and $env:TF_BUILD -eq 'true') {
+    $escapedOutput = $artifact300.Directory.Replace('%', '%AZP25').Replace("`r", '%0D').Replace("`n", '%0A')
+    Write-Host "##vso[task.setvariable variable=Maester300OutputDirectory;isReadOnly=true]$escapedOutput"
+    Write-Host "##vso[task.setvariable variable=Maester300RunId;isReadOnly=true]$runId"
+    Write-Host "##vso[task.setvariable variable=Maester300ManifestSha256;isReadOnly=true]$($artifact300.ManifestSha256)"
+    Write-Host '##vso[task.setvariable variable=Maester300OutputReady;isReadOnly=true]true'
+  }
+
   if ($failureCount -gt 0) {
     $failureMessage = "$failureCount Maester test(s) failed."
     if ($failOnTestFailuresBool) {
@@ -1294,6 +1433,9 @@ catch {
   throw
 }
 finally {
+  if ($useMaester300 -and -not $maester300OutputVerified -and $null -ne $outputFolder) {
+    Remove-Item -LiteralPath $outputFolder -Recurse -Force -ErrorAction SilentlyContinue
+  }
   try {
     if ($null -ne $recommendationStage) {
       Remove-Item -LiteralPath $recommendationStage -Recurse -Force -ErrorAction Stop

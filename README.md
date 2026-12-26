@@ -85,6 +85,73 @@ This template uses the stable Maester module `2.2.0`. Shared azd hooks,
 permission setup, and the optional report web app are vendored from
 `nathanmcnulty/azd-reference` and recorded in `azd-components.lock.json`.
 
+### Manual Maester 3.0 selection and return to 2.2
+
+Scheduled runs use Maester `2.2.0`. Native Azure DevOps qualification of the
+manual `3.0.0` profile is pending. For a separately approved qualification run,
+use **Run pipeline** on the reviewed Azure Repos checkout and select **Maester
+version (3.0.0 is a manual opt-in)** (`maesterVersion`) = `3.0.0`. Leave **Run
+an approved custom test package** (`enableCustomTests`) off. With that switch
+off, leave `approvedCheckout` and `approvedManifest` at `none`.
+
+The 3.0 profile reads reviewed Pester controls from the selected checkout's
+`Custom/` directory and requires a nonempty JSON array of the exact expected
+executed IDs in root-level `maester300-pester-ids.json`. It checks the executed
+membership, fresh raw NUnit3 evidence, and report artifacts before publication.
+A built-in-only profile needs separate native qualification. The [approved
+custom test package](docs/approved-custom-tests.md) instead uses Maester 2.2
+with `enableCustomTests=true`, a reviewed `approvedCheckout`, and its
+`approvedManifest` SHA-256 digest.
+
+For each enabled workload the runner compares the pinned 3.0 catalog with
+the same run's native plan. It excludes drift control `MT.1060` and controls
+that depend on disabled services. Preview and long-running controls are
+omitted only when the engine applies the corresponding default exclusion.
+A license or prerequisite skip still blocks publication.
+
+For families such as `MT.1024` and `MT.1059` the runner captures the IDs from
+the engine's expansion before the individual checks run. Every expected
+instance must pass or fail with its exact ID, parent, instance ID, source
+and file. A zero-instance family requires both an empty engine expansion
+with a single `Skipped/NoInstances` parent and that same parent outcome in
+the report. It contributes no executed controls. Other skips, missing or
+unexpected instances and partial expansions block publication. This checks
+the engine's enumeration, which cannot prove the upstream service returned
+every item.
+
+The runner stages only `assessment.html`, `assessment.json`, the merged
+`assessment-junit.xml`, raw `pester-engine.xml`, `latest.html` and the
+run-specific gzip archive. It records their SHA-256 digests in `manifest.json`
+and passes the run ID and manifest digest separately to the pipeline.
+Immediately before each publisher a separate step verifies the exact file
+set and digests. The hosted tasks still open the files after each check.
+Native artifact readback and the interval between verification and upload
+remain qualification gaps.
+
+The staged 3.0 run requires a private archive. It checks the exact rendered
+account, tenant, enabled subscription and private container before assessment
+and again before writing. A single create-only gzip upload must pass ETag
+and SHA-256 readback before artifact readiness. `latest.html` stays local to
+the run and its artifact. Only the standard publication path updates shared
+`latest/latest.html`. A collision or uncertain outcome blocks readiness.
+Preserve the `MAESTER300_ARCHIVE` job records for
+[reconciliation and outstanding promotion acceptance](docs/maester-300-qualification.md#staged-archive-and-outstanding-shared-latest-acceptance).
+
+A scheduled or non-pipeline invocation cannot select 3.0. The 3.0 runner also
+rejects `enableCustomTests=true`, approved drift, a rendered `IncludeWebApp=true`
+setting, or a Graph context with `ReportSettings.ReadWrite.All`. The profile
+has no mail delivery step.
+
+To return to the standard profile, select `maesterVersion=2.2.0` and leave
+`enableCustomTests=false` on the next approved manual run. Leaving both fields
+at their defaults makes the same selection. Check that the run records the
+2.2 selection and that any report you use belongs to that run.
+
+This switch applies to the next run. It cannot cancel an already queued or
+running 3.0 assessment, delete its pipeline artifacts, test results or stored
+archive. Recovery of any earlier shared report is a separate operation
+requiring verified prior bytes and protection against concurrent writers.
+
 The original multi-variant catalog remains available at
 [`nathanmcnulty/azd-maester`](https://github.com/nathanmcnulty/azd-maester) while
 the migration is being completed.

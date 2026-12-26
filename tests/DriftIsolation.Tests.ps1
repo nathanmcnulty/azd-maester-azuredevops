@@ -6,10 +6,16 @@ BeforeAll {
   $invokeStart = $script:runner.IndexOf("Write-Host 'Running Maester tests...'")
   $invokeEnd = $script:runner.IndexOf("Write-Host 'Maester execution completed.'", $invokeStart)
   if ($invokeStart -lt 0 -or $invokeEnd -lt $invokeStart) { throw 'Production Invoke-Maester isolation block was not found.' }
-  $script:invokeBlock = [scriptblock]::Create($script:runner.Substring($invokeStart, $invokeEnd - $invokeStart))
+  $invokeText = '$useMaester300 = $false' + "`n" + $script:runner.Substring($invokeStart, $invokeEnd - $invokeStart)
+  $script:invokeBlock = [scriptblock]::Create($invokeText)
   Import-Module (Join-Path $PSScriptRoot '../scripts/Maester.AssessmentAuthorization.psm1') -Force
-  $parameterStart = $script:runner.IndexOf('$maesterInvokeParameters = @{')
-  $script:invocationWithParameters = [scriptblock]::Create($script:runner.Substring($parameterStart, $invokeEnd - $parameterStart))
+  $ast = [Management.Automation.Language.Parser]::ParseInput($script:runner, [ref]$null, [ref]$null)
+  $assignment = $ast.Find({
+    param($node)
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$maesterInvokeParameters'
+  }, $true)
+  if (-not $assignment) { throw 'Production Maester 2.2 argument assignment was not found.' }
+  $script:invocationWithParameters = [scriptblock]::Create($assignment.Extent.Text + "`n" + $invokeText)
   $script:originalDriftRoot = [Environment]::GetEnvironmentVariable('MAESTER_FOLDER_DRIFT', 'Process')
   $script:originalMarker = [Environment]::GetEnvironmentVariable('DRIFT_TEST_MARKER', 'Process')
 
