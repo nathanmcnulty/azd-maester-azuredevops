@@ -816,6 +816,14 @@ if ($useMaester300) {
   Import-Module (Join-Path $PSScriptRoot 'Maester.Assessment300.psm1') -Force -ErrorAction Stop
   $includeAzureBool = ConvertTo-Bool -Value $IncludeAzure
   $archiveTarget300 = Get-Maester300ArchiveTarget -Name $StorageAccountName -TenantId $TenantId -SubscriptionId $SubscriptionId
+  Import-Module (Join-Path $PSScriptRoot 'Maester.Scope300.psm1') -Force -ErrorAction Stop
+  $scope300 = Read-Maester300Scope -Phase runtime -Approval $env:MAESTER300_APPROVAL -Effective $env:MAESTER300_EFFECTIVE
+  $job300 = @{
+    Scope=$scope300; Target=$archiveTarget300; ClientId=$ClientId; Root=(Split-Path $PSScriptRoot -Parent)
+    MailRecipient=$MailRecipient
+    Flags=@{ exchange=$IncludeExchange; teams=$IncludeTeams; azure=$IncludeAzure; web=$IncludeWebApp; failOnFindings=$FailOnTestFailures }
+  }
+  Assert-Maester300Job @job300
   $customProfile = Get-Maester300CustomProfile -ProjectRoot (Split-Path $PSScriptRoot -Parent)
 }
 $lockName = if ($useMaester300) { 'runtime-packages.maester300.lock.json' } else { 'runtime-packages.lock.json' }
@@ -879,6 +887,8 @@ $graphSecureToken = ConvertTo-SecureString -String $graphAccessToken -AsPlainTex
 Connect-MgGraph -AccessToken $graphSecureToken -NoWelcome
 if ($useMaester300) {
   Assert-Maester300GraphContext -Context (Get-MgContext)
+  Assert-Maester300Access -Scope $scope300 -Context (Get-MgContext) -AzContext $azCtx -GraphToken $graphAccessToken
+  $ippsConnected = $teamsConnected = $exoConnected = $false
 }
 if ($EnableCustomTests) {
   $graphContext = Get-MgContext
@@ -903,9 +913,11 @@ if ($includeExchangeBool) {
     }
   }
   catch {
+    if ($useMaester300) { throw 'scope.workloadUnavailable' }
     Write-Warning ("Could not resolve tenant initial domain for Exchange. Error: {0}" -f $_.Exception.Message)
   }
 
+  if ($useMaester300 -and !$exoOrganization) { throw 'scope.workloadUnavailable' }
   $exoBaseArgs = @{
     AccessToken = $outlookToken
     ShowBanner  = $false
@@ -929,6 +941,7 @@ if ($includeExchangeBool) {
           $connectedThisAttempt = $true
         }
         catch {
+          if ($useMaester300) { throw 'scope.workloadUnavailable' }
           Write-Verbose ("Exchange connection with Organization '{0}' failed. Retrying without Organization. Error: {1}" -f $exoOrganization, $_.Exception.Message)
         }
       }
@@ -945,6 +958,7 @@ if ($includeExchangeBool) {
       }
     }
     catch {
+      if ($useMaester300) { throw 'scope.workloadUnavailable' }
       if ($exoAttempt -lt $exoMaxAttempts) {
         Write-Warning ("Exchange Online connection attempt {0}/{1} failed: {2}. Retrying in {3}s..." -f $exoAttempt, $exoMaxAttempts, $_.Exception.Message, $exoRetryDelay)
         Start-Sleep -Seconds $exoRetryDelay
@@ -970,9 +984,11 @@ if ($includeExchangeBool) {
       }
       Connect-IPPSSession @ippsConnectArgs | Out-Null
 
+      $ippsConnected = $true
       Write-Host 'Security & Compliance (IPPS) connection established.'
     }
     catch {
+      if ($useMaester300) { throw 'scope.workloadUnavailable' }
       Write-Warning ("Security & Compliance (IPPS) connection failed. Compliance-related tests may be skipped. Error: {0}" -f $_.Exception.Message)
     }
   }
@@ -983,17 +999,19 @@ if ($includeTeamsBool) {
   try {
     $teamsToken = Get-AzAccessTokenPlainText -ResourceUrl '48ac35b8-9aa8-4d74-927d-1f4a14a0b239' -Tenant $TenantId
 
-    $graphTokenSummary = Get-JwtTokenSummary -Token $graphAccessToken
-    $teamsTokenSummary = Get-JwtTokenSummary -Token $teamsToken
-    Write-Host ("Teams token summary: Graph(idtyp={0}, appid={1}, aud={2}); Teams(idtyp={3}, appid={4}, aud={5})" -f $graphTokenSummary.IdType, $graphTokenSummary.AppId, $graphTokenSummary.Aud, $teamsTokenSummary.IdType, $teamsTokenSummary.AppId, $teamsTokenSummary.Aud)
-    Write-Host ("Teams token format: GraphIsJwt={0}, TeamsIsJwt={1}, GraphLength={2}, TeamsLength={3}, GraphDots={4}, TeamsDots={5}" -f $graphTokenSummary.IsJwt, $teamsTokenSummary.IsJwt, $graphTokenSummary.Length, $teamsTokenSummary.Length, $graphTokenSummary.DotCount, $teamsTokenSummary.DotCount)
+    if (-not $useMaester300) {
+      $graphTokenSummary = Get-JwtTokenSummary -Token $graphAccessToken
+      $teamsTokenSummary = Get-JwtTokenSummary -Token $teamsToken
+      Write-Host ("Teams token summary: Graph(idtyp={0}, appid={1}, aud={2}); Teams(idtyp={3}, appid={4}, aud={5})" -f $graphTokenSummary.IdType, $graphTokenSummary.AppId, $graphTokenSummary.Aud, $teamsTokenSummary.IdType, $teamsTokenSummary.AppId, $teamsTokenSummary.Aud)
+      Write-Host ("Teams token format: GraphIsJwt={0}, TeamsIsJwt={1}, GraphLength={2}, TeamsLength={3}, GraphDots={4}, TeamsDots={5}" -f $graphTokenSummary.IsJwt, $teamsTokenSummary.IsJwt, $graphTokenSummary.Length, $teamsTokenSummary.Length, $graphTokenSummary.DotCount, $teamsTokenSummary.DotCount)
 
-    if (-not [string]::IsNullOrWhiteSpace($ClientId)) {
-      if (-not [string]::IsNullOrWhiteSpace($graphTokenSummary.AppId) -and $graphTokenSummary.AppId -ne $ClientId) {
-        Write-Warning ("Graph access token appid '{0}' does not match expected workload identity client id '{1}'." -f $graphTokenSummary.AppId, $ClientId)
-      }
-      if (-not [string]::IsNullOrWhiteSpace($teamsTokenSummary.AppId) -and $teamsTokenSummary.AppId -ne $ClientId) {
-        Write-Warning ("Teams access token appid '{0}' does not match expected workload identity client id '{1}'." -f $teamsTokenSummary.AppId, $ClientId)
+      if (-not [string]::IsNullOrWhiteSpace($ClientId)) {
+        if (-not [string]::IsNullOrWhiteSpace($graphTokenSummary.AppId) -and $graphTokenSummary.AppId -ne $ClientId) {
+          Write-Warning ("Graph access token appid '{0}' does not match expected workload identity client id '{1}'." -f $graphTokenSummary.AppId, $ClientId)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($teamsTokenSummary.AppId) -and $teamsTokenSummary.AppId -ne $ClientId) {
+          Write-Warning ("Teams access token appid '{0}' does not match expected workload identity client id '{1}'." -f $teamsTokenSummary.AppId, $ClientId)
+        }
       }
     }
 
@@ -1006,7 +1024,9 @@ if ($includeTeamsBool) {
 
     $legacyGraphToken = $null
     try {
-      $legacyGraphToken = ConvertTo-PlainTextToken -TokenValue (Get-AzAccessToken -ResourceTypeName MSGraph).Token
+      if (-not $useMaester300) {
+        $legacyGraphToken = ConvertTo-PlainTextToken -TokenValue (Get-AzAccessToken -ResourceTypeName MSGraph).Token
+      }
       if (-not [string]::IsNullOrWhiteSpace($legacyGraphToken) -and $legacyGraphToken -ne $graphAccessToken) {
         $tokenAttempts += [pscustomobject]@{
           Name   = 'graph-resource-type'
@@ -1030,6 +1050,7 @@ if ($includeTeamsBool) {
       }
     )
 
+    if ($useMaester300) { $teamsConnectionModes = @($teamsConnectionModes | Where-Object UseTenant) }
     foreach ($attempt in $tokenAttempts) {
       foreach ($mode in $teamsConnectionModes) {
         if ($mode.UseTenant -and [string]::IsNullOrWhiteSpace($TenantId)) {
@@ -1048,6 +1069,7 @@ if ($includeTeamsBool) {
           break
         }
         catch {
+          if ($useMaester300) { throw 'scope.workloadUnavailable' }
           Write-Warning ("Microsoft Teams connection attempt '{0}/{1}' failed: {2}" -f $attempt.Name, $mode.Name, $_.Exception.Message)
         }
       }
@@ -1062,6 +1084,7 @@ if ($includeTeamsBool) {
     }
   }
   catch {
+    if ($useMaester300) { throw 'scope.workloadUnavailable' }
     Write-Warning ("Microsoft Teams connection failed. Teams-related tests may be skipped. Error: {0}" -f $_.Exception.Message)
   }
 }
@@ -1248,7 +1271,14 @@ try {
           OutputMode = 'Plain'
           WarningAction = 'SilentlyContinue'
         }
+        if (($includeTeamsBool -and !$teamsConnected) -or ($includeExchangeBool -and (!$exoConnected -or !$ippsConnected))) {
+          throw 'scope.workloadUnavailable'
+        }
+        Assert-Maester300Selection -Scope $scope300 -Workloads $enabledWorkloads -Exclusions $assessment300Parameters.ExcludeTestId
+        Assert-Maester300Job @job300
+        Assert-Maester300Access -Scope $scope300 -Context (Get-MgContext) -AzContext (Get-AzContext) -GraphToken $graphAccessToken
         Assert-Maester300PrivateArchive -Target $archiveTarget300
+        Write-Host ('MAESTER300_SCOPE=' + (Get-Maester300ScopeReceipt $scope300 | ConvertTo-Json -Compress))
         $assessmentOutput = @(Invoke-Maester300WithEngineEvidence -Parameters $assessment300Parameters -OutputDirectory $outputFolder `
           -ExpectedPesterIds $customProfile.ExpectedPesterIds -VerifiedEngineSha256 ([ref]$engineSha256) -VerifiedNativePlan ([ref]$nativePlan))
       }

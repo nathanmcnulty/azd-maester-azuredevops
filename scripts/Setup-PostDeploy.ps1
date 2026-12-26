@@ -884,6 +884,10 @@ $pipelineFiles = @(
     Content = $maester300EvidenceContent
   },
   [pscustomobject]@{
+    Path = 'scripts/Maester.Scope300.psm1'
+    Content = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Maester.Scope300.psm1') -Raw
+  },
+  [pscustomobject]@{
     Path = 'runtime-packages.maester300.lock.json'
     Content = $maester300LockContent
   }

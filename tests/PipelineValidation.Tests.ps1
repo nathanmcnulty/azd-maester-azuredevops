@@ -545,6 +545,15 @@ Describe 'Maester 3.0 report publication boundaries' {
     $includeExchangeBool = $includeTeamsBool = $false
     $IncludeAzure = if ($Case -eq 'verified with Azure') { 'true' } else { 'false' }
     $customProfile = @{ TestsPath = $TestDrive; ExpectedPesterIds = @('TEST.1') }
+    # Scope and connected identity have separate runner integration coverage.
+    $scope300 = $job300 = @{}
+    $graphAccessToken = 'offline'
+    function Assert-Maester300Selection {}
+    function Assert-Maester300Job {}
+    function Assert-Maester300Access {}
+    function Get-Maester300ScopeReceipt { @{} }
+    function Get-MgContext {}
+    function Get-AzContext {}
     function Get-Maester300PinnedCatalog { @() }
     function Get-Maester300ExcludedTestIdsForDisabledWorkloads {
       param($IncludeAzure)

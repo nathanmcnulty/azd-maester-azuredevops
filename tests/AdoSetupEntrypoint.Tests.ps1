@@ -1107,7 +1107,9 @@ if ($Apply) {
     $f.GraphApplied[0].MaesterVersion | Should -BeExactly '2.2.0'
     $f.GraphApplied[0].ApprovedPlanHash | Should -BeExactly $plan.details.graphPlanHash
     $files = @($f.PushedFiles)
-    $files.Count | Should -Be 10
+    $files.Count | Should -Be 11
+    ($files | Where-Object Path -CEQ 'scripts/Maester.Scope300.psm1').Content |
+      Should -BeExactly (Get-Content -LiteralPath (Join-Path $script:entryScripts 'Maester.Scope300.psm1') -Raw)
     @($files.Path) | Should -Contain 'scripts/Maester.AssessmentAuthorization.psm1'
     ($files | Where-Object Path -CEQ 'scripts/Maester.Assessment300.psm1').Content |
       Should -BeExactly (Get-Content -LiteralPath (Join-Path $script:entryScripts 'Maester.Assessment300.psm1') -Raw)

@@ -93,6 +93,118 @@ its report. Preserve the last known-good report and verify its archive is
 readable. Review any settings or consent granted for 3.0.0 separately with
 the administrator, including which grants predated the migration.
 
+## Manual 3.0 scope review and dispatch hold
+
+**Dispatch remains blocked.** The owner and effective-access signer registries
+are empty. The current Windows AzureCLI task acquires a new Graph token after
+the job starts. There is no qualified independent observer for that token
+and no channel delivering its job-bound statement. A static variable prepared
+before the run cannot establish this. The new checks are source for review
+and synthetic testing. Keep the job off until both independent inputs,
+delivery, freshness, actual SDK context and workload authority are qualified.
+The command below cannot queue a build. A manual UI selection can bypass a
+local inspection, so an owner must still control who can queue or alter a
+pipeline. No automatic approval or enforcement at the Azure DevOps queue
+boundary is claimed.
+
+The existing 2.2 default, schedule, setup consent, archive-only 3.0 behavior
+and six-file gates stand. No mail, privacy-setting change, Web App deployment,
+drift input or 2.2 custom-package option is accepted for this profile. The
+3.0 Pester profile is still required. The independent applicability rehearsal
+under `review/maester300` stays tied to its original base. No proposed
+exclusion is imported and all existing native holds remain.
+
+### Verifier inputs
+
+Use a separate trusted source checkout, PowerShell 7.6+, the local pinned
+Maester package and an existing read-only Azure DevOps token in a SecureString.
+Existing Az context must have the expected tenant and subscription and the
+existing ARM reads must succeed. Supply the same four literal
+`MAESTER300_ARCHIVE_*` values as the rendered task in that private process.
+Missing access blocks verification. Do not extend permissions to make a
+verification succeed.
+
+The following is the input contract for a separately authorized inspection.
+The proposal is a dictionary with exactly these keys.
+
+- `organization`, `projectId`, `definitionId`, `revision`, `repositoryId`,
+  `ref`, `commit`, `yaml`. Use integer definition coordinates,
+  `refs/heads/...`, the full lowercase commit ID and the relative YAML path.
+- `tenantId`, `clientId`, `connection`, `storageId` and the four Boolean
+  settings `exchange`, `teams`, `azure`, `failOnFindings`.
+- `parameters` must be exactly `@{ maesterVersion='3.0.0'; enableCustomTests=$false; approvedCheckout='none'; approvedManifest='none' }`.
+  The feature settings above are rendered settings, not extra queue parameters.
+
+```powershell
+$receipt = ./scripts/Test-Maester300Dispatch.ps1 -Proposal $proposal `
+  -Approval $ownerStatement -Effective $dispatchStatement `
+  -AdoReadToken $existingReadToken -MaesterPackagePath $localPinnedPackage
+$receipt | ConvertTo-Json -Compress
+```
+
+The verifier requires one exact enabled YAML definition and revision, private
+project, organization identity, Azure Repos repository, exact ref and commit.
+It checks the custom inventory and commit-addressed bytes against the
+independent manifest. It also compares all setup-managed files with this
+trusted checkout and reconstructs the complete YAML using the approved
+schedule or the inert template. It rejects partial reads, unexpected inputs,
+unreviewed custom files and mutable ref or definition changes across the
+inspection. It repeats provider identity, definition and ref reads after
+checking private ARM storage. A passing result is a point-in-time observation.
+It cannot guarantee later immutability, access or queue selection.
+
+### Independent evidence contract
+
+`Maester.Scope300.psm1` verifies base64-encoded, encapsulated CMS statements
+using SHA-256 and distinct pinned signing certificates. Pins are SHA-256 of
+the certificate DER in trusted reviewed source. There are no production pins
+or signing commands. Queue values, the source repository, setup's approval
+hash, synthetic test keys and environment variables cannot supply trust.
+Both documents use UTF-8 JSON, unique properties and integer Unix times.
+The proposed maximum approval lifetime is one day and the maximum observation
+lifetime is 15 minutes. Actual owner policy and key management remain open.
+
+1. `ado300.approval.v1` contains the proposal fields plus `kind`, `issued`,
+   `expires`, `organizationId`, `definitionName`, `principalId`, `subscriptionId`,
+   `storageName`, `schedule`, `graphRoles`, `workloads`, `authorizationSha256`,
+   `exclusionsSha256` and `files`. Use canonical lowercase GUIDs. The path
+   map covers all 11 setup files, `maester300-pester-ids.json` and every file
+   under `Custom/` with lowercase SHA-256 over exact bytes. No line-ending
+   conversion is accepted. The exclusion digest covers the existing disabled
+   service filter on the pinned catalog, sorted ordinally, UTF-8 with LF
+   separators and no trailing newline. Graph is mandatory. ExchangeOnline
+   and SecurityCompliance are paired. Teams and Azure are independent.
+2. `ado300.effective.v1` contains `kind`, `issued`, `expires`,
+   `approvalSha256` over the exact approved JSON bytes, `phase`, `tenantId`,
+   `clientId`, `principalId`, `graphRoles`, `workloads`, `authorizationSha256`,
+   `buildId`, `attempt` and `tokenSha256`. The last three are null for
+   `dispatch`. A different `runtime` observation requires the exact positive
+   decimal build and job-attempt strings plus a digest of the exact Graph
+   bearer bytes. Never publish that document or send the bearer to a reviewer.
+   The observer must independently establish complete grants, propagation and
+   effective workload coverage, including Exchange/IPPS service roles, Teams
+   directory access and scoped Azure RBAC where selected. Both authorization
+   digests identify the same separately retained exact authorization inventory.
+   The verifier compares these commitments. It does not enumerate directory
+   grants, infer access from a profile or implement the independent observer.
+3. The task variables `Maester300ApprovedScope` and `Maester300EffectiveScope`
+   are untrusted transport only. The runner checks job identity, Git checkout,
+   actual flags, WIF context, connected Graph identity and exact case-sensitive
+   role sets. It compares the received token to independent evidence before
+   checking audience, time, application identity, principal and roles.
+   Local claim decoding cannot authenticate an opaque or unsupported token.
+   Absent context fields, unexpected or missing grants and failed selected
+   connections block assessment. Only the existing Minimal and Extended read
+   role union is allowed as a ceiling. Neither profile authorizes a run.
+   Mail.Send and report-setting writes remain forbidden.
+
+Retain the private inspection receipt, `MAESTER300_SCOPE` log entry and the
+separately protected source approvals together. The receipts contain digests,
+counts, phase and expiry. No token, role list, private file content or provider
+body is needed in a public status update. Any mismatch or uncertainty requires
+fresh independent review. No new publisher, approval issuer or dispatch
+executor is introduced.
+
 ## Staged archive and outstanding shared latest acceptance
 
 The manual 3.0 pipeline in [draft #65](https://github.com/nathanmcnulty/azd-maester-azuredevops/pull/65)
