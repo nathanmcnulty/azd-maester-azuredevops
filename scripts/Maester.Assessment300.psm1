@@ -24,24 +24,20 @@ function Get-EvidenceCount {
 function Get-Maester300CatalogTests {
   param($Catalog)
 
-  if ($null -ne $Catalog) {
-    if ($Catalog -is [array]) { return $Catalog }
-    if ($Catalog.PSObject.Properties['Tests']) { return @($Catalog.Tests) }
-    throw 'assessment.v3.invalidCatalog'
-  }
-  $maester = Get-Module -Name Maester
-  if (@($maester).Count -ne 1 -or $maester.Version -ne [version]'3.0.0') {
-    throw 'assessment.v3.invalidModule'
-  }
-  $catalogPath = Join-Path $maester.ModuleBase 'Maester.TestCatalog.json'
-  if (-not (Test-Path -LiteralPath $catalogPath -PathType Leaf)) {
-    throw 'assessment.v3.missingCatalog'
-  }
-  $parsed = Get-Content -LiteralPath $catalogPath -Raw -ErrorAction Stop | ConvertFrom-Json
-  if ($null -eq $parsed -or -not $parsed.PSObject.Properties['Tests']) {
-    throw 'assessment.v3.invalidCatalog'
-  }
-  return @($parsed.Tests)
+  if ($null -eq $Catalog) { $Catalog = Get-Maester300PinnedCatalog }
+  if ($Catalog -is [array]) { return $Catalog }
+  if ($Catalog.PSObject.Properties['Tests']) { return @($Catalog.Tests) }
+  throw 'assessment.v3.invalidCatalog'
+}
+
+# Snapshot the exact catalog packaged in the locked Maester 3.0.0 nupkg
+# before invoking any tests. Selection and reconciliation share these bytes.
+function Get-Maester300PinnedCatalog {
+  $module = @(Get-Module -Name Maester)
+  if ($module.Count -ne 1 -or $module[0].Version -ne [version]'3.0.0') { throw 'assessment.v3.invalidModule' }
+  $catalog = Assert-RegularArtifactBytes -Path (Join-Path $module[0].ModuleBase 'Maester.TestCatalog.json') `
+    -ExpectedSha256Hex 'DC4546EECD832CA249893D7FF64211AA89FFCF7DB6FEF7194CB0300964AAED0A' -FailureCode 'assessment.v3.invalidCatalog'
+  return ([Text.Encoding]::UTF8.GetString($catalog.Bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json -ErrorAction Stop)
 }
 
 function Get-Maester300ExcludedTestIdsForDisabledWorkloads {
@@ -99,7 +95,7 @@ function Assert-RegularArtifactBytes {
     throw $FailureCode
   }
   $file = Get-Item -LiteralPath $Path -ErrorAction Stop
-  if ($file -isnot [IO.FileInfo] -or $file.LinkType -or $file.Length -le 0) {
+  if ($file -isnot [IO.FileInfo] -or $file.LinkType -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -le 0) {
     throw 'assessment.v3.invalidReportFile'
   }
   $bytes = [IO.File]::ReadAllBytes($Path)
@@ -311,43 +307,37 @@ function Get-MaesterAssessmentEvidence {
 
   # Require execution evidence for every enabled workload against the pinned catalog.
   $workloads = [ordered]@{}
-  $activeWorkloads = @($EnabledWorkloads | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Unique)
-  if ($activeWorkloads.Count -gt 0) {
-    $catalogTests = Get-Maester300CatalogTests -Catalog $Catalog
-    foreach ($workload in $activeWorkloads) {
-      $catalogForWorkload = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
-      foreach ($entry in $catalogTests) {
-        if ($null -ne $entry -and $entry.PSObject.Properties['Id'] -and $entry.Id -is [string] -and @($entry.Service) -contains $workload) {
-          $catalogForWorkload[$entry.Id] = $entry
-        }
-      }
-      if ($catalogForWorkload.Count -eq 0) {
-        throw "assessment.workloadCatalogEmpty:$workload"
-      }
-      $executedForWorkload = [Collections.Generic.List[string]]::new()
-      foreach ($row in $rowsById.Values) {
-        $catEntry = $null
-        if (-not $catalogForWorkload.TryGetValue($row.Id, [ref]$catEntry)) { continue }
-        if (-not $equals.Equals($row.Result, 'Passed') -and -not $equals.Equals($row.Result, 'Failed')) { continue }
-        $sourceProp = $row.PSObject.Properties['Source']
-        $fileProp = $row.PSObject.Properties['ScriptBlockFile']
-        $expectedSource = [string]$catEntry.Source
-        $expectedFile = ([string]$catEntry.File).Replace('\', '/')
-        $expectedFormat = if ($catEntry.PSObject.Properties['Format']) { [string]$catEntry.Format } else { '' }
-        $actualFile = if ($fileProp -and $fileProp.Value -is [string]) { $fileProp.Value.Replace('\', '/') } else { '' }
-        if (-not $sourceProp -or $sourceProp.Value -isnot [string] -or -not $equals.Equals($sourceProp.Value, $expectedSource)) { continue }
-        if (-not [string]::IsNullOrWhiteSpace($expectedFormat) -and -not $equals.Equals($row.Format, $expectedFormat)) { continue }
-        if (-not [string]::IsNullOrWhiteSpace($expectedFile) -and -not $equals.Equals($actualFile, $expectedFile)) { continue }
-        $executedForWorkload.Add($row.Id)
-      }
-      if ($executedForWorkload.Count -eq 0) {
+  if (-not $EnabledWorkloads) { throw 'assessment.invalidWorkloads' }
+  $catalogTests = @(Get-Maester300CatalogTests -Catalog $Catalog)
+  # Never infer exclusions from returned rows, skip reasons or run metadata.
+  $excluded = Get-Maester300ExcludedTestIdsForDisabledWorkloads -Catalog $catalogTests `
+    -IncludeExchange ('ExchangeOnline' -cin $EnabledWorkloads -or 'SecurityCompliance' -cin $EnabledWorkloads) -IncludeTeams ('Teams' -cin $EnabledWorkloads) `
+    -IncludeAzure ('Azure' -cin $EnabledWorkloads)
+  foreach ($id in $excluded) {
+    $row = $null
+    if ($rowsById.TryGetValue($id, [ref]$row) -and $row.Result -cnotin 'Skipped','NotRun') {
+      throw 'assessment.excludedControlExecuted'
+    }
+  }
+  foreach ($workload in $EnabledWorkloads) {
+    $executedForWorkload = [Collections.Generic.HashSet[string]]::new($equals)
+    foreach ($entry in $catalogTests) {
+      if ($entry.Format -cne 'Native' -or $workload -cnotin $entry.Service -or $entry.Id -cin $excluded) { continue }
+      $row = $null
+      if (-not $rowsById.TryGetValue($entry.Id, [ref]$row) -or -not $equals.Equals($row.Id, $entry.Id) -or
+          -not $equals.Equals($row.Format, 'Native') -or $row.Result -cnotin 'Passed','Failed' -or
+          -not $row.PSObject.Properties['Source'] -or -not $equals.Equals($row.Source, $entry.Source) -or
+          -not $row.PSObject.Properties['ScriptBlockFile'] -or $row.ScriptBlockFile -isnot [string] -or
+          -not $equals.Equals($row.ScriptBlockFile.Replace('\', '/'), $entry.File.Replace('\', '/')) -or
+          -not $executedForWorkload.Add($row.Id)) {
         throw "assessment.workloadNotExecuted:$workload"
       }
-      $sortedIds = @($executedForWorkload | Sort-Object)
-      $workloads[$workload] = [ordered]@{
-        ExecutedCount  = $sortedIds.Count
-        SampleControls = @($sortedIds | Select-Object -First 5)
-      }
+    }
+    if ($executedForWorkload.Count -eq 0) { throw "assessment.workloadCatalogEmpty:$workload" }
+    $sortedIds = @($executedForWorkload | Sort-Object)
+    $workloads[$workload] = [ordered]@{
+      ExecutedCount  = $sortedIds.Count
+      SampleControls = @($sortedIds | Select-Object -First 5)
     }
   }
 
@@ -578,21 +568,22 @@ function Get-MaesterAssessmentEvidence {
 }
 
 function Read-MaesterAssessmentXml {
-  param([Parameter(Mandatory)][string]$Path)
+  param([Parameter(Mandatory)][byte[]]$Bytes)
+  $stream = [IO.MemoryStream]::new($Bytes, $false)
   $reader = $null
   try {
     $settings = [Xml.XmlReaderSettings]::new()
     $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
     $settings.XmlResolver = $null
     $settings.MaxCharactersInDocument = 16777216
-    $reader = [Xml.XmlReader]::Create($Path, $settings)
+    $reader = [Xml.XmlReader]::Create($stream, $settings)
     $document = [Xml.XmlDocument]::new()
     $document.XmlResolver = $null
     $document.Load($reader)
     return $document.DocumentElement
   }
   catch { throw 'assessment.engineEvidenceInvalid' }
-  finally { if ($null -ne $reader) { $reader.Dispose() } }
+  finally { if ($null -ne $reader) { $reader.Dispose() }; $stream.Dispose() }
 }
 
 function Get-MaesterXmlCounts {
@@ -614,7 +605,8 @@ function Assert-MaesterPesterEngineEvidence {
       ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
     throw 'assessment.engineEvidenceInvalid'
   }
-  $root = Read-MaesterAssessmentXml -Path $Path
+  $bytes = [IO.File]::ReadAllBytes($file.FullName)
+  $root = Read-MaesterAssessmentXml -Bytes $bytes
   if ($null -eq $root -or $root.get_Name() -cne 'test-run') { throw 'assessment.engineEvidenceInvalid' }
 
   # Pester 6.2 records failed discovery on a container and setup/teardown
@@ -637,6 +629,7 @@ function Assert-MaesterPesterEngineEvidence {
       ($counts.passed + $counts.failed + $counts.skipped + $counts.inconclusive) -ne $counts.total) {
     throw 'assessment.pesterEngineCountMismatch'
   }
+  return [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))
 }
 
 
@@ -671,7 +664,8 @@ function Invoke-Maester300WithEngineEvidence {
   param(
     [Parameter(Mandatory)][hashtable]$Parameters,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [string[]]$ExpectedPesterIds
+    [string[]]$ExpectedPesterIds,
+    [ref]$VerifiedEngineSha256
   )
 
   $directory = Get-Item -LiteralPath $OutputDirectory -Force -ErrorAction Stop
@@ -695,7 +689,7 @@ function Invoke-Maester300WithEngineEvidence {
     throw 'assessment.resultMissingOrAmbiguous'
   }
 
-  Assert-MaesterPesterEngineEvidence -Path $witness -Rows $output[0].Tests
+  $engineHash = Assert-MaesterPesterEngineEvidence -Path $witness -Rows $output[0].Tests
   if ($PSBoundParameters.ContainsKey('ExpectedPesterIds')) {
     $expected = [Collections.Generic.HashSet[string]]::new([string[]]$ExpectedPesterIds, [StringComparer]::Ordinal)
     $executed = @($output[0].Tests | Where-Object { $_.Format -ceq 'Pester' -and $_.Result -cin @('Passed', 'Failed') })
@@ -711,6 +705,7 @@ function Invoke-Maester300WithEngineEvidence {
       throw 'assessment.unexpectedOutput'
     }
   }
+  if ($null -ne $VerifiedEngineSha256) { $VerifiedEngineSha256.Value = $engineHash }
   return $output[0]
 }
 
@@ -763,7 +758,7 @@ function Assert-Maester300FileDigest {
   param([string]$Path, [string]$ExpectedSha256, [string]$FailureCode)
 
   $file = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-  if ($file -isnot [IO.FileInfo] -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -le 0 -or
+  if ($file -isnot [IO.FileInfo] -or $file.LinkType -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -le 0 -or
       -not [string]::Equals((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash,
         $ExpectedSha256, [StringComparison]::OrdinalIgnoreCase)) {
     throw $FailureCode
@@ -815,4 +810,69 @@ function Assert-Maester300BlobReadback {
   }
 }
 
-Export-ModuleMember -Function Assert-Maester300GraphContext, Assert-Maester300PrivateAdoProject, Assert-Maester300PrivateStorageContainer, Assert-Maester300PublicationFiles, New-Maester300ReportArchive, Assert-Maester300BlobReadback, Get-Maester300ExcludedTestIdsForDisabledWorkloads, Get-Maester300CustomProfile, Get-MaesterAssessmentEvidence, Invoke-Maester300WithEngineEvidence
+# Only verified files enter this directory. Maester's Markdown and any other
+# working files remain outside the path consumed by the pipeline tasks.
+function New-Maester300Artifact {
+  [CmdletBinding()]
+  param($Evidence, [string]$EngineSha256, [string]$OutputDirectory, $ReportFiles)
+
+  $archiveName = [IO.Path]::GetFileName($ReportFiles.ArchivePath)
+  $files = [ordered]@{
+    'assessment.html' = $Evidence.ReportSha256
+    'assessment.json' = $Evidence.JsonSha256
+    'assessment-junit.xml' = $Evidence.JunitSha256
+    'pester-engine.xml' = $EngineSha256
+    'latest.html' = $Evidence.ReportSha256
+    $archiveName = $ReportFiles.ArchiveSha256
+  }
+  $directory = Join-Path $OutputDirectory 'verified'
+  $null = New-Item -ItemType Directory -Path $directory -ErrorAction Stop
+  foreach ($name in $files.Keys) {
+    $snapshot = Assert-RegularArtifactBytes -Path (Join-Path $OutputDirectory $name) `
+      -ExpectedSha256Hex $files[$name] -FailureCode 'assessment.artifactMismatch'
+    [IO.File]::WriteAllBytes((Join-Path $directory $name), $snapshot.Bytes)
+  }
+  $manifest = [ordered]@{ RunId = $Evidence.RunId; Files = $files } | ConvertTo-Json -Compress
+  $bytes = [Text.Encoding]::UTF8.GetBytes($manifest)
+  [IO.File]::WriteAllBytes((Join-Path $directory 'manifest.json'), $bytes)
+  return @{
+    Directory = $directory
+    RunId = $Evidence.RunId
+    ManifestSha256 = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))
+  }
+}
+
+function Assert-Maester300Artifact {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory)][string]$Directory,
+    [Parameter(Mandatory)][string]$RunId,
+    [Parameter(Mandatory)][string]$ManifestSha256
+  )
+  $ErrorActionPreference = 'Stop'
+  $root = Get-Item -LiteralPath $Directory -Force
+  $failure = 'assessment.artifactMismatch'
+  if ($root -isnot [IO.DirectoryInfo] -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+      $RunId -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\z') { throw $failure }
+  $snapshot = Assert-RegularArtifactBytes -Path (Join-Path $Directory 'manifest.json') `
+    -ExpectedSha256Hex $ManifestSha256 -FailureCode $failure
+  $manifest = [Text.Encoding]::UTF8.GetString($snapshot.Bytes) | ConvertFrom-Json -AsHashtable
+  if (-not [StringComparer]::Ordinal.Equals($RunId, $manifest.RunId) -or
+      $manifest.Files -isnot [Collections.IDictionary] -or $manifest.Files.Count -ne 6) { throw $failure }
+
+  $expected = [Collections.Generic.HashSet[string]]::new([string[]]@(
+    'assessment.html', 'assessment.json', 'assessment-junit.xml', 'pester-engine.xml', 'latest.html'
+  ), [StringComparer]::Ordinal)
+  $archives = @($manifest.Files.Keys | Where-Object { $_ -cmatch "^maester-report-[0-9]{8}-[0-9]{6}-$RunId\.html\.gz\z" })
+  if ($archives.Count -ne 1) { throw $failure }
+  $null = $expected.Add($archives[0])
+  if (-not $expected.SetEquals([string[]]$manifest.Files.Keys)) { throw $failure }
+  $null = $expected.Add('manifest.json')
+  $entries = @(Get-ChildItem -LiteralPath $Directory -Force -ErrorAction Stop)
+  if ($entries.Count -ne $expected.Count -or -not $expected.SetEquals([string[]]$entries.Name)) { throw $failure }
+  foreach ($name in $manifest.Files.Keys) {
+    Assert-Maester300FileDigest -Path (Join-Path $Directory $name) -ExpectedSha256 $manifest.Files[$name] -FailureCode $failure
+  }
+}
+
+Export-ModuleMember -Function New-Maester300Artifact, Assert-Maester300Artifact, Get-Maester300PinnedCatalog, Assert-Maester300GraphContext, Assert-Maester300PrivateAdoProject, Assert-Maester300PrivateStorageContainer, Assert-Maester300PublicationFiles, New-Maester300ReportArchive, Assert-Maester300BlobReadback, Get-Maester300ExcludedTestIdsForDisabledWorkloads, Get-Maester300CustomProfile, Get-MaesterAssessmentEvidence, Invoke-Maester300WithEngineEvidence

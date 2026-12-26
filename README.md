@@ -103,6 +103,28 @@ custom test package](docs/approved-custom-tests.md) instead uses Maester 2.2
 with `enableCustomTests=true`, a reviewed `approvedCheckout`, and its
 `approvedManifest` SHA-256 digest.
 
+For each enabled workload, every native ID from the pinned 3.0 catalog must
+pass or fail with matching source and file. The plan excludes drift control
+`MT.1060` and controls that depend on disabled services, including shared
+controls. Missing, skipped, unrun or indeterminate required controls stop
+publication. A tenant prerequisite or license gap can therefore block a run.
+
+The runner stages only `assessment.html`, `assessment.json`, the merged
+`assessment-junit.xml`, raw `pester-engine.xml`, `latest.html` and the
+run-specific gzip archive. It records their SHA-256 digests in `manifest.json`
+and passes the run ID and manifest digest separately to the pipeline.
+Immediately before each publisher a separate step verifies the exact file
+set and digests. The hosted tasks still open the files after each check.
+Native artifact readback and the interval between verification and upload
+remain qualification gaps.
+
+Storage publication checks the archive readback and local files before the
+single latest upload. If that upload or its readback is uncertain, or the
+bytes differ, the runner stops without retrying or attempting restoration.
+The prior latest may already be overwritten, including if a later pipeline
+check fails. Preserve the run evidence and reconcile storage separately
+before authorizing any recovery.
+
 A scheduled or non-pipeline invocation cannot select 3.0. The 3.0 runner also
 rejects `enableCustomTests=true`, approved drift, a rendered `IncludeWebApp=true`
 setting, or a Graph context with `ReportSettings.ReadWrite.All`. The profile

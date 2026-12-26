@@ -361,7 +361,7 @@ Describe 'Maester 3.0 report publication boundaries' {
     $end = $start
     while ($end -lt $statements.Count -and $statements[$end].Extent.Text -cne '$maester300OutputVerified = $useMaester300') { $end++ }
     if ($start -lt 0 -or $end -ge $statements.Count) { throw 'The actual runner report-to-publication block was not found.' }
-    $script:publishAssessment = [scriptblock]::Create(($statements[$start..$end].Extent.Text -join [Environment]::NewLine))
+    $script:publishAssessment = [scriptblock]::Create(($statements[$start..($end + 1)].Extent.Text -join [Environment]::NewLine))
     $script:reportFixtureModule = New-Module -ScriptBlock {
       function Export-MtTestResultXml { param($MaesterResults, $Path) }
     }
@@ -375,7 +375,12 @@ Describe 'Maester 3.0 report publication boundaries' {
     @{ Case = 'the compressed file drifts during archive upload'; Expected = 'assessment.reportReadbackMismatch:archive'; Calls = 'write:archive,read:archive' }
     @{ Case = 'HTML drifts after archive readback'; Expected = 'assessment.reportStagingMismatch'; Calls = 'write:archive,read:archive' }
     @{ Case = 'gzip drifts after archive readback'; Expected = 'assessment.archiveStagingMismatch'; Calls = 'write:archive,read:archive' }
-    @{ Case = 'HTML drifts during latest upload'; Expected = 'assessment.reportReadbackMismatch:latest'; Calls = 'write:archive,read:archive,write:latest,read:latest' }
+    @{ Case = 'raw engine drifts before staging'; Expected = 'assessment.artifactMismatch'; Calls = '' }
+    @{ Case = 'staged JSON drifts after archive readback'; Expected = 'assessment.artifactMismatch'; Calls = 'write:archive,read:archive' }
+    @{ Case = 'archive read is uncertain'; Expected = 'uncertain archive'; Calls = 'write:archive,read:archive' }
+    @{ Case = 'latest write is uncertain'; Expected = 'uncertain latest'; Calls = 'write:archive,read:archive,write:latest' }
+    @{ Case = 'latest read is uncertain'; Expected = 'uncertain latest'; Calls = 'write:archive,read:archive,write:latest,read:latest' }
+    @{ Case = 'latest readback has different bytes'; Expected = 'assessment.reportReadbackMismatch:latest'; Calls = 'write:archive,read:archive,write:latest,read:latest' }
     @{ Case = 'the report artifact drifts after latest readback'; Expected = 'assessment.reportStagingMismatch'; Calls = 'write:archive,read:archive,write:latest,read:latest' }
     @{ Case = 'gzip drifts after latest readback'; Expected = 'assessment.archiveStagingMismatch'; Calls = 'write:archive,read:archive,write:latest,read:latest' }
     @{ Case = 'archive readback has different bytes'; Expected = 'assessment.reportReadbackMismatch:archive'; Calls = 'write:archive,read:archive' }
@@ -387,7 +392,14 @@ Describe 'Maester 3.0 report publication boundaries' {
     $changed = [Text.Encoding]::UTF8.GetBytes('<html>changed fixture</html>')
     $originalDigest = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($original))
     [IO.File]::WriteAllBytes($originalHtmlPath, $original)
+    $catalog300 = @()
+    $engineSha256 = $originalDigest
+    foreach ($name in 'assessment.json','assessment-junit.xml','pester-engine.xml') {
+      [IO.File]::WriteAllBytes((Join-Path $outputFolder $name), $original)
+    }
+    if ($Case -ceq 'raw engine drifts before staging') { [IO.File]::WriteAllBytes((Join-Path $outputFolder 'pester-engine.xml'), $changed) }
     $global:Maester300ReportFixture = @{
+      Staged = Join-Path $outputFolder 'verified/assessment.json'
       Case = $Case; Changed = $changed; Report = $originalHtmlPath; Latest = $latestHtmlPath; Archive = $null
       Calls = [Collections.Generic.List[string]]::new(); Blobs = @{ latest = [Text.Encoding]::UTF8.GetBytes('previous latest') }
     }
@@ -404,9 +416,9 @@ Describe 'Maester 3.0 report publication boundaries' {
     $maesterModule = $script:reportFixtureModule
     $maester300OutputVerified = $false
     function Get-MaesterAssessmentEvidence {
-      param($Output, $RunId, $OutputDirectory, $JunitPath, $ExpectedTenantIds, $EnabledWorkloads, [ref]$VerifiedReportBytes)
+      param($Output, $RunId, $OutputDirectory, $JunitPath, $ExpectedTenantIds, $EnabledWorkloads, $Catalog, [ref]$VerifiedReportBytes)
       $VerifiedReportBytes.Value = $original
-      @{ Counts = @{ FailedCount = 0 }; ReportSha256 = $originalDigest }
+      @{ Counts = @{ FailedCount = 0 }; RunId = $RunId; ReportSha256 = $originalDigest; JsonSha256 = $originalDigest; JunitSha256 = $originalDigest }
     }
     function Assert-Maester300PrivateAdoProject {
       if ($Case -ceq 'HTML drifts before compression') { [IO.File]::WriteAllBytes($latestHtmlPath, $changed) }
@@ -420,14 +432,17 @@ Describe 'Maester 3.0 report publication boundaries' {
       if ($Container -ceq 'archive') {
         $f.Archive = $File
         if ($f.Case -ceq 'the compressed file drifts during archive upload') { [IO.File]::WriteAllBytes($File, $f.Changed) }
-      } elseif ($f.Case -ceq 'HTML drifts during latest upload') { [IO.File]::WriteAllBytes($File, $f.Changed) }
+      }
       $f.Blobs[$Container] = [IO.File]::ReadAllBytes($File)
+      if ($Container -ceq 'latest' -and $f.Case -ceq 'latest write is uncertain') { throw 'uncertain latest' }
     }
     Mock Get-AzStorageContainer -ModuleName Maester.Assessment300 { [pscustomobject]@{ PublicAccess = 'None' } }
     Mock Get-AzStorageBlobContent -ModuleName Maester.Assessment300 {
       $f = $global:Maester300ReportFixture
       $f.Calls.Add("read:$Container")
-      $bytes = if ($Container -ceq 'archive' -and $f.Case -ceq 'archive readback has different bytes') { $f.Changed } else { $f.Blobs[$Container] }
+      if ($f.Case -ceq "$Container read is uncertain") { throw "uncertain $Container" }
+      if ($Container -ceq 'archive' -and $f.Case -ceq 'staged JSON drifts after archive readback') { [IO.File]::WriteAllBytes($f.Staged, $f.Changed) }
+      $bytes = if ($f.Case -ceq "$Container readback has different bytes") { $f.Changed } else { $f.Blobs[$Container] }
       [IO.File]::WriteAllBytes($Destination, $bytes)
       if ($Container -ceq 'archive') {
         if ($f.Case -ceq 'HTML drifts after archive readback') { [IO.File]::WriteAllBytes($f.Latest, $f.Changed) }
@@ -442,7 +457,11 @@ Describe 'Maester 3.0 report publication boundaries' {
         { . $script:publishAssessment } | Should -Throw "*$Expected*"
         $maester300OutputVerified | Should -BeFalse
       } else {
-        . $script:publishAssessment
+        $messages = (. $script:publishAssessment 6>&1) -join [Environment]::NewLine
+        $messages | Should -Match ([regex]::Escape("Maester300OutputDirectory;isReadOnly=true]$($artifact300.Directory)"))
+        $messages | Should -Match ([regex]::Escape("Maester300RunId;isReadOnly=true]$runId"))
+        $messages | Should -Match ([regex]::Escape("Maester300ManifestSha256;isReadOnly=true]$($artifact300.ManifestSha256)"))
+        $messages | Should -Match 'Maester300OutputReady;isReadOnly=true\]true'
         $maester300OutputVerified | Should -BeTrue
         $f = $global:Maester300ReportFixture
         [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($f.Blobs.latest)) | Should -BeExactly $originalDigest
@@ -454,10 +473,90 @@ Describe 'Maester 3.0 report publication boundaries' {
           [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($html.ToArray())) | Should -BeExactly $originalDigest
         } finally { $html.Dispose(); $gzip.Dispose(); $stream.Dispose() }
       }
+      if ($Calls -notmatch 'write:latest') {
+        [Text.Encoding]::UTF8.GetString($global:Maester300ReportFixture.Blobs.latest) | Should -BeExactly 'previous latest'
+      }
       ($global:Maester300ReportFixture.Calls -join ',') | Should -BeExactly $Calls
     } finally {
       $env:TF_BUILD = $oldTf
       Remove-Variable Maester300ReportFixture -Scope Global
+    }
+  }
+}
+
+Describe 'Manual Maester 3.0 pipeline artifact handoff' {
+  BeforeAll {
+    $root = Split-Path $PSScriptRoot -Parent
+    $template = (Get-Content (Join-Path $root 'pipelines/template-maester.yml') -Raw).Replace([string][char]13, '')
+    $steps = $template.Substring($template.LastIndexOf('if eq(parameters.maesterVersion')) -split '(?m)^    - '
+    function Invoke-VerificationStep($Step, $Binding) {
+      $body = [regex]::Match($Step, '(?s)^pwsh: \|\n(.*?)\n      name:').Groups[1].Value
+      if (!$body) { throw 'Missing inline pipeline script.' }
+      $old = @($env:MAESTER300OUTPUTDIRECTORY, $env:MAESTER300RUNID, $env:MAESTER300MANIFESTSHA256)
+      Push-Location $root
+      try {
+        $env:MAESTER300OUTPUTDIRECTORY = $Binding.Directory
+        $env:MAESTER300RUNID = $Binding.RunId
+        $env:MAESTER300MANIFESTSHA256 = $Binding.ManifestSha256
+        & ([scriptblock]::Create($body)) 6>&1
+      } finally {
+        $env:MAESTER300OUTPUTDIRECTORY, $env:MAESTER300RUNID, $env:MAESTER300MANIFESTSHA256 = $old
+        Pop-Location
+      }
+    }
+    Import-Module (Join-Path $root 'scripts/Maester.Assessment300.psm1') -Force
+  }
+  BeforeEach {
+    $id = [guid]::NewGuid().ToString('D')
+    $work = (New-Item -ItemType Directory -Path (Join-Path $TestDrive $id)).FullName
+    $archive = "maester-report-20261223-123456-$id.html.gz"
+    $digests = @{}
+    foreach ($file in 'assessment.html','assessment.json','assessment-junit.xml','pester-engine.xml',$archive,'assessment.md') {
+      $path = Join-Path $work $file
+      [IO.File]::WriteAllText($path, "fixture $file")
+      $digests[$file] = (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+    }
+    Copy-Item (Join-Path $work 'assessment.html') (Join-Path $work 'latest.html')
+    $ev = @{ RunId = $id; ReportSha256 = $digests['assessment.html']; JsonSha256 = $digests['assessment.json']; JunitSha256 = $digests['assessment-junit.xml'] }
+    $files = @{ ArchivePath = Join-Path $work $archive; ArchiveSha256 = $digests[$archive] }
+    $binding = New-Maester300Artifact -Evidence $ev -EngineSha256 $digests['pester-engine.xml'] -OutputDirectory $work -ReportFiles $files
+  }
+  It 'requires a successful adjacent verification for each publisher even on policy findings' {
+    $steps.Count | Should -Be 5
+    $steps[1] | Should -Match "name: VerifyReport\n      condition: and\(always\(\), eq\(variables\['Maester300OutputReady'\], 'true'\)\)"
+    $steps[2] | Should -Match '^publish: \$\(Maester300OutputDirectory\)'
+    $steps[3] | Should -Match 'name: VerifyEngine'
+    $steps[4] | Should -Match '^task: PublishTestResults@2'
+    $steps[4] | Should -Match 'searchFolder: ''\$\(Maester300OutputDirectory\)'''
+    $steps[4] | Should -Match "testResultsFiles: 'pester-engine.xml'"
+    foreach ($i in 2,3,4) {
+      $check = if ($i -eq 4) { 'VerifyEngine' } else { 'VerifyReport' }
+      $steps[$i] | Should -Match ([regex]::Escape("condition: and(always(), eq(variables['Maester300OutputReady'], 'true'), eq(variables['$check.verified'], 'true'))"))
+    }
+    Test-Path (Join-Path $binding.Directory 'assessment.md') | Should -BeFalse
+    foreach ($i in 1,3) {
+      (Invoke-VerificationStep $steps[$i] $binding).ToString() | Should -Match 'variable=verified;isOutput=true;isReadOnly=true\]true'
+    }
+  }
+  It 'rejects late <Change> at both real verification steps' -ForEach @(
+    'assessment.html','assessment.json','pester-engine.xml','assessment-junit.xml','latest.html','archive',
+    'manifest.json','extra','nested','missing','wrong run','link'
+  ).ForEach({ @{ Change = $_ } }) {
+    $dir = $binding.Directory
+    $report = Join-Path $dir 'assessment.html'
+    switch ($Change) {
+      'missing' { Remove-Item -LiteralPath $report }
+      'wrong run' { $binding.RunId = [guid]::NewGuid().ToString('D') }
+      'nested' { $null = New-Item -ItemType Directory -Path (Join-Path $dir 'extra') }
+      'link' {
+        Remove-Item -LiteralPath $report
+        $null = New-Item -ItemType HardLink -Path $report -Target (Join-Path $work 'assessment.html')
+      }
+      'archive' { [IO.File]::AppendAllText((Join-Path $dir $archive), 'changed') }
+      default { [IO.File]::AppendAllText((Join-Path $dir $Change), 'changed') }
+    }
+    foreach ($i in 1,3) {
+      { Invoke-VerificationStep $steps[$i] $binding } | Should -Throw '*assessment.artifactMismatch*'
     }
   }
 }

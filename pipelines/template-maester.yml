@@ -139,18 +139,35 @@ jobs:
         failTaskOnMissingResultsFile: true
 
   - ${{ if eq(parameters.maesterVersion, '3.0.0') }}:
+    - pwsh: |
+        $ErrorActionPreference = 'Stop'
+        Import-Module ./scripts/Maester.Assessment300.psm1 -Force
+        Assert-Maester300Artifact -Directory $env:MAESTER300OUTPUTDIRECTORY -RunId $env:MAESTER300RUNID -ManifestSha256 $env:MAESTER300MANIFESTSHA256
+        Write-Host '##vso[task.setvariable variable=verified;isOutput=true;isReadOnly=true]true'
+      name: VerifyReport
+      condition: and(always(), eq(variables['Maester300OutputReady'], 'true'))
+
     - publish: $(Maester300OutputDirectory)
       displayName: Publish verified Maester 3.0 report
       artifact: TestResults
-      condition: and(always(), eq(variables['Maester300OutputReady'], 'true'))
+      condition: and(always(), eq(variables['Maester300OutputReady'], 'true'), eq(variables['VerifyReport.verified'], 'true'))
+
+    - pwsh: |
+        $ErrorActionPreference = 'Stop'
+        Import-Module ./scripts/Maester.Assessment300.psm1 -Force
+        Assert-Maester300Artifact -Directory $env:MAESTER300OUTPUTDIRECTORY -RunId $env:MAESTER300RUNID -ManifestSha256 $env:MAESTER300MANIFESTSHA256
+        Write-Host '##vso[task.setvariable variable=verified;isOutput=true;isReadOnly=true]true'
+      name: VerifyEngine
+      condition: and(always(), eq(variables['Maester300OutputReady'], 'true'), eq(variables['VerifyReport.verified'], 'true'))
 
     - task: PublishTestResults@2
       displayName: Publish Maester 3.0 Pester engine results
-      condition: and(always(), eq(variables['Maester300OutputReady'], 'true'))
+      condition: and(always(), eq(variables['Maester300OutputReady'], 'true'), eq(variables['VerifyEngine.verified'], 'true'))
       inputs:
         testResultsFormat: NUnit
         searchFolder: '$(Maester300OutputDirectory)'
         testResultsFiles: 'pester-engine.xml'
+        publishRunAttachments: false
         failTaskOnFailedTests: false
         failTaskOnFailureToPublishResults: true
         failTaskOnMissingResultsFile: true

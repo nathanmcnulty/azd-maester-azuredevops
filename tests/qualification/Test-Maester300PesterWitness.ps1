@@ -171,16 +171,21 @@ $parameters = @{
   SkipVersionCheck = $true
   OutputMode = 'Plain'
 }
-$result = Invoke-Maester300WithEngineEvidence -Parameters $parameters -OutputDirectory $fullOutput -ExpectedPesterIds $profile.ExpectedPesterIds
+# This isolated fixture selects only two pinned native IDs and one Pester ID.
+$fixtureCatalog = @((Get-Maester300PinnedCatalog).Tests | Where-Object Id -CIn $parameters.TestId)
+if ($fixtureCatalog.Count -ne 2) { throw 'Unexpected fixture catalog membership.' }
+$engineHash = $null
+$result = Invoke-Maester300WithEngineEvidence -VerifiedEngineSha256 ([ref]$engineHash) -Parameters $parameters -OutputDirectory $fullOutput -ExpectedPesterIds $profile.ExpectedPesterIds
 $junit = Join-Path $fullOutput 'assessment-junit.xml'
 & $module {
   param($Result, $Path)
   Export-MtTestResultXml -MaesterResults $Result -Path $Path -Format JUnitXml -ErrorAction Stop
 } $result $junit
 $report = $null
-$evidence = Get-MaesterAssessmentEvidence -Output @($result) -RunId $runId -OutputDirectory $fullOutput -JunitPath $junit `
+$evidence = Get-MaesterAssessmentEvidence -Catalog $fixtureCatalog -Output @($result) -RunId $runId -OutputDirectory $fullOutput -JunitPath $junit `
   -ExpectedTenantIds @('11111111-1111-4111-8111-111111111111') -VerifiedReportBytes ([ref]$report)
-if ($evidence.Counts.PassedCount -ne 2 -or $evidence.Counts.FailedCount -ne 1 -or $report.Length -eq 0 -or
+if ($engineHash -ine (Get-FileHash -LiteralPath (Join-Path $fullOutput 'pester-engine.xml')).Hash -or
+    $evidence.Counts.PassedCount -ne 2 -or $evidence.Counts.FailedCount -ne 1 -or $report.Length -eq 0 -or
     $global:OfflineTransportAttempts -ne 0) {
   throw "Unexpected offline report contract (transport attempts: $global:OfflineTransportAttempts)."
 }

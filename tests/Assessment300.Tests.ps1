@@ -7,8 +7,6 @@ BeforeAll {
   $script:fixtureCatalog = @(
     [pscustomobject]@{ Id = 'MT.1068'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/entra/Test.MT.1068.ps1'; Service = @('Graph') }
     [pscustomobject]@{ Id = 'MT.1069'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/entra/Test.MT.1069.ps1'; Service = @('Graph') }
-    [pscustomobject]@{ Id = 'MT.1001'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/entra/Test.MT.1001.ps1'; Service = @('Graph') }
-    [pscustomobject]@{ Id = 'MT.1002'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/entra/Test.MT.1002.ps1'; Service = @('Graph') }
     [pscustomobject]@{ Id = 'EXO.1'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/exo/Test.EXO.1.ps1'; Service = @('ExchangeOnline') }
     [pscustomobject]@{ Id = 'IPPS.1'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/ipps/Test.IPPS.1.ps1'; Service = @('SecurityCompliance') }
     [pscustomobject]@{ Id = 'TEAMS.1'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/teams/Test.TEAMS.1.ps1'; Service = @('Teams') }
@@ -162,6 +160,8 @@ Describe 'Maester 3.0.0 strict assessment evidence gate' {
     New-Item -ItemType Directory -Path $script:workDir -Force | Out-Null
     $script:junitPath = Join-Path $script:workDir 'test-results.xml'
 
+    $fixturePlan = [pscustomobject]@{ Tests = $script:fixtureCatalog }
+    Mock Get-Maester300PinnedCatalog -ModuleName Maester.Assessment300 { $fixturePlan }
     # Only the fixture template digest is substituted; report files use the real hash.
     Mock Get-FileHash -ModuleName Maester.Assessment300 {
       Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath -Algorithm $Algorithm
@@ -175,8 +175,8 @@ Describe 'Maester 3.0.0 strict assessment evidence gate' {
     $tests = @(
       (New-NativeRow -Id 'MT.1068' -Result 'Passed'),
       (New-NativeRow -Id 'MT.1069' -Result 'Failed'),
-      (New-NativeRow -Id 'MT.1001' -Result 'Skipped'),
-      (New-NativeRow -Id 'MT.1002' -Result 'NotRun')
+      (New-NativeRow -Id 'CUSTOM.1' -Format Pester -Result 'Skipped'),
+      (New-NativeRow -Id 'CUSTOM.2' -Format Pester -Result 'NotRun')
     )
     $result = New-Maester300Result -Tests $tests -OutputDirectory $script:workDir
     Write-MatchingArtifacts -Result $result -OutputDirectory $script:workDir -JunitPath $script:junitPath
@@ -215,7 +215,7 @@ Describe 'Maester 3.0.0 strict assessment evidence gate' {
     $tests = @(
       (New-NativeRow -Id 'MT.1068' -Result 'Passed'),
       (New-NativeRow -Id 'MT.1069' -Result 'Failed'),
-      (New-NativeRow -Id 'MT.1001' -Result 'Skipped')
+      (New-NativeRow -Id 'CUSTOM.1' -Format Pester -Result 'Skipped')
     )
     $result = New-Maester300Result -Tests $tests -OutputDirectory $script:workDir
     Write-MatchingArtifacts -Result $result -OutputDirectory $script:workDir -JunitPath $script:junitPath
@@ -273,6 +273,51 @@ Describe 'Maester 3.0.0 strict assessment evidence gate' {
     Write-MatchingArtifacts -Result $dupResult -OutputDirectory $script:workDir -JunitPath $script:junitPath
     { Get-MaesterAssessmentEvidence -Output @($dupResult) -RunId $script:fixtureRunId -OutputDirectory $script:workDir -JunitPath $script:junitPath -ExpectedTenantIds @($script:fixtureTenantId) } |
       Should -Throw '*assessment.invalidRow*'
+  }
+
+  It 'rejects incomplete native membership when the second Azure control is <State>' -ForEach @(
+    @{ State = 'Missing' }, @{ State = 'Skipped' }, @{ State = 'NotRun' }, @{ State = 'Investigate' }
+  ) {
+    $plan = @($script:fixtureCatalog | Where-Object Id -in 'MT.1068','MT.1069','AZ.1') + @(
+      [pscustomobject]@{ Id = 'AZ.2'; Source = 'Maester'; Format = 'Native'; File = 'tests/maester/azure/Test.AZ.2.ps1'; Service = @('Azure') }
+    )
+    $rows = @(
+      New-NativeRow MT.1068 Passed
+      New-NativeRow MT.1069 Passed
+      New-NativeRow AZ.1 Passed 'tests/maester/azure/Test.AZ.1.ps1'
+      if ($State -ne 'Missing') { New-NativeRow AZ.2 $State 'tests/maester/azure/Test.AZ.2.ps1' }
+    )
+    $result = New-Maester300Result -Tests $rows -OutputDirectory $script:workDir
+    Write-MatchingArtifacts -Result $result -OutputDirectory $script:workDir -JunitPath $script:junitPath
+    { Get-MaesterAssessmentEvidence -Output @($result) -RunId $script:fixtureRunId -OutputDirectory $script:workDir -JunitPath $script:junitPath -EnabledWorkloads Graph,Azure -Catalog $plan } |
+      Should -Throw '*assessment.workloadNotExecuted:Azure*'
+  }
+
+  It 'honors drift and disabled dependencies only, and requires the shared control when enabled' {
+    $plan = $script:fixtureCatalog + @(
+      [pscustomobject]@{ Id = 'MT.1060'; Source = 'Maester'; Format = 'Native'; File = 'drift.ps1'; Service = @('Graph') }
+      [pscustomobject]@{ Id = 'MULTI.1'; Source = 'Maester'; Format = 'Native'; File = 'shared.ps1'; Service = @('Graph','Azure') }
+    )
+    $rows = @(New-NativeRow MT.1068 Passed; New-NativeRow MT.1069 Passed)
+    $args300 = @{ RunId = $script:fixtureRunId; OutputDirectory = $script:workDir; JunitPath = $script:junitPath; Catalog = $plan }
+    $result = New-Maester300Result -Tests $rows -OutputDirectory $script:workDir
+    Write-MatchingArtifacts -Result $result -OutputDirectory $script:workDir -JunitPath $script:junitPath
+    (Get-MaesterAssessmentEvidence @args300 -Output @($result)).Workloads.Graph.ExecutedCount | Should -Be 2
+
+    $rows += New-NativeRow AZ.1 Passed 'tests/maester/azure/Test.AZ.1.ps1'
+    $result = New-Maester300Result -Tests $rows -OutputDirectory $script:workDir
+    $result.Selection | Add-Member NoteProperty ExcludeTestId @('MULTI.1')
+    Write-MatchingArtifacts -Result $result -OutputDirectory $script:workDir -JunitPath $script:junitPath
+    { Get-MaesterAssessmentEvidence @args300 -Output @($result) -EnabledWorkloads Graph,Azure } |
+      Should -Throw '*assessment.workloadNotExecuted:Graph*'
+    { Get-MaesterAssessmentEvidence @args300 -Output @($result) } | Should -Throw '*assessment.excludedControlExecuted*'
+
+    $rows += New-NativeRow MULTI.1 Failed 'shared.ps1'
+    $result = New-Maester300Result -Tests $rows -OutputDirectory $script:workDir
+    Write-MatchingArtifacts -Result $result -OutputDirectory $script:workDir -JunitPath $script:junitPath
+    $evidence = Get-MaesterAssessmentEvidence @args300 -Output @($result) -EnabledWorkloads Graph,Azure
+    $evidence.Workloads.Graph.ExecutedCount | Should -Be 3
+    $evidence.Workloads.Azure.ExecutedCount | Should -Be 2
   }
 
   It 'requires execution evidence for each enabled workload and computes disabled-workload exclusions' {

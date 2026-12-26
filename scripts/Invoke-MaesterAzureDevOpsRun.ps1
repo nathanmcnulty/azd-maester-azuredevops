@@ -1230,10 +1230,12 @@ try {
         if ($includeExchangeBool) { $enabledWorkloads += @('ExchangeOnline', 'SecurityCompliance') }
         if ($includeTeamsBool) { $enabledWorkloads += 'Teams' }
         if ($includeAzureBool) { $enabledWorkloads += 'Azure' }
+        $catalog300 = Get-Maester300PinnedCatalog
+        $engineSha256 = $null
         $assessment300Parameters = @{
           Path = $customProfile.TestsPath
           Config = @{ Metadata = @{ RunId = $runId } }
-          ExcludeTestId = Get-Maester300ExcludedTestIdsForDisabledWorkloads -IncludeExchange $includeExchangeBool -IncludeTeams $includeTeamsBool -IncludeAzure $includeAzureBool
+          ExcludeTestId = Get-Maester300ExcludedTestIdsForDisabledWorkloads -Catalog $catalog300 -IncludeExchange $includeExchangeBool -IncludeTeams $includeTeamsBool -IncludeAzure $includeAzureBool
           SkipPack = $true
           SkipGraphConnect = $true
           NonInteractive = $true
@@ -1244,7 +1246,7 @@ try {
           WarningAction = 'SilentlyContinue'
         }
         $assessmentOutput = @(Invoke-Maester300WithEngineEvidence -Parameters $assessment300Parameters -OutputDirectory $outputFolder `
-          -ExpectedPesterIds $customProfile.ExpectedPesterIds)
+          -ExpectedPesterIds $customProfile.ExpectedPesterIds -VerifiedEngineSha256 ([ref]$engineSha256))
       }
       else {
         $assessmentOutput = @(Invoke-Maester @maesterInvokeParameters -PassThru -ErrorVariable assessmentInvocationErrors 2>&1)
@@ -1289,7 +1291,7 @@ try {
       Export-MtTestResultXml -MaesterResults $Result -Path $Path -Format JUnitXml -ErrorAction Stop
     } $assessmentOutput[0] $resultsXmlPath
     $verifiedReport = $null
-    $evidence = Get-MaesterAssessmentEvidence -Output $assessmentOutput -RunId $runId -OutputDirectory $outputFolder `
+    $evidence = Get-MaesterAssessmentEvidence -Catalog $catalog300 -Output $assessmentOutput -RunId $runId -OutputDirectory $outputFolder `
       -JunitPath $resultsXmlPath -ExpectedTenantIds @($TenantId) -EnabledWorkloads $enabledWorkloads -VerifiedReportBytes ([ref]$verifiedReport)
     $failureCount = $evidence.Counts.FailedCount
     $reportFiles = @{
@@ -1326,6 +1328,7 @@ try {
     Assert-Maester300PublicationFiles @reportFiles
     $reportFiles.ArchiveSha256 = New-Maester300ReportArchive -ReportBytes $verifiedReport -ExpectedReportSha256 $reportFiles.ReportSha256 -ArchivePath $archiveGzipPath
     $reportFiles.ArchivePath = $archiveGzipPath
+    $artifact300 = New-Maester300Artifact -Evidence $evidence -EngineSha256 $engineSha256 -OutputDirectory $outputFolder -ReportFiles $reportFiles
   } else {
     Compress-FileToGzip -InputFilePath $latestHtmlPath -OutputFilePath $archiveGzipPath
   }
@@ -1338,16 +1341,23 @@ try {
       Assert-Maester300PrivateStorageContainer -Context $storageContext -Name 'archive'
       Assert-Maester300PrivateStorageContainer -Context $storageContext -Name 'latest'
       Assert-Maester300PublicationFiles @reportFiles
+      Assert-Maester300Artifact @artifact300
     }
     $archiveBlob = Split-Path -Path $archiveGzipPath -Leaf
     Set-AzStorageBlobContent -File $archiveGzipPath -Container 'archive' -Blob $archiveBlob -Context $storageContext -Force -ErrorAction Stop | Out-Null
     if ($useMaester300) {
       Assert-Maester300BlobReadback -Context $storageContext -Container 'archive' -Blob $archiveBlob -ExpectedSha256 $reportFiles.ArchiveSha256
-      Assert-Maester300PublicationFiles @reportFiles
-    }
-    Set-AzStorageBlobContent -File $latestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force -ErrorAction Stop | Out-Null
-    if ($useMaester300) {
+      # On the Windows host deny concurrent writes/deletion through the
+      # final local check and upload. Never retry an uncertain overwrite.
+      $latestGuard = [IO.File]::Open($latestHtmlPath, 'Open', 'Read', 'Read')
+      try {
+        Assert-Maester300Artifact @artifact300
+        Assert-Maester300PublicationFiles @reportFiles
+        Set-AzStorageBlobContent -File $latestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force -ErrorAction Stop | Out-Null
+      } finally { $latestGuard.Dispose() }
       Assert-Maester300BlobReadback -Context $storageContext -Container 'latest' -Blob 'latest.html' -ExpectedSha256 $reportFiles.ReportSha256
+    } else {
+      Set-AzStorageBlobContent -File $latestHtmlPath -Container 'latest' -Blob 'latest.html' -Context $storageContext -Force -ErrorAction Stop | Out-Null
     }
   }
   else {
@@ -1373,11 +1383,16 @@ try {
     Publish-AzWebApp -ResourceGroupName $WebAppResourceGroup -Name $WebAppName -ArchivePath $zipPath -Force | Out-Null
   }
 
-  if ($useMaester300) { Assert-Maester300PublicationFiles @reportFiles }
+  if ($useMaester300) {
+    Assert-Maester300PublicationFiles @reportFiles
+    Assert-Maester300Artifact @artifact300
+  }
   $maester300OutputVerified = $useMaester300
   if ($useMaester300 -and $env:TF_BUILD -eq 'true') {
-    $escapedOutput = $outputFolder.Replace('%', '%AZP25').Replace("`r", '%0D').Replace("`n", '%0A')
+    $escapedOutput = $artifact300.Directory.Replace('%', '%AZP25').Replace("`r", '%0D').Replace("`n", '%0A')
     Write-Host "##vso[task.setvariable variable=Maester300OutputDirectory;isReadOnly=true]$escapedOutput"
+    Write-Host "##vso[task.setvariable variable=Maester300RunId;isReadOnly=true]$runId"
+    Write-Host "##vso[task.setvariable variable=Maester300ManifestSha256;isReadOnly=true]$($artifact300.ManifestSha256)"
     Write-Host '##vso[task.setvariable variable=Maester300OutputReady;isReadOnly=true]true'
   }
 
