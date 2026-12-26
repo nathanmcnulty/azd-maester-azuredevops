@@ -354,3 +354,10 @@ This is future acceptance work. No promotion step is enabled here.
   verify the summary, filters and test details. Check any browser asset or CSP
   failures, viewer group enforcement, and anonymous and unauthorized denial.
   Review report redaction and private access to stored and downloaded reports.
+
+## Retained baseline evidence
+
+The separate [2.2 baseline inspection](maester-22-rollback-baseline.md)
+checks historical source, build, publisher, ingestion and prior report bytes.
+It has no production trust entries and does not authorize a restore, manual
+run, shared latest change or promotion. The hosted gates above remain open.
