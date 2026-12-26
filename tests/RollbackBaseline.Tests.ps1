@@ -13,12 +13,26 @@ Describe 'Private 2.2 rollback inspection boundary' {
   It 'requires real successful test ingestion evidence, including matching case counts' {
     & $module {
       $run=@{totalTests=1L;passedTests=1L;failedTests=0L;otherTests=0L}
-      $xml='<test-results total="1" failures="0" errors="0"><test-case result="Success"/></test-results>'
+      $xml='<test-results name="Pester" total="1" failures="0" errors="0"><test-case result="Success"/></test-results>'
       Assert-BaselineNUnit ([Text.Encoding]::UTF8.GetBytes($xml)) $run $true
       $run.totalTests=2L
       $rejected=$false
       try { Assert-BaselineNUnit ([Text.Encoding]::UTF8.GetBytes($xml)) $run $true } catch { $rejected=$true }
       if (!$rejected) { throw 'Mismatched ingestion accepted.' }
+    }
+  }
+  It 'rejects a lookalike or namespaced XML root despite a matching display attribute' {
+    & $module {
+      $run=@{totalTests=1L;passedTests=1L;failedTests=0L;otherTests=0L}
+      foreach ($root in 'other','test-results xmlns="urn:fixture"') {
+        $end=$root.Split(' ')[0]
+        $xml="<$root name='test-results' total='1' failures='0' errors='0'><test-case result='Success'/></$end>"
+        $rejected=$false
+        try { Assert-BaselineNUnit ([Text.Encoding]::UTF8.GetBytes($xml)) $run $true } catch {
+          $rejected=$_.Exception.Message -ceq 'baseline.nunit'
+        }
+        if (!$rejected) { throw 'Expected invalid XML root rejection.' }
+      }
     }
   }
   It 'requires classified assertion evidence and enforces the selected findings policy' {

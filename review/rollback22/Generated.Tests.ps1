@@ -3,6 +3,9 @@ BeforeAll {
   $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
   Import-Module "$root/scripts/Maester.RollbackBaseline.psm1" -Force
   $source='6fd397199db3473f54d29a03f9e27a0e0fd77155'
+  $engine=(New-Item -ItemType Directory (Join-Path $TestDrive 'engine')).FullName
+  & (Join-Path $PSHOME 'pwsh') -NoProfile -NonInteractive -File "$PSScriptRoot/New-PesterEvidence.ps1" -Directory $engine
+  if ($LASTEXITCODE) { throw 'Locked Pester evidence generation failed.' }
   $generated=Join-Path $TestDrive generated
   $reference=Join-Path $TestDrive 'reference.zip'
   $paths=@('scripts/Invoke-MaesterAzureDevOpsRun.ps1','scripts/Maester.AssessmentAuthorization.psm1',
@@ -129,6 +132,52 @@ Describe 'Approved offline 2.2 generated rollback baseline' {
     ($receipt|ConvertTo-Json) | Should -Not -Match "private|fixture|$tenant|$client|0xA1"
     (Get-ChildItem $folder -File | Get-FileHash).Hash | Should -Be $hashes
     (& git -C $generated rev-parse HEAD) | Should -BeExactly $later.commit
+  }
+
+  It 'verifies unchanged Pester 6.2 NUnitXml through the retained artifact for <_>' -ForEach @(
+    'clean','permitted finding','strict finding','strict investigate','wrong publisher counts','wrong finding count','execution error') {
+    $scenario=$_
+    $kind = switch ($scenario) {
+      'clean' { 'clean' }
+      'execution error' { 'execution' }
+      default { 'assertion' }
+    }
+    if ($scenario -like 'strict*' -or $scenario -eq 'clean') {
+      $plan.commit=$capture.build.sourceVersion=$capture.repository.commitId=$strictPolicy.commit
+      $plan.tree=$capture.repository.treeId=$strictPolicy.tree
+      $plan.files['azure-pipelines.yml']=$strictHash
+      $plan.failOnFindings=$true
+    }
+    $run=$capture.ingestion.value[0]
+    $path=Join-Path $engine "$kind.xml"
+    $entries[3].bytes=[IO.File]::ReadAllBytes($path)
+    $plan.xmlSha256=$run.xmlSha256=(Get-FileHash $path).Hash.ToLowerInvariant()
+    $document=[xml][IO.File]::ReadAllText($path)
+    $document.DocumentElement.GetAttribute('name') | Should -BeExactly 'Pester'
+    $run.otherTests=0
+    $run.passedTests=2
+    if ($kind -ne 'clean') {
+      $failure=$document.SelectSingleNode('//test-case[@result="Failure"]')
+      $row=@{caseName=$failure.GetAttribute('name');result='Failed';errorId=[IO.File]::ReadAllText("$engine/$kind.id")}
+      $run.passedTests=$run.failedTests=1
+      $run.assessment=@{taskId=$records[1].id;xmlSha256=$plan.xmlSha256;errorCount=0;pesterExitCode=1;failedCount=1;assertions=@($row)}
+      if ($scenario -eq 'strict investigate') { $row.result='Investigate'; $run.assessment.failedCount=0 }
+      if ($scenario -eq 'wrong finding count') { $run.assessment.failedCount=0 }
+      if ($scenario -eq 'wrong publisher counts') { $run.passedTests=2; $run.failedTests=0 }
+    }
+    Save-Sample
+    $expected = switch ($scenario) {
+      'strict finding' { 'baseline.findingsPolicy' }
+      'execution error' { 'baseline.identity' }
+      'wrong publisher counts' { 'baseline.number' }
+      'wrong finding count' { 'baseline.number' }
+      default { 'verified' }
+    }
+    if ($expected -eq 'verified') {
+      (Test-Maester22RollbackBaseline @arguments).state | Should -BeExactly OfflineBaselineVerified
+    } else {
+      { Test-Maester22RollbackBaseline @arguments } | Should -Throw "*$expected*"
+    }
   }
 
   It 'reconciles runner classifications, policy and publishers for <_>' -ForEach @(

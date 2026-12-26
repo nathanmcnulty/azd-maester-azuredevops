@@ -336,7 +336,9 @@ function Assert-BaselineNUnit([byte[]]$Bytes,$Run,[Parameter(Mandatory)][bool]$F
   } finally { $reader.Dispose() }
   $root = $doc.DocumentElement
   $tests = @($doc.SelectNodes('/test-results//test-case'))
-  if ($root.NamespaceURI -or $root.Name -cne 'test-results' -or !$tests.Count -or $root.GetAttribute('errors') -cne '0' -or
+  # NUnitXml has name="Pester". The XML adapter exposes that attribute as
+  # .Name, so read the element identity from the underlying XML node.
+  if ($root.PSBase.NamespaceURI -or $root.PSBase.LocalName -cne 'test-results' -or !$tests.Count -or $root.GetAttribute('errors') -cne '0' -or
       $root.GetAttribute('total') -cne [string]$tests.Count) { throw 'baseline.nunit' }
   $passed = 0; $failed = 0
   foreach ($case in $tests) {
