@@ -251,6 +251,24 @@ function Get-OptionalPropertyValue {
 
   return $null
 }
+
+function Assert-AdoPublicationResolved {
+  param($Session, [string]$RepositoryId, [string]$Branch)
+
+  # Reading through the session validates the lock and the journal's organization
+  # and project binding. Git refs are case-sensitive, including on Windows.
+  $journal = Get-MaesterOwnershipJournal -Session $Session
+  foreach ($record in $journal.records) {
+    if ($record.kind -ceq 'AdoRepositoryPublication' -and $record.state -cin 'pending','conflict','deleting' -and
+        [string]::Equals($record.expected.repositoryId, $RepositoryId, [StringComparison]::OrdinalIgnoreCase) -and
+        [string]::Equals($record.expected.branch, "refs/heads/$Branch", [StringComparison]::Ordinal)) {
+      $errorRecord = [InvalidOperationException]::new("A prior publication outcome is unresolved ($($record.operationId)). Inspect the original receipt before further setup.")
+      $errorRecord.Data['MaesterPublicationBindingChanged'] = $true
+      throw $errorRecord
+    }
+  }
+}
+
 function Push-RepositoryFiles {
   param(
     [Parameter(Mandatory = $true)]
@@ -270,13 +288,33 @@ function Push-RepositoryFiles {
     [hashtable]$PublicationOwnership
   )
 
+  $ref = "refs/heads/$Branch"
+  $destination = $RepositoryUrl
+  if ($OwnershipSession -or $PublicationOwnership) {
+    if (!$OwnershipSession -or !$PublicationOwnership -or
+        ![string]::Equals($PublicationOwnership.Expected.branch, $ref, [StringComparison]::Ordinal)) {
+      throw 'An exact publication session, repository and branch are required.'
+    }
+    $target = $PublicationOwnership.Expected
+    Assert-AdoPublicationResolved -Session $OwnershipSession -RepositoryId $target.repositoryId -Branch $Branch
+    $binding = (Get-MaesterOwnershipJournal -Session $OwnershipSession).binding
+    if ($binding.organizationId -ine $target.organizationId -or $binding.projectId -ine $target.projectId) {
+      throw 'The publication target differs from the journal binding.'
+    }
+    # Use the same immutable target for clone, push and independent readback.
+    if ([guid]$target.repositoryId -eq [guid]::Empty -or !$binding.adoOrganizationUrl) {
+      throw 'The publication requires a bound organization and repository identifier.'
+    }
+    $destination = "$($binding.adoOrganizationUrl.TrimEnd('/'))/$($target.projectId)/_git/$([guid]$target.repositoryId)"
+  }
+
   $tempPath = Join-Path -Path ([IO.Path]::GetTempPath()) -ChildPath ("maester-ado-{0}" -f ([guid]::NewGuid().ToString('N')))
   New-Item -Path $tempPath -ItemType Directory -Force | Out-Null
 
   $header = "http.extraheader=AUTHORIZATION: bearer $BearerToken"
 
   try {
-    & git -c $header clone $RepositoryUrl $tempPath | Out-Null
+    & git -c $header -c http.followRedirects=false clone $destination $tempPath | Out-Null
     if ($LASTEXITCODE -ne 0) {
       throw "git clone failed for '$RepositoryUrl'."
     }
@@ -322,6 +360,8 @@ function Push-RepositoryFiles {
       throw 'git add failed.'
     }
 
+    $originalFiles = [Collections.Generic.List[object]]::new()
+    $publishedFiles = [Collections.Generic.List[object]]::new()
     # Git filters and line-ending normalization must not change reviewed bytes.
     # Compare raw file objects with staged blobs without changing Git settings.
     foreach ($file in $Files) {
@@ -330,6 +370,18 @@ function Push-RepositoryFiles {
       if ($LASTEXITCODE -ne 0 -or $rawBlob -cnotmatch '^[a-f0-9]{40}$') { throw 'Could not verify the raw publication blob.' }
       $stagedBlob = [string](& git -C $tempPath rev-parse ":$($file.Path)")
       if ($LASTEXITCODE -ne 0 -or $stagedBlob -cne $rawBlob) { throw "Git changed reviewed publication bytes for '$($file.Path)'; review repository filter/line-ending settings before retrying." }
+      $original = $null
+      if ($OwnershipSession -and $ExpectedBranchObjectId) {
+        $entries = @(& git -C $tempPath --literal-pathspecs ls-tree $ExpectedBranchObjectId -- $file.Path)
+        if ($LASTEXITCODE -ne 0 -or $entries.Count -gt 1) { throw 'Could not verify the prior publication path.' }
+        if ($entries.Count) {
+          if ($entries[0] -cnotmatch '\A100(?:644|755) blob ([a-f0-9]{40})\t(.+)\z' -or
+              ![string]::Equals($Matches[2], $file.Path, [StringComparison]::Ordinal)) { throw 'Expected an exact regular publication file.' }
+          $original = $Matches[1]
+        }
+      }
+      $originalFiles.Add(@{path=$file.Path; blobId=$original})
+      $publishedFiles.Add(@{path=$file.Path; blobId=$stagedBlob})
     }
 
     $statusOutput = & git -C $tempPath status --porcelain
@@ -337,6 +389,7 @@ function Push-RepositoryFiles {
       throw 'git status failed.'
     }
 
+    if (-not $OwnershipSession -or -not $PublicationOwnership) { throw 'An ownership journal session and exact publication target are required before publishing.' }
     if (-not $statusOutput) {
       return [pscustomobject]@{
         Pushed     = $false
@@ -352,7 +405,6 @@ function Push-RepositoryFiles {
       throw 'git commit failed.'
     }
 
-    if (-not $OwnershipSession -or -not $PublicationOwnership) { throw 'An ownership journal session and exact publication target are required before publishing.' }
     $commitId = [string](& git -C $tempPath rev-parse HEAD)
     if ($LASTEXITCODE -ne 0 -or $commitId -cnotmatch '^[a-f0-9]{40}$') { throw 'The exact publication commit could not be read before push.' }
     try {
@@ -376,8 +428,8 @@ function Push-RepositoryFiles {
         $publicationArguments.SupersedesOperationId = $terminal[0].operationId
       }
       $publicationArguments.Key = "$($PublicationOwnership.Key):$commitId"
-      $publicationArguments.Before = @{ commitId = [string]$ExpectedBranchObjectId; files = @($Files | ForEach-Object Path) }
-      $publicationArguments.After = @{ commitId = $commitId; files = @($Files | ForEach-Object Path) }
+      $publicationArguments.Before = @{ commitId = [string]$ExpectedBranchObjectId; files = $originalFiles.ToArray() }
+      $publicationArguments.After = @{ commitId = $commitId; files = $publishedFiles.ToArray() }
       $publicationOperation = Start-MaesterOwnedOperation @publicationArguments
     } catch {
       # Ledger and source binding conflicts are never generic Git failures and
@@ -388,9 +440,15 @@ function Push-RepositoryFiles {
     # Compare-and-swap the exact reviewed remote ref, including an explicit
     # absent-ref lease for an initial publication. A concurrent rewind is also
     # rejected even when an ordinary fast-forward push could have succeeded.
-    & git -C $tempPath -c $header push "--force-with-lease=refs/heads/$Branch`:$ExpectedBranchObjectId" origin "HEAD:refs/heads/$Branch" | Out-Null
+    & git -C $tempPath -c $header -c http.followRedirects=false push "--force-with-lease=refs/heads/$Branch`:$ExpectedBranchObjectId" origin "HEAD:refs/heads/$Branch" | Out-Null
     if ($LASTEXITCODE -ne 0) {
       throw "git push origin $Branch failed. Publication outcome remains unresolved in the ownership journal."
+    }
+    # A successful client exit alone cannot acknowledge the exact remote ref.
+    $observed = @(& git -c $header -c http.followRedirects=false ls-remote --refs --exit-code -- $destination $ref)
+    if ($LASTEXITCODE -ne 0 -or $observed.Count -ne 1 -or
+        ![string]::Equals($observed[0], "$commitId`t$ref", [StringComparison]::Ordinal)) {
+      throw 'Exact publication ref readback failed. Publication outcome remains unresolved in the ownership journal.'
     }
     Complete-MaesterOwnedOperation -Session $OwnershipSession -OperationId $publicationOperation.operationId -ExactIds @{ repositoryId = $PublicationOwnership.Expected.repositoryId; commitId = $commitId } | Out-Null
 
@@ -399,7 +457,7 @@ function Push-RepositoryFiles {
       Changed    = $true
       Branch     = $Branch
       Repository = $RepositoryUrl
-      CommitId   = [string](& git -C $tempPath rev-parse HEAD)
+      CommitId   = $commitId
     }
   }
   finally {
@@ -744,6 +802,9 @@ if ($Bootstrap) {
   $null = Get-ReviewedAdoSetupDeploymentValues
   Register-MaesterExternalSetupStarted -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName | Out-Null
   $ownershipSession = Open-MaesterOwnershipJournal -ProjectRoot $projectRoot -Binding (Get-MaesterAdoOwnershipBinding -Parameters $adoParameters -Snapshot $bootstrapPlan.details.inventory)
+  if ($bootstrapPlan.details.inventory.repository) {
+    Assert-AdoPublicationResolved -Session $ownershipSession -RepositoryId $bootstrapPlan.details.inventory.repository.id -Branch $DefaultBranch
+  }
   # The lifecycle lock must precede fresh environment/target verification and
   # remain held through all writes and exact readbacks in this invocation.
   $lockedValues = Get-ReviewedAdoSetupDeploymentValues
@@ -920,6 +981,7 @@ if ($PreparePipeline -or -not $initialPipelineInventory.pipeline) {
   $null = Get-ReviewedAdoSetupDeploymentValues
   Register-MaesterExternalSetupStarted -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName | Out-Null
   $ownershipSession = Open-MaesterOwnershipJournal -ProjectRoot $projectRoot -Binding (Get-MaesterAdoOwnershipBinding -Parameters $adoParameters -Snapshot $adoIdentity.snapshot)
+  Assert-AdoPublicationResolved -Session $ownershipSession -RepositoryId $repositoryId -Branch $DefaultBranch
   Assert-MaesterOwnershipApplyReady -Session $ownershipSession
   $lockedValues = Get-ReviewedAdoSetupDeploymentValues
   $null = Resolve-MaesterDeploymentTargets -EnvironmentValues $lockedValues -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -GetResource {
@@ -985,6 +1047,7 @@ Assert-MaesterConsentPlanApproval -Plan $accessPlan -ApprovedPlanHash $ApprovedP
 $null = Get-ReviewedAdoSetupDeploymentValues
 Register-MaesterExternalSetupStarted -ProjectRoot $projectRoot -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName | Out-Null
 $ownershipSession = Open-MaesterOwnershipJournal -ProjectRoot $projectRoot -Binding (Get-MaesterAdoOwnershipBinding -Parameters $adoParameters -Snapshot $adoIdentity.snapshot)
+Assert-AdoPublicationResolved -Session $ownershipSession -RepositoryId $repositoryId -Branch $DefaultBranch
 $lockedValues = Get-ReviewedAdoSetupDeploymentValues
 $lockedTargets = Resolve-MaesterDeploymentTargets -EnvironmentValues $lockedValues -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -GetResource {
   param($path); (Invoke-AzRestMethod -Method GET -Path $path).Content | ConvertFrom-Json

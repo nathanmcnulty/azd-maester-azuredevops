@@ -514,6 +514,109 @@ Describe 'Actual Azure DevOps down wrappers with stateful offline providers' {
     { Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash = ('a' * 64) } } | Should -Throw '*shared mutation*'
     $global:AdoDownFixture.Deletes.Count | Should -Be 0
   }
+  It 'connects the real publisher to adopted inverse and down with <_>' -ForEach @('acknowledged','lost acknowledgement','wrong readback','unavailable readback','wrong ref','ambiguous readback','seeded loss') {
+    $outcome = $_
+    Mock Split-Path { [IO.Path]::GetDirectoryName([string]$Path) } -ParameterFilter { $Parent -and [string]$Path -like '*maester-ado-*' }
+    Initialize-OfflineDownReceipts -Adopted
+    $f = $global:AdoDownFixture
+    $f.ArmPresent = $false
+    $remote = Join-Path $f.Root 'publisher.git'
+    $exe = (Get-Command git -CommandType Application | Select-Object -First 1).Source
+    & $exe init --bare --quiet -b main $remote
+    $LASTEXITCODE | Should -Be 0
+    $prior = ''
+    if ($outcome -eq 'seeded loss') {
+      $work = Join-Path $f.Root 'seed'
+      & $exe init -q -b main $work
+      Set-Content (Join-Path $work 'azure-pipelines.yml') 'previous'
+      & $exe -C $work add -A
+      & $exe -C $work -c user.name=fixture -c user.email=fixture@local commit -q -m initial
+      & $exe -C $work push --quiet $remote main
+      $LASTEXITCODE | Should -Be 0
+      $prior = & $exe -C $remote rev-parse refs/heads/main
+    }
+    $calls = [Collections.Generic.List[string]]::new()
+    function git {
+      if ('clone' -in $args -or 'ls-remote' -in $args) {
+        if ($args[-2] -cne "https://dev.azure.com/org/$($f.Project)/_git/$($f.Repo)") { throw 'Unexpected Git target.' }
+        $args[-2] = $remote
+      }
+      if ('push' -in $args) { $calls.Add('push') }
+      if ('ls-remote' -in $args) {
+        $calls.Add('read')
+        if ($outcome -eq 'wrong readback') { $global:LASTEXITCODE=0; return (('b' * 40) + "`trefs/heads/main") }
+        if ($outcome -eq 'unavailable readback') { $global:LASTEXITCODE=128; return }
+      }
+      $output = & $exe -c protocol.allow=never -c protocol.file.allow=always @args
+      if ('ls-remote' -in $args -and $outcome -eq 'wrong ref') { return ($output -creplace '/main$', '/Main') }
+      if ('ls-remote' -in $args -and $outcome -eq 'ambiguous readback') { return @($output, $output) }
+      $output
+      if ('push' -in $args -and $outcome -in 'lost acknowledgement','seeded loss' -and $LASTEXITCODE -eq 0) { $global:LASTEXITCODE=1 }
+    }
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $script:consumerScripts 'Setup-PostDeploy.ps1'),[ref]$null,[ref]$null)
+    foreach ($name in 'Assert-AdoPublicationResolved','Push-RepositoryFiles','Remove-DirectoryQuiet') {
+      $fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true)
+      $fn | Should -Not -BeNullOrEmpty
+      . ([scriptblock]::Create($fn.Extent.Text))
+    }
+    Import-Module (Join-Path $script:consumerScripts 'publication/Maester-AdoPublicationReversion.psm1')
+    $session = Open-MaesterOwnershipJournal -ProjectRoot $f.Root -Binding $f.Binding -RequireExisting
+    try {
+      $target = @{organizationId=$f.Org; projectId=$f.Project; repositoryId=$f.Repo; branch='refs/heads/main'}
+      $publish = @{
+        RepositoryUrl='https://dev.azure.com/org/project/_git/repo'; Branch='main'; BearerToken='synthetic'; OwnershipSession=$session
+        Files=@(@{Path='azure-pipelines.yml';Content='fixture'})
+        PublicationOwnership=@{Kind='AdoRepositoryPublication';Key='Publication:repo:main';Ownership='Mutation';PlanHash='a' * 64;Expected=$target}
+      }
+      if ($outcome -eq 'acknowledged') {
+        $result = Push-RepositoryFiles @publish
+        $result.Pushed | Should -BeTrue
+      } else {
+        { Push-RepositoryFiles @publish -ExpectedBranchObjectId $prior } | Should -Throw '*unresolved*'
+      }
+      $tip = & $exe -C $remote rev-parse refs/heads/main
+      $record = (Get-MaesterOwnershipJournal $session).records | Where-Object kind -eq AdoRepositoryPublication
+      $record.after.commitId | Should -BeExactly $tip
+      if ($prior) {
+        $record.before.commitId | Should -BeExactly $prior
+        $record.before.files[0].blobId | Should -BeExactly (& $exe -C $remote rev-parse "${prior}:azure-pipelines.yml")
+      }
+      $op = @{ Session=$session; OperationId=$record.operationId; Remote=$remote; OfflineFixture=$true }
+      if ($outcome -eq 'acknowledged') {
+        $calls | Should -Be @('push','read')
+        $record.state | Should -BeExactly 'applied'
+        $record.exactIds.commitId | Should -BeExactly $tip
+        $plan = Invoke-MaesterAdoPublicationReversion @op
+        $inverse = Invoke-MaesterAdoPublicationReversion @op -Apply -ExpectedTip $tip -ApprovedPlanHash $plan.planHash
+        $inverse.state | Should -BeExactly 'Reverted'
+        (& $exe -C $remote rev-parse 'refs/heads/main^') | Should -BeExactly $tip
+        (& $exe -C $remote ls-tree --name-only refs/heads/main) | Should -BeNullOrEmpty
+      } else {
+        $record.state | Should -BeExactly 'pending'
+        $record.exactIds.Count | Should -Be 0
+        $digest = (Get-FileHash $session.JournalPath).Hash
+        { Push-RepositoryFiles @publish -ExpectedBranchObjectId $tip } | Should -Throw '*prior publication outcome is unresolved*'
+        @($calls | Where-Object { $_ -eq 'push' }).Count | Should -Be 1
+        (Get-MaesterAdoPublicationObservation @op).state | Should -BeExactly 'VerifiedIntendedTip'
+        { Invoke-MaesterAdoPublicationReversion @op } | Should -Throw '*acknowledged*'
+        (Get-FileHash $session.JournalPath).Hash | Should -BeExactly $digest
+      }
+    } finally { $session.Dispose() }
+    if ($outcome -eq 'acknowledged') {
+      $down = Invoke-OfflineAdoDown PostDown @{ PlanOnly=$true }
+      (Invoke-OfflineAdoDown PostDown @{ ApprovedPlanHash=$down.PlanHash }).Completed | Should -BeTrue
+      $f.Deletes | Should -Be @('Federation')
+    } else {
+      foreach ($phase in 'PreDown','PostDown') {
+        { Invoke-OfflineAdoDown $phase @{ PlanOnly=$true } } | Should -Throw '*pending*'
+      }
+      $f.Deletes.Count | Should -Be 0
+      $f.LockDeletes.Count | Should -Be 0
+    }
+    $f.Present.Repository | Should -BeTrue
+    $f.Present.Endpoint | Should -BeTrue
+  }
+
   It 'rechecks an uncertain adopted publication inverse before down when later work is <Work>' -ForEach @(
     @{ Work = 'unrelated'; BlocksDown = $false }
     @{ Work = 'published content reintroduced'; BlocksDown = $true }

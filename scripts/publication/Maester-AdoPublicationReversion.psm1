@@ -147,6 +147,181 @@ function Write-ReversionCheckpoint {
   finally { [IO.File]::Delete($staging) }
 }
 
+function Get-PublicationTransport {
+  param($Journal, $Target, $Remote, $BearerToken, $AssertProviderTarget, [switch]$OfflineFixture)
+  $network = @{}
+  if ($OfflineFixture) {
+    if (-not [IO.Path]::IsPathFullyQualified($Remote) -or $BearerToken) { throw 'An offline fixture must use a local repository without credentials.' }
+    $network.GIT_ALLOW_PROTOCOL = 'file'
+  }
+  else {
+    $organization = [string]$journal.binding.adoOrganizationUrl
+    if ($organization -cnotmatch '\Ahttps://dev\.azure\.com/[A-Za-z0-9][A-Za-z0-9-]{0,63}/?\z') {
+      throw 'The journal does not bind an exact Azure DevOps organization.'
+    }
+    $expectedRemote = "$($organization.TrimEnd('/'))/$($target.projectId)/_git/$($target.repositoryId)"
+    if (-not $AssertProviderTarget -or $BearerToken -cnotmatch '\A[A-Za-z0-9._~-]+\z' -or ![string]::Equals($Remote, $expectedRemote, [StringComparison]::Ordinal)) {
+      throw 'Reversion requires the verified Azure DevOps destination and tenant-bound credential.'
+    }
+    $network.GIT_ALLOW_PROTOCOL = 'https'
+    $network.GIT_CONFIG_COUNT = 3
+    $network.GIT_CONFIG_KEY_0 = 'http.extraHeader'
+    $network.GIT_CONFIG_VALUE_0 = "Authorization: Bearer $BearerToken"
+    $network.GIT_CONFIG_KEY_1 = 'http.followRedirects'
+    $network.GIT_CONFIG_VALUE_1 = 'false'
+    $network.GIT_CONFIG_KEY_2 = 'credential.helper'
+    $network.GIT_CONFIG_VALUE_2 = ''
+  }
+
+  $network
+}
+
+# A new receipt records all reviewed paths, including unchanged files. The
+# original path-only receipts remain usable for already acknowledged inverses.
+function Get-PublicationChanges {
+  param($Workspace, $Record, [switch]$PriorOnly, [switch]$RequireBlobs)
+
+  $before = [string]$Record.before.commitId
+  $published = [string]$Record.after.commitId
+  Assert-ReversionCommit $published
+  if ($before) { Assert-ReversionCommit $before }
+  if ($before -ceq $published -or $Record.before.commitId -isnot [string]) {
+    throw [IO.InvalidDataException]::new('Invalid publication parent.')
+  }
+  $original = @($Record.before.files)
+  $intended = @($Record.after.files)
+  if (!$original.Count -or $original.Count -ne $intended.Count) {
+    throw [IO.InvalidDataException]::new('Publication before and after manifests differ.')
+  }
+
+  $legacy = $original[0] -is [string]
+  if ($legacy -and $RequireBlobs) { throw 'The original path-only receipt cannot attest reviewed blobs.' }
+  if (!$PriorOnly) {
+    $line = (Invoke-ReversionGit $Workspace @('rev-list','--parents','--max-count=1',$published)).Output.Trim()
+    $expected = if ($before) { "$published $before" } else { $published }
+    if ($line -cne $expected) { throw [IO.InvalidDataException]::new('Publication parent does not match the exact before-state.') }
+  }
+  $allowed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  for ($i = 0; $i -lt $original.Count; $i++) {
+    $left = $original[$i]
+    $right = $intended[$i]
+    if ($legacy) {
+      if ($left -isnot [string] -or $right -isnot [string]) { throw [IO.InvalidDataException]::new('Mixed publication metadata.') }
+      $path = $left
+      $afterPath = $right
+    } else {
+      if ($left -isnot [Collections.IDictionary] -or $right -isnot [Collections.IDictionary]) {
+        throw [IO.InvalidDataException]::new('Incomplete publication metadata.')
+      }
+      $path = $left.path
+      $afterPath = $right.path
+    }
+    if ($path -cnotmatch '\A[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\z' -or
+        ($path.Split('/') | Where-Object { $_ -in '.', '..', '.git' }) -or !$allowed.Add($path) -or
+        ![string]::Equals($path, $afterPath, [StringComparison]::Ordinal)) {
+      throw [IO.InvalidDataException]::new('Invalid file manifest in the publication receipt.')
+    }
+    if ($legacy) { continue }
+    Assert-ReversionCommit $right.blobId
+    if ($null -ne $left.blobId) { Assert-ReversionCommit $left.blobId }
+    $priorFile = Get-ReversionFile $Workspace $before $path
+    if (($null -eq $priorFile) -ne ($null -eq $left.blobId) -or ($priorFile -and $priorFile.blob -cne $left.blobId)) {
+      throw [IO.InvalidDataException]::new('Prior blob differs from the publication manifest.')
+    }
+    if (!$PriorOnly) {
+      $file = Get-ReversionFile $Workspace $published $path
+      if (!$file -or $file.blob -cne $right.blobId) {
+        throw [IO.InvalidDataException]::new('Published blob differs from the publication manifest.')
+      }
+    }
+  }
+  if ($PriorOnly) { return }
+  $diff = (Invoke-ReversionGit $Workspace @('diff-tree','--no-commit-id','--name-only','-z','--root','--no-renames','-r',$published)).Output
+  $paths = @($diff.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries) | Sort-Object -CaseSensitive)
+  if (!$paths.Count) { throw [IO.InvalidDataException]::new('The publication receipt does not describe a changed tree.') }
+  foreach ($path in $paths) {
+    if (!$allowed.Contains($path)) { throw [IO.InvalidDataException]::new('The publication changed a path outside its acknowledged manifest.') }
+  }
+  $paths
+}
+
+function Get-ObservedPublicationRef {
+  param($Workspace, $Remote, $Branch, $Network)
+  $result = Invoke-ReversionGit $Workspace @('ls-remote','--refs','--exit-code','--',$Remote,$Branch) $Network -Network -AcceptedExitCodes @(0,2)
+  if ($result.ExitCode -eq 2 -and !$result.Output) { return '' }
+  if ($result.ExitCode -ne 0 -or $result.Output -cnotmatch '\A([a-f0-9]{40})\t([^\r\n]+)\r?\n\z' -or
+      ![string]::Equals($Matches[2], $Branch, [StringComparison]::Ordinal)) { throw 'Ambiguous ref readback.' }
+  Assert-ReversionCommit $Matches[1]
+  $Matches[1]
+}
+
+function Get-MaesterAdoPublicationObservation {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory)]$Session,
+    [Parameter(Mandatory)][guid]$OperationId,
+    [Parameter(Mandatory)][string]$Remote,
+    [string]$BearerToken,
+    [scriptblock]$AssertProviderTarget,
+    [switch]$OfflineFixture
+  )
+
+  $journal = Get-MaesterOwnershipJournal -Session $Session
+  $matchesById = @($journal.records | Where-Object operationId -CEQ $OperationId.ToString('D'))
+  if ($matchesById.Count -ne 1 -or $matchesById[0].kind -cne 'AdoRepositoryPublication' -or
+      $matchesById[0].ownership -cne 'Mutation' -or $matchesById[0].state -cne 'pending') {
+    throw 'Select one exact pending original publication.'
+  }
+  $record = $matchesById[0]
+  $target = $record.expected
+  if ($target.organizationId -cne $journal.binding.organizationId -or $target.projectId -cne $journal.binding.projectId -or
+      $target.projectId -cne $journal.binding.adoProjectId -or !$target.branch.StartsWith('refs/heads/', [StringComparison]::Ordinal)) {
+    throw 'The publication receipt does not match the exact project or branch.'
+  }
+  $network = Get-PublicationTransport $journal $target $Remote $BearerToken $AssertProviderTarget -OfflineFixture:$OfflineFixture
+  $report = [ordered]@{
+    operationId = $record.operationId; journalState = $record.state; planHash = $record.planHash
+    organizationId = $target.organizationId; projectId = $target.projectId; repositoryId = $target.repositoryId
+    ref = $target.branch; priorTip = $record.before.commitId; intendedTip = $record.after.commitId
+    manifestSha256 = Get-ReversionHash @($record.before, $record.after)
+    observedTip = $null; state = 'Unknown'; reason = 'ReadOrEvidenceUnavailable'
+  }
+  $workspace = [IO.Directory]::CreateTempSubdirectory('maester-ado-observe-').FullName
+  try {
+    [IO.File]::WriteAllText((Join-Path $workspace 'empty.config'), '')
+    $null = Invoke-ReversionGit $workspace @('init','--bare','--quiet','--template=','--object-format=sha1','.')
+    $null = Invoke-ReversionGit $workspace @('check-ref-format',$target.branch)
+    if ($AssertProviderTarget) { & $AssertProviderTarget | Out-Null }
+    $tip = Get-ObservedPublicationRef $workspace $Remote $target.branch $network
+    $report.observedTip = $tip
+    if ($tip -cne $report.intendedTip -and $tip -cne $report.priorTip) {
+      $report.state = 'Conflict'
+      $report.reason = 'UnexpectedRef'
+      return [pscustomobject]$report
+    }
+    if ($tip) {
+      $null = Invoke-ReversionGit $workspace @('fetch','--no-tags','--no-recurse-submodules','--quiet','--',$Remote,$target.branch) $network -Network
+      $fetched = (Invoke-ReversionGit $workspace @('rev-parse','--verify','FETCH_HEAD^{commit}')).Output.Trim()
+      if ($fetched -cne $tip) { throw [IO.InvalidDataException]::new('Ref moved during fetch.') }
+    }
+    $priorOnly = $tip -ceq $report.priorTip
+    $null = Get-PublicationChanges $workspace $record -PriorOnly:$priorOnly -RequireBlobs
+    if ($AssertProviderTarget) { & $AssertProviderTarget | Out-Null }
+    if ((Get-ObservedPublicationRef $workspace $Remote $target.branch $network) -cne $tip) {
+      throw [IO.InvalidDataException]::new('Ref moved during verification.')
+    }
+    $report.state = if ($priorOnly) { 'ObservedPriorState' } else { 'VerifiedIntendedTip' }
+    $report.reason = if ($priorOnly) { 'PriorStateOnly' } else { 'ExactParentAndManifest' }
+  } catch [IO.InvalidDataException] {
+    $report.state = 'Conflict'
+    $report.reason = 'TargetRefOrEvidenceMismatch'
+  } catch {
+    # Never disclose credential-bearing transport errors or infer absence.
+    $report.state = 'Unknown'
+  } finally { [IO.Directory]::Delete($workspace, $true) }
+  [pscustomobject]$report
+}
+
 function Invoke-MaesterAdoPublicationReversion {
   [CmdletBinding()]
   param(
@@ -200,30 +375,7 @@ function Invoke-MaesterAdoPublicationReversion {
     throw 'Apply requires the exact observed tip and approved plan hash.'
   }
 
-  $network = @{}
-  if ($OfflineFixture) {
-    if (-not [IO.Path]::IsPathFullyQualified($Remote) -or $BearerToken) { throw 'An offline fixture must use a local repository without credentials.' }
-    $network.GIT_ALLOW_PROTOCOL = 'file'
-  }
-  else {
-    $organization = [string]$journal.binding.adoOrganizationUrl
-    if ($organization -cnotmatch '\Ahttps://dev\.azure\.com/[A-Za-z0-9][A-Za-z0-9-]{0,63}/?\z') {
-      throw 'The journal does not bind an exact Azure DevOps organization.'
-    }
-    $expectedRemote = "$($organization.TrimEnd('/'))/$($target.projectId)/_git/$($target.repositoryId)"
-    if (-not $AssertProviderTarget -or $BearerToken -cnotmatch '\A[A-Za-z0-9._~-]+\z' -or $Remote -cne $expectedRemote) {
-      throw 'Reversion requires the verified Azure DevOps destination and tenant-bound credential.'
-    }
-    $network.GIT_ALLOW_PROTOCOL = 'https'
-    $network.GIT_CONFIG_COUNT = 3
-    $network.GIT_CONFIG_KEY_0 = 'http.extraHeader'
-    $network.GIT_CONFIG_VALUE_0 = "Authorization: Bearer $BearerToken"
-    $network.GIT_CONFIG_KEY_1 = 'http.followRedirects'
-    $network.GIT_CONFIG_VALUE_1 = 'false'
-    $network.GIT_CONFIG_KEY_2 = 'credential.helper'
-    $network.GIT_CONFIG_VALUE_2 = ''
-  }
-
+  $network = Get-PublicationTransport $journal $target $Remote $BearerToken $AssertProviderTarget -OfflineFixture:$OfflineFixture
   $workspace = [IO.Directory]::CreateTempSubdirectory('maester-ado-reversion-').FullName
   try {
     [IO.File]::WriteAllText((Join-Path $workspace 'empty.config'), '')
@@ -241,29 +393,12 @@ function Invoke-MaesterAdoPublicationReversion {
     if ((Invoke-ReversionGit $workspace @('merge-base','--is-ancestor',$published,$ExpectedTip) -AcceptedExitCodes @(0,1)).ExitCode -ne 0) {
       throw 'The publication is not an ancestor of the approved tip. Review repository history before retrying.'
     }
-    $parentLine = (Invoke-ReversionGit $workspace @('rev-list','--parents','--max-count=1',$published)).Output.Trim()
-    $expectedParentLine = if ($before) { "$published $before" } else { $published }
-    if ($parentLine -cne $expectedParentLine) { throw 'Publication parent does not match the exact before-state.' }
-
-    $allowed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach ($file in @($record.before.files)) {
-      if ($file -cnotmatch '\A[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\z' -or
-          ($file.Split('/') | Where-Object { $_ -in '.', '..', '.git' }) -or -not $allowed.Add($file)) {
-        throw 'Invalid file manifest in the publication receipt.'
-      }
-    }
-    if ($allowed.Count -ne @($record.after.files).Count -or @($record.after.files | Where-Object { -not $allowed.Contains($_) }).Count) {
-      throw 'Publication before and after manifests differ.'
-    }
-    $diff = (Invoke-ReversionGit $workspace @('diff-tree','--no-commit-id','--name-only','-z','--root','--no-renames','-r',$published)).Output
-    $paths = @($diff.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries) | Sort-Object -CaseSensitive)
-    if (-not $paths.Count) { throw 'The publication receipt does not describe a changed tree.' }
+    $paths = @(Get-PublicationChanges $workspace $record)
     if (Test-ReversionPathsTouched $workspace $published $ExpectedTip $paths) {
       throw 'A later commit touched a publication path. Preserve it and review a targeted recovery plan.'
     }
 
     $changes = @(foreach ($file in $paths) {
-      if (-not $allowed.Contains($file)) { throw 'The publication changed a path outside its acknowledged manifest.' }
       $original = Get-ReversionFile $workspace $before $file
       $publishedFile = Get-ReversionFile $workspace $published $file
       $now = Get-ReversionFile $workspace $ExpectedTip $file
@@ -362,4 +497,4 @@ function Invoke-MaesterAdoPublicationReversion {
   finally { [IO.Directory]::Delete($workspace, $true) }
 }
 
-Export-ModuleMember -Function Invoke-MaesterAdoPublicationReversion
+Export-ModuleMember -Function Invoke-MaesterAdoPublicationReversion, Get-MaesterAdoPublicationObservation

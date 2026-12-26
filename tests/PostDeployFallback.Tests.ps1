@@ -9,7 +9,7 @@ BeforeAll {
   )
   $parseErrors | Should -BeNullOrEmpty
 
-  foreach ($functionName in @('Push-RepositoryFiles', 'Remove-DirectoryQuiet')) {
+  foreach ($functionName in @('Assert-AdoPublicationResolved', 'Push-RepositoryFiles', 'Remove-DirectoryQuiet')) {
     $definition = $setupAst.FindAll({
         param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName
@@ -64,13 +64,25 @@ Describe 'Azure DevOps repository staging path' {
   }
 
   It 'uses the platform temporary directory when TEMP is absent and cleans a no-change clone' {
-    $result = Push-RepositoryFiles `
-      -RepositoryUrl 'https://example.invalid/repository' `
-      -Branch 'main' `
-      -ExpectedBranchObjectId ('a' * 40) `
-      -BearerToken 'fixture-token' `
-      -Files @([pscustomobject]@{ Path = 'azure-pipelines.yml'; Content = 'fixture' })
-
+    Import-Module (Join-Path $PSScriptRoot '../scripts/vendor/Azd.MaesterHooks/Maester-OwnershipJournal.psm1')
+    $binding = @{
+      environmentName='test'; solutionName='azure-devops'; tenantId='11111111-1111-4111-8111-111111111111'
+      subscriptionId='22222222-2222-4222-8222-222222222222'; setupClientId='99999999-9999-4999-8999-999999999999'
+      resourceGroupId='/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-test'
+      organizationId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; projectId='33333333-3333-4333-8333-333333333333'
+      adoOrganizationUrl='https://dev.azure.com/org'
+    }
+    $session = Open-MaesterOwnershipJournal -ProjectRoot $TestDrive -Binding $binding
+    $target = @{ Expected=@{ organizationId=$binding.organizationId; projectId=$binding.projectId
+      repositoryId='44444444-4444-4444-8444-444444444444'; branch='refs/heads/main' } }
+    try {
+      $result = Push-RepositoryFiles -OwnershipSession $session -PublicationOwnership $target `
+        -RepositoryUrl 'https://example.invalid/repository' `
+        -Branch 'main' `
+        -ExpectedBranchObjectId ('a' * 40) `
+        -BearerToken 'fixture-token' `
+        -Files @([pscustomobject]@{ Path = 'azure-pipelines.yml'; Content = 'fixture' })
+    } finally { $session.Dispose() }
     [Text.Encoding]::UTF8.GetString($script:writtenBytes) | Should -BeExactly 'fixture'
     $result.CommitId | Should -BeExactly ('a' * 40)
     $result.Pushed | Should -BeFalse

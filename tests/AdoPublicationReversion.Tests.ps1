@@ -52,6 +52,73 @@ Describe 'Exact reused repository publication reversion' {
   }
   AfterEach { $session.Dispose() }
 
+  It 'reports <Scenario> as <State> without advancing the original receipt' -ForEach @(
+    @{ Scenario='intended'; State='VerifiedIntendedTip' }
+    @{ Scenario='prior'; State='ObservedPriorState' }
+    @{ Scenario='absent initial branch'; State='ObservedPriorState' }
+    @{ Scenario='missing branch'; State='Conflict' }
+    @{ Scenario='divergent'; State='Conflict' }
+    @{ Scenario='moving ref'; State='Conflict' }
+    @{ Scenario='wrong parent'; State='Conflict' }
+    @{ Scenario='prior blob'; State='Conflict' }
+    @{ Scenario='wrong blob'; State='Conflict' }
+    @{ Scenario='unmanifested file'; State='Conflict' }
+    @{ Scenario='legacy evidence'; State='Unknown' }
+    @{ Scenario='unavailable'; State='Unknown' }
+  ) {
+    Set-Content $oldPipe 'private initial bytes'
+    $before = Save-FixtureCommit 'before'
+    $left = @{ path='azure-pipelines.yml'; blobId=(Invoke-FixtureGit rev-parse 'HEAD:azure-pipelines.yml') }
+    if ($Scenario -in 'prior','prior blob') { $null = Invoke-FixtureGit push -q $remote main }
+    Set-Content $oldPipe 'private published bytes'
+    if ($Scenario -eq 'unmanifested file') { Set-Content $notes 'extra' }
+    $after = Save-FixtureCommit 'publication'
+    $right = @{ path=$left.path; blobId=(Invoke-FixtureGit rev-parse 'HEAD:azure-pipelines.yml') }
+    if ($Scenario -notin 'prior','prior blob','missing branch','absent initial branch') { $null = Invoke-FixtureGit push -q $remote main }
+    switch ($Scenario) {
+      'absent initial branch' { $before = ''; $left.blobId = $null }
+      'divergent' {
+        Set-Content $notes 'later'
+        $null = Save-FixtureCommit 'unrelated'
+        $null = Invoke-FixtureGit push -q $remote main
+      }
+      'moving ref' {
+        Set-Content $notes 'concurrent'
+        $null = Save-FixtureCommit 'concurrent'
+        $probe = @{ count=0; git=$gitExe; work=$fixture; destination=$remote }
+        $arguments.AssertProviderTarget = {
+          $probe.count++
+          if ($probe.count -eq 2) {
+            & $probe.git -C $probe.work push -q $probe.destination main
+            if ($LASTEXITCODE) { throw 'Fixture advance failed.' }
+          }
+        }.GetNewClosure()
+      }
+      'wrong parent' { $before = 'a' * 40 }
+      'prior blob' { $left.blobId = 'b' * 40 }
+      'wrong blob' { $right.blobId = 'b' * 40 }
+      'legacy evidence' { $left = $right = 'azure-pipelines.yml' }
+      'unavailable' { $arguments.Remote = Join-Path $sandbox missing.git }
+    }
+    $receipt = Start-MaesterOwnedOperation -Session $session -Key "Publication:repo:main:$after" -Kind AdoRepositoryPublication `
+      -Ownership Mutation -PlanHash ('b' * 64) -Expected @{
+        organizationId=$binding.organizationId; projectId=$binding.projectId; repositoryId=$repositoryId; branch='refs/heads/main'
+      } -Before @{commitId=$before; files=@($left)} -After @{commitId=$after; files=@($right)}
+    $arguments.OperationId = $receipt.operationId
+    $hash = (Get-FileHash $session.JournalPath).Hash
+    $report = Get-MaesterAdoPublicationObservation @arguments
+    $report.state | Should -BeExactly $State
+    $report.journalState | Should -BeExactly 'pending'
+    $report.manifestSha256 | Should -Match '^[0-9a-f]{64}$'
+    $report.intendedTip | Should -BeExactly $after
+    $report.ref | Should -BeExactly 'refs/heads/main'
+    if ($State -eq 'ObservedPriorState') { $report.observedTip | Should -BeExactly $before }
+    if ($Scenario -eq 'moving ref') { $probe.count | Should -Be 2 }
+    ($report | ConvertTo-Json) | Should -Not -Match 'private|fixture|remote.git'
+    { Invoke-MaesterAdoPublicationReversion @arguments } | Should -Throw '*acknowledged*'
+    (Get-FileHash $session.JournalPath).Hash | Should -BeExactly $hash
+  }
+
   It 'restores exact bytes, removes a published addition, preserves subsequent unrelated work and unblocks canonical cleanup' {
     Set-Content $oldPipe 'initial'
     $before = Save-FixtureCommit 'before'
@@ -248,7 +315,8 @@ Describe 'Publication reversion entrypoint provider URL verification' {
     }
     $repositoryId = '44444444-4444-4444-8444-444444444444'
     $session = Open-MaesterOwnershipJournal -ProjectRoot $project -Binding $binding
-    try { $operation = Add-PublicationReceipt ('a' * 40) ('c' * 40) @('azure-pipelines.yml') }
+    $pending = [bool](Get-Variable -Name PendingObservation -ValueOnly -ErrorAction SilentlyContinue)
+    try { $operation = Add-PublicationReceipt ('a' * 40) ('c' * 40) @('azure-pipelines.yml') -Pending:$pending }
     finally { $session.Dispose() }
     $entry = Join-Path $root 'scripts/publication/Invoke-AdoPublicationReversion.ps1'
     $params = @{ ProjectRoot = $project; EnvironmentName = 'test'; TenantId = $binding.tenantId; SubscriptionId = $binding.subscriptionId; OperationId = $operation }
@@ -274,6 +342,30 @@ Describe 'Publication reversion entrypoint provider URL verification' {
 
   AfterEach {
     Remove-Variable MaesterReversionOfflineOrg, MaesterReversionOfflineRepo -Scope Global -ErrorAction SilentlyContinue
+  }
+
+  It 'isolates read-only reconciliation when provider identity is <Identity>' -ForEach @(
+    @{ PendingObservation=$true; Identity='different'; ExpectedState='Conflict' }
+    @{ PendingObservation=$true; Identity='unavailable'; ExpectedState='Unknown' }
+    @{ PendingObservation=$true; Identity='verified'; ExpectedState='Unknown' }
+  ) {
+    $global:MaesterReversionOfflineRepo.remoteUrl = 'https://dev.azure.com/fixture/Fixture%20Project/_git/Fixture%20Repo'
+    if ($Identity -eq 'different') { $global:MaesterReversionOfflineOrg = '55555555-5555-4555-8555-555555555555' }
+    if ($Identity -eq 'unavailable') { Mock Invoke-RestMethod { throw 'transport unavailable' } }
+    Mock Get-ObservedPublicationRef -ModuleName Maester-AdoPublicationReversion {
+      if ($Remote -cne 'https://dev.azure.com/fixture/33333333-3333-4333-8333-333333333333/_git/44444444-4444-4444-8444-444444444444') { throw 'Unexpected target.' }
+      'c' * 40
+    }
+    Mock Invoke-ReversionGit -ModuleName Maester-AdoPublicationReversion {
+      if ($Arguments[0] -eq 'fetch') { throw 'No network allowed.' }
+    }
+    { & $entry @params -Apply -ReconcilePublication } | Should -Throw
+    $result = & $entry @params -ReconcilePublication
+    $result.state | Should -BeExactly $ExpectedState
+    $result.journalState | Should -BeExactly 'pending'
+    if ($Identity -eq 'verified') { $result.observedTip | Should -BeExactly ('c' * 40) }
+    else { Should -Invoke Get-ObservedPublicationRef -ModuleName Maester-AdoPublicationReversion -Times 0 -Exactly }
+    Should -Invoke Invoke-MaesterAdoPublicationReversion -Times 0 -Exactly
   }
 
   It 'canonicalizes the provider username while keeping the exact verified repository path' -ForEach @(
