@@ -10,6 +10,14 @@ Minimal promises complete app-only, license, workload or test coverage.
 default-off capabilities. A mail recipient alone grants and sends nothing.
 Existing grants are retained, even after selecting a smaller profile. A grant does not add a delivery step.
 
+## Optional Maester 3.0 Graph checks
+
+The broad default assessment excludes two families that require new application
+roles. `CIS.M365.5.3.2` and `CIS.M365.5.3.3` use `AccessReview.Read.All`.
+`MT.1238` through `MT.1251` use `DeviceManagementApps.Read.All`. Set the pipeline variable `MAESTER_ENABLE_ADDITIONAL_GRAPH_CHECKS=true` to select these checks.
+An administrator can grant those roles separately to the runtime identity after
+review. Enabling the checks grants no permissions.
+
 ## Administrator sign-in
 
 Follow [administrator sign-in](operator-authentication.md) for standard
