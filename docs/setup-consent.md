@@ -1,66 +1,26 @@
 # Reviewed setup and federation consent
 
-The runtime uses Maester 3.0.0. The existing 2.2.0 permission profile contract remains the basis of consent. Shared hooks 4.5.2 are
+The runtime uses Maester 3.0.0. The existing 2.2.0 permission profile contract remains the basis of consent. Shared hooks 4.6.0 are
 vendored at the exact source revision in [the component lockfile](../azd-components.lock.json).
-The separate delegated-session coordinator 1.2.0 is pinned to Reference revision
-`7a9acb61881b9be057f17e8c39d97ca9f68c0679`. Both components have per-file lock hashes. The wizard preserves **Extended (19 read roles)** or **Minimal (8)** in the selected azd environment. Blank selects Extended. Selecting a profile does not grant permissions. Neither Extended nor
+The separate delegated-session coordinator 1.3.0 is pinned to Reference revision
+`a62e59c6d1e0bd519f8c2c9e82c2aa76fa70d345`. Both components have per-file lock hashes. The wizard preserves **Extended (19 read roles)** or **Minimal (8)** in the selected azd environment. Blank selects Extended. Selecting a profile does not grant permissions. Neither Extended nor
 Minimal promises complete app-only, license, workload or test coverage.
 
 `INCLUDE_MAIL_SEND` and `INCLUDE_REPORT_SETTINGS_WRITE` are independent,
 default-off capabilities. A mail recipient alone grants and sends nothing.
 Existing grants are retained, even after selecting a smaller profile. A grant does not add a delivery step.
 
-## Administrator prerequisite: setup public client
+## Administrator sign-in
 
-An administrator must separately create and consent a tenant-owned, single-tenant
-public-client application for interactive delegated setup. Configure its exact
-client ID as `MAESTER_SETUP_CLIENT_ID` and the operator's exact sign-in account
-as `MAESTER_SETUP_ACCOUNT`. Configure the **Mobile and desktop applications**
-public-client redirect exactly as `http://localhost`, as required by canonical
-setup-client verification. Require assignment on the enterprise application and
-assign only designated setup administrators or groups. Do not enable additional
-authentication flows to work around a failed normal browser or broker login.
-Follow the [pinned canonical administrator bootstrap instructions](https://github.com/nathanmcnulty/azd-reference/blob/7a9acb61881b9be057f17e8c39d97ca9f68c0679/docs/maester-consent-flow.md#one-time-authorized-administrator-bootstrap).
-Setup never creates its own privileged setup client or consents itself, and
-rejects built-in shared clients and runtime/setup identity reuse. The runtime app
-is a separate federated Application service principal.
-
-The canonical delegated-session coordinator requires the exact selected tenant,
-client, account and complete selected scope union before any inventory or writes:
-
-- Core: Application.Read.All, AppRoleAssignment.ReadWrite.All, Directory.Read.All
-- Selected runtime-application bootstrap: additionally Application.ReadWrite.All
-- Selected Teams: additionally RoleManagement.ReadWrite.Directory
-- Selected Easy Auth: additionally Application.ReadWrite.All,
-  DelegatedPermissionGrant.ReadWrite.All and Group.Read.All
-
-Bootstrap requests this full union upfront, including the later selected access
-features. Keep `MAESTER_SETUP_INCLUDE_RUNTIME_BOOTSTRAP=true` for every pass in
-a fresh-bootstrap workflow, or pass `-IncludeRuntimeApplicationBootstrap` on
-subsequent access passes. An existing fully prepared runtime can omit bootstrap
-scope unless Easy Auth needs it. No retries add scopes or reconnect at a write
-boundary. An interactive browser login is separately opt-in with
-`-AllowInteractiveGraphLogin`; replacing an unrelated session also requires
-`-AllowGraphContextReplacement`. Start in a fresh `pwsh -NoProfile` process.
-Maester requires `ContextScope Process` and refuses an inherited non-Process
-context even when replacement is approved. The coordinator does not call
-Disconnect or delete cached authentication. However, Microsoft Graph SDK 2.41
-still touches its shared `~/.mg` authentication record and may remove that record
-on an authentication failure; Process is not a complete filesystem-isolation
-promise. The coordinator requests browser authentication, not device code, but
-the SDK can internally fall back to device code. Stop an unexpected device-code
-prompt and review the shared-record effect with the operator before sign-in.
-
-Directory.Read.All covers direct directory-role-assignment inventory according
-to the [official unifiedRoleAssignments permission table](https://learn.microsoft.com/graph/api/rbacapplication-list-roleassignments?view=graph-rest-1.0).
-The operator also needs a supported directory role and appropriate Azure/ADO,
-Exchange and workload authority for the selected operations. These delegated
-setup scopes are never assigned to the runtime application.
-
+Follow [administrator sign-in](operator-authentication.md) for standard
+Microsoft Graph PowerShell and the scope union for selected setup features.
+Existing application and pipeline approvals bind the observed SDK client,
+the operator and the exact deployment target. Generate a fresh plan when
+changing the operator session.
 
 ## Interactive teardown
 
-Run `azd down` in an interactive terminal and omit `--no-prompt`. When external cleanup records remain, hooks 4.5.2 refuses the interactive path in CI, with `AZD_NON_INTERACTIVE=true`, or when stdin is redirected, before removing owned locks or Azure resources. The guard checks actual prompt availability; it does not promise that `--no-prompt` is exposed to shell hooks as an environment signal. `-PlanOnly` remains a read-only preview. If Azure is removed before external cleanup is declined or blocked, receipts remain. Recover in an interactive terminal with the original anchors: `./scripts/Run-AzdPostDown.ps1 -EnvironmentName <original-environment> -TenantId <original-tenant> -SubscriptionId <original-subscription> -InteractiveConsent`. This can select a fresh normal-browser login if needed, then separately asks approval for the fresh cleanup plan. Deliberate noninteractive cleanup remains supported with an already verified Graph `Process` context in that same PowerShell process and a fresh exact `-ApprovedPlanHash`; the parent shell's context is not transferred and the reviewed scope union is unchanged.
+Run `azd down` in an interactive terminal and omit `--no-prompt`. When external cleanup records remain, hooks 4.6.0 refuses the interactive path in CI, with `AZD_NON_INTERACTIVE=true`, or when stdin is redirected, before removing owned locks or Azure resources. The guard checks actual prompt availability; it does not promise that `--no-prompt` is exposed to shell hooks as an environment signal. `-PlanOnly` remains a read-only preview. If Azure is removed before external cleanup is declined or blocked, receipts remain. Recover in an interactive terminal with the original anchors: `./scripts/Run-AzdPostDown.ps1 -EnvironmentName <original-environment> -TenantId <original-tenant> -SubscriptionId <original-subscription> -InteractiveConsent`. This can select a fresh normal-browser login if needed, then separately asks approval for the fresh cleanup plan. Deliberate noninteractive cleanup remains supported with a matching Graph SDK context and a fresh exact `-ApprovedPlanHash`. A Process context must be established in the PowerShell process running the command.
 
 ## Phase 1: bootstrap exact runtime identities
 

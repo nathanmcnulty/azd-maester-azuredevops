@@ -44,17 +44,13 @@ Describe 'Maester assessment profile selection' {
     }
   }
 
-  It 'rejects missing or default setup-client identity before persistence' -ForEach @(
-    @{ client = ''; account = 'admin@example.com' },
-    @{ client = '14d82eec-204b-4c2f-b7e8-296a70dab67e'; account = 'admin@example.com' },
-    @{ client = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; account = '' }
-  ) {
-    InModuleScope Maester-UpWizard -Parameters @{ client = $client; account = $account } {
+  It 'configures the wizard without a delegated client ID' {
+    InModuleScope Maester-UpWizard {
       Mock Test-InteractiveWizard { $false }
-      Mock Get-AzdEnvironmentValues { @{ AZDO_ORGANIZATION = 'org'; AZDO_PROJECT = 'project'; AZDO_REPOSITORY = 'repo'; MAESTER_SETUP_CLIENT_ID = $client; MAESTER_SETUP_ACCOUNT = $account } }
+      Mock Get-AzdEnvironmentValues { @{} }
       Mock Set-AzdEnvValueStrict {}
-      { Invoke-MaesterUpWizard -SolutionName azure-devops -SubscriptionId '11111111-1111-4111-8111-111111111111' } | Should -Throw
-      Should -Invoke Set-AzdEnvValueStrict -Times 0
+      Invoke-MaesterUpWizard -SolutionName automation-account -SubscriptionId '11111111-1111-4111-8111-111111111111'
+      Should -Invoke Set-AzdEnvValueStrict -Times 0 -Exactly -ParameterFilter { $Name -eq 'MAESTER_SETUP_CLIENT_ID' }
     }
   }
 }

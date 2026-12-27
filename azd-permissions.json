@@ -445,7 +445,7 @@
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "3ba2bf849fa0d39f2be15fb6cf3be9f87e18598baca3a34b65e5263f7c1aeda5"
+          "sha256": "73a8be10bd1cfa5bdb9d3537e90aa709d725cc268099def1b11915a97cfd3898"
         }
       ]
     },
@@ -471,7 +471,7 @@
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "3ba2bf849fa0d39f2be15fb6cf3be9f87e18598baca3a34b65e5263f7c1aeda5"
+          "sha256": "73a8be10bd1cfa5bdb9d3537e90aa709d725cc268099def1b11915a97cfd3898"
         }
       ]
     },
@@ -484,24 +484,24 @@
       "feature": "core",
       "defaultEnabled": true,
       "scope": "tenant",
-      "rationale": "Apply only explicitly approved missing federated Application service-principal application-role assignments. These delegated scopes belong to the separately administrator-bootstrapped public setup client, never to the federated runtime Application service principal. Selection does not approve any consent expansion.",
+      "rationale": "Apply only explicitly approved missing federated Application service-principal application-role assignments. These delegated scopes belong to the selected Microsoft Graph PowerShell session, never to the federated runtime Application service principal. Selection does not approve any consent expansion.",
       "evidenceState": "code",
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "de3b961131222a3d832938374f914cb1fd88a689298117a0089164d52d39aaa6"
+          "sha256": "78c2dbe90d64dc750c1f8f52742614a0d8e98a6b840d042e70c43575e1ca9262"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "3ba2bf849fa0d39f2be15fb6cf3be9f87e18598baca3a34b65e5263f7c1aeda5"
+          "sha256": "73a8be10bd1cfa5bdb9d3537e90aa709d725cc268099def1b11915a97cfd3898"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
+          "sha256": "9bf50759f1bb615746fbe9467dc456d275ce65a007785d65660968a0a7b5e687"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "ff8795f52314610c8fccb63dd6242aa4fd51476cec713fa8524ab2bdaf93cc17"
         }
       ]
     },
@@ -514,24 +514,24 @@
       "feature": "core",
       "defaultEnabled": true,
       "scope": "tenant",
-      "rationale": "Read the selected tenant-owned setup client, target federated Application service principal, and resource application roles. These delegated scopes belong to the separately administrator-bootstrapped public setup client, never to the federated runtime Application service principal. Selection does not approve any consent expansion.",
+      "rationale": "Read the target federated Application service principal, and resource application roles. These delegated scopes belong to the selected Microsoft Graph PowerShell session, never to the federated runtime Application service principal. Selection does not approve any consent expansion.",
       "evidenceState": "code",
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "de3b961131222a3d832938374f914cb1fd88a689298117a0089164d52d39aaa6"
+          "sha256": "78c2dbe90d64dc750c1f8f52742614a0d8e98a6b840d042e70c43575e1ca9262"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "3ba2bf849fa0d39f2be15fb6cf3be9f87e18598baca3a34b65e5263f7c1aeda5"
+          "sha256": "73a8be10bd1cfa5bdb9d3537e90aa709d725cc268099def1b11915a97cfd3898"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
+          "sha256": "9bf50759f1bb615746fbe9467dc456d275ce65a007785d65660968a0a7b5e687"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "ff8795f52314610c8fccb63dd6242aa4fd51476cec713fa8524ab2bdaf93cc17"
         }
       ]
     },
@@ -549,19 +549,19 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "de3b961131222a3d832938374f914cb1fd88a689298117a0089164d52d39aaa6"
+          "sha256": "78c2dbe90d64dc750c1f8f52742614a0d8e98a6b840d042e70c43575e1ca9262"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "3ba2bf849fa0d39f2be15fb6cf3be9f87e18598baca3a34b65e5263f7c1aeda5"
+          "sha256": "73a8be10bd1cfa5bdb9d3537e90aa709d725cc268099def1b11915a97cfd3898"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
+          "sha256": "9bf50759f1bb615746fbe9467dc456d275ce65a007785d65660968a0a7b5e687"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "ff8795f52314610c8fccb63dd6242aa4fd51476cec713fa8524ab2bdaf93cc17"
         }
       ]
     },
@@ -574,24 +574,24 @@
       "feature": "webapp",
       "defaultEnabled": false,
       "scope": "tenant",
-      "rationale": "Selected only with the optional Web App to inspect and apply the reviewed tenant-wide Easy Auth delegated-scope delta. These delegated scopes belong to the separately administrator-bootstrapped public setup client, never to the federated runtime Application service principal. Selection does not approve any consent expansion.",
+      "rationale": "Selected only with the optional Web App to inspect and apply the reviewed tenant-wide Easy Auth delegated-scope delta. These delegated scopes belong to the selected Microsoft Graph PowerShell session, never to the federated runtime Application service principal. Selection does not approve any consent expansion.",
       "evidenceState": "code",
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "de3b961131222a3d832938374f914cb1fd88a689298117a0089164d52d39aaa6"
+          "sha256": "78c2dbe90d64dc750c1f8f52742614a0d8e98a6b840d042e70c43575e1ca9262"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "3ba2bf849fa0d39f2be15fb6cf3be9f87e18598baca3a34b65e5263f7c1aeda5"
+          "sha256": "73a8be10bd1cfa5bdb9d3537e90aa709d725cc268099def1b11915a97cfd3898"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
+          "sha256": "9bf50759f1bb615746fbe9467dc456d275ce65a007785d65660968a0a7b5e687"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "ff8795f52314610c8fccb63dd6242aa4fd51476cec713fa8524ab2bdaf93cc17"
         }
       ]
     },
@@ -604,24 +604,24 @@
       "feature": "core",
       "defaultEnabled": true,
       "scope": "tenant",
-      "rationale": "Read tenant and directory identity data for the bound setup session and selected resources. These delegated scopes belong to the separately administrator-bootstrapped public setup client, never to the federated runtime Application service principal. Selection does not approve any consent expansion. Also supports direct unifiedRoleAssignment inventory for bootstrap review; the operator must hold a supported Entra directory role.",
+      "rationale": "Read tenant and directory identity data for the bound setup session and selected resources. These delegated scopes belong to the selected Microsoft Graph PowerShell session, never to the federated runtime Application service principal. Selection does not approve any consent expansion. Also supports direct unifiedRoleAssignment inventory for bootstrap review; the operator must hold a supported Entra directory role.",
       "evidenceState": "code",
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "de3b961131222a3d832938374f914cb1fd88a689298117a0089164d52d39aaa6"
+          "sha256": "78c2dbe90d64dc750c1f8f52742614a0d8e98a6b840d042e70c43575e1ca9262"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "3ba2bf849fa0d39f2be15fb6cf3be9f87e18598baca3a34b65e5263f7c1aeda5"
+          "sha256": "73a8be10bd1cfa5bdb9d3537e90aa709d725cc268099def1b11915a97cfd3898"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
+          "sha256": "9bf50759f1bb615746fbe9467dc456d275ce65a007785d65660968a0a7b5e687"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "ff8795f52314610c8fccb63dd6242aa4fd51476cec713fa8524ab2bdaf93cc17"
         }
       ]
     },
@@ -634,24 +634,24 @@
       "feature": "webapp",
       "defaultEnabled": false,
       "scope": "tenant",
-      "rationale": "Selected only with the optional Web App to resolve and verify its exact security group before planning. These delegated scopes belong to the separately administrator-bootstrapped public setup client, never to the federated runtime Application service principal. Selection does not approve any consent expansion.",
+      "rationale": "Selected only with the optional Web App to resolve and verify its exact security group before planning. These delegated scopes belong to the selected Microsoft Graph PowerShell session, never to the federated runtime Application service principal. Selection does not approve any consent expansion.",
       "evidenceState": "code",
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "de3b961131222a3d832938374f914cb1fd88a689298117a0089164d52d39aaa6"
+          "sha256": "78c2dbe90d64dc750c1f8f52742614a0d8e98a6b840d042e70c43575e1ca9262"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "3ba2bf849fa0d39f2be15fb6cf3be9f87e18598baca3a34b65e5263f7c1aeda5"
+          "sha256": "73a8be10bd1cfa5bdb9d3537e90aa709d725cc268099def1b11915a97cfd3898"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
+          "sha256": "9bf50759f1bb615746fbe9467dc456d275ce65a007785d65660968a0a7b5e687"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "ff8795f52314610c8fccb63dd6242aa4fd51476cec713fa8524ab2bdaf93cc17"
         }
       ]
     },
@@ -664,24 +664,24 @@
       "feature": "teams",
       "defaultEnabled": false,
       "scope": "tenant",
-      "rationale": "Selected only with Teams setup to inspect and apply the reviewed built-in Teams Reader directory-role assignment. These delegated scopes belong to the separately administrator-bootstrapped public setup client, never to the federated runtime Application service principal. Selection does not approve any consent expansion.",
+      "rationale": "Selected only with Teams setup to inspect and apply the reviewed built-in Teams Reader directory-role assignment. These delegated scopes belong to the selected Microsoft Graph PowerShell session, never to the federated runtime Application service principal. Selection does not approve any consent expansion.",
       "evidenceState": "code",
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-SetupHelpers.psm1",
-          "sha256": "de3b961131222a3d832938374f914cb1fd88a689298117a0089164d52d39aaa6"
+          "sha256": "78c2dbe90d64dc750c1f8f52742614a0d8e98a6b840d042e70c43575e1ca9262"
         },
         {
           "path": "scripts/Setup-PostDeploy.ps1",
-          "sha256": "3ba2bf849fa0d39f2be15fb6cf3be9f87e18598baca3a34b65e5263f7c1aeda5"
+          "sha256": "73a8be10bd1cfa5bdb9d3537e90aa709d725cc268099def1b11915a97cfd3898"
         },
         {
           "path": "scripts/Maester-SetupConsent.psm1",
-          "sha256": "907839832e5270500a54ef27a2de8b8e361fd6673cb59c4e91599af59d516e52"
+          "sha256": "9bf50759f1bb615746fbe9467dc456d275ce65a007785d65660968a0a7b5e687"
         },
         {
           "path": "scripts/Maester-AdoBootstrap.psm1",
-          "sha256": "34dbb36a217d623647f2af4126a01a1f9ef9809a645c5cf8f52ba788b382649f"
+          "sha256": "ff8795f52314610c8fccb63dd6242aa4fd51476cec713fa8524ab2bdaf93cc17"
         }
       ]
     },
@@ -699,7 +699,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-PreDownCleanup.psm1",
-          "sha256": "6c61a30b2008eef22746ea9d2a3b452239053a4e5cd7b51bb27c261711e5565f"
+          "sha256": "fe32b8b04a532bbdcf5303ab3d82db2a47ad42c6e85f56c04026707626af22b6"
         },
         {
           "path": "scripts/Run-AzdPostDown.ps1",
@@ -721,7 +721,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-PreDownCleanup.psm1",
-          "sha256": "6c61a30b2008eef22746ea9d2a3b452239053a4e5cd7b51bb27c261711e5565f"
+          "sha256": "fe32b8b04a532bbdcf5303ab3d82db2a47ad42c6e85f56c04026707626af22b6"
         },
         {
           "path": "scripts/Run-AzdPostDown.ps1",
@@ -743,7 +743,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-PreDownCleanup.psm1",
-          "sha256": "6c61a30b2008eef22746ea9d2a3b452239053a4e5cd7b51bb27c261711e5565f"
+          "sha256": "fe32b8b04a532bbdcf5303ab3d82db2a47ad42c6e85f56c04026707626af22b6"
         },
         {
           "path": "scripts/Run-AzdPostDown.ps1",
@@ -765,7 +765,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-PreDownCleanup.psm1",
-          "sha256": "6c61a30b2008eef22746ea9d2a3b452239053a4e5cd7b51bb27c261711e5565f"
+          "sha256": "fe32b8b04a532bbdcf5303ab3d82db2a47ad42c6e85f56c04026707626af22b6"
         },
         {
           "path": "scripts/Run-AzdPostDown.ps1",
@@ -787,7 +787,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-PreDownCleanup.psm1",
-          "sha256": "6c61a30b2008eef22746ea9d2a3b452239053a4e5cd7b51bb27c261711e5565f"
+          "sha256": "fe32b8b04a532bbdcf5303ab3d82db2a47ad42c6e85f56c04026707626af22b6"
         },
         {
           "path": "scripts/Run-AzdPostDown.ps1",
@@ -809,7 +809,7 @@
       "evidence": [
         {
           "path": "scripts/vendor/Azd.MaesterHooks/Maester-PreDownCleanup.psm1",
-          "sha256": "6c61a30b2008eef22746ea9d2a3b452239053a4e5cd7b51bb27c261711e5565f"
+          "sha256": "fe32b8b04a532bbdcf5303ab3d82db2a47ad42c6e85f56c04026707626af22b6"
         },
         {
           "path": "scripts/Run-AzdPostDown.ps1",

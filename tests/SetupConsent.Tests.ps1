@@ -10,6 +10,8 @@ BeforeAll {
 Describe 'Reviewed deployment setup access (offline)' {
   BeforeAll {
     InModuleScope Maester-SetupConsent {
+      function script:Get-MaesterGraphSetupAccount { param($TenantId) $env:MAESTER_SETUP_ACCOUNT }
+      function script:Get-MaesterGraphSetupClientId { param($TenantId) '99999999-9999-4999-8999-999999999999' }
       function script:Invoke-GraphRestRequest { param($Method, $Uri, $Body) }
       function script:Get-MaesterAdoIdentity { }
       function script:Get-MaesterAdoAccessDelta { param($Identity, $Parameters, $Pipeline) }
@@ -570,7 +572,7 @@ Describe 'Consumer setup entrypoint contract' {
     [regex]::Matches($setup, 'Assert-GraphAccess -TenantId').Count | Should -Be 1
     $setup | Should -Match 'Get-MaesterSetupScopes -IncludeTeams:\$IncludeTeams -IncludeWebApp:\$includeWebApp'
     $setup | Should -Not -Match 'Invoke-MgGraphRequest|Connect-MgGraphSilent|Directory.AccessAsUser.All'
-    $setup | Should -Match '-ClientId \$env:MAESTER_SETUP_CLIENT_ID -ExpectedAccount \$env:MAESTER_SETUP_ACCOUNT'
+    $setup | Should -Not -Match 'MAESTER_SETUP_CLIENT_ID|Assert-GraphAccess[^\r\n]*-ClientId'
     $setup | Should -Match 'AllowContextReplacement:\$AllowGraphContextReplacement'
   }
   It 'offers only the locked Minimal and Extended profiles' {

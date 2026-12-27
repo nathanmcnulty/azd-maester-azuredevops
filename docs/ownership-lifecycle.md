@@ -36,7 +36,7 @@ Successful full down retains the ownership receipts. Reprovisioning the same env
 
 ## Interactive down and recovery
 
-Run `azd down` in an interactive terminal and omit `--no-prompt`. Hooks 4.5.2 checks actual prompt availability before owned lock removal when external cleanup records remain; it does not promise a shell-hook environment signal for `--no-prompt`. `-PlanOnly` stays read-only. If Azure is removed before cleanup is declined or blocked, receipts remain. External PostDown cleanup requires a typed ARM absence response for the exact bound group and any recorded runtime resource. Recover using `./scripts/Run-AzdPostDown.ps1 -EnvironmentName <original-environment> -TenantId <original-tenant> -SubscriptionId <original-subscription> -InteractiveConsent` in an interactive terminal. It can select a fresh normal-browser login if needed, then separately asks approval for the fresh cleanup plan. A deliberate noninteractive retry needs an already verified Graph `Process` context and fresh exact `-ApprovedPlanHash` in the same PowerShell process; azd does not transfer the parent shell's context, and the reviewed scope union is unchanged.
+Run `azd down` in an interactive terminal and omit `--no-prompt`. Hooks 4.6.0 checks actual prompt availability before owned lock removal when external cleanup records remain; it does not promise a shell-hook environment signal for `--no-prompt`. `-PlanOnly` stays read-only. If Azure is removed before cleanup is declined or blocked, receipts remain. External PostDown cleanup requires a typed ARM absence response for the exact bound group and any recorded runtime resource. Recover using `./scripts/Run-AzdPostDown.ps1 -EnvironmentName <original-environment> -TenantId <original-tenant> -SubscriptionId <original-subscription> -InteractiveConsent` in an interactive terminal. It can select a fresh normal-browser login if needed, then separately asks approval for the fresh cleanup plan. A deliberate noninteractive retry needs an already verified Graph `Process` context and fresh exact `-ApprovedPlanHash` in the same PowerShell process; azd does not transfer the parent shell's context, and the reviewed scope union is unchanged.
 
 ## Offline coverage and live boundary
 
@@ -46,7 +46,7 @@ Those tests establish the local ownership algorithm and actual hook control flow
 
 ## Dedicated-object boundary
 
-Deployment-owned applications, identities and Azure DevOps objects must remain dedicated throughout their lifetime. Do not repurpose, share or concurrently edit them. Cleanup checks the reviewed configuration fields and dependencies; it does not inventory every possible application property or downstream reference and cannot guarantee detection of arbitrary later reuse. The separately administered setup client remains outside this ownership boundary.
+Deployment-owned applications, identities and Azure DevOps objects must remain dedicated throughout their lifetime. Do not repurpose, share or concurrently edit them. Cleanup checks the reviewed configuration fields and dependencies; it does not inventory every possible application property or downstream reference and cannot guarantee detection of arbitrary later reuse. The Microsoft Graph Command Line Tools client and any historical operator setup client remain outside this ownership boundary.
 
 The fresh pipeline-preparation stage records publication and the returned exact
 pipeline ID before the separate access plan is approved. Owned endpoint and

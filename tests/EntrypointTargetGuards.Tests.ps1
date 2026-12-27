@@ -138,21 +138,13 @@ Describe 'Actual setup and pipeline target control flow (offline)' {
     $global:AdoGuardFixture.Builds | Should -Be 1
     $global:AdoGuardFixture.AzTokens | Should -Be 0
   }
-  It 'uses the verified selected Az fallback with an explicit tenant when the CLI token is unavailable' {
+  It 'requires the Azure DevOps CLI token before connecting or starting a build' {
     $global:AdoGuardFixture.NoCliToken=$true
-    $result = & $script:pipelinePath -SubscriptionId $SubscriptionId -TenantId $TenantId -AdoOrganization org -AdoProject project -PipelineName offline -PassThru
-    $result.ValidationPassed | Should -BeTrue
-    $global:AdoGuardFixture.AzTokens | Should -Be 1
-    $global:AdoGuardFixture.AzTokenTenant | Should -Be $TenantId
-    $global:AdoGuardFixture.Builds | Should -Be 1
-    $global:AdoGuardFixture.AuthCalls | Should -Be 0
-  }
-  It 'rejects a mismatched returned Az fallback context before acquiring its token or starting a build' {
-    $global:AdoGuardFixture.NoCliToken=$true
-    $global:AdoGuardFixture.Context.Tenant.Id='99999999-9999-4999-8999-999999999999'
-    { & $script:pipelinePath -SubscriptionId $SubscriptionId -TenantId $TenantId -AdoOrganization org -AdoProject project -PipelineName offline } | Should -Throw '*Could not acquire*'
+    { & $script:pipelinePath -SubscriptionId $SubscriptionId -TenantId $TenantId -AdoOrganization org -AdoProject project -PipelineName offline } | Should -Throw '*Sign in to Azure CLI*'
+    $global:AdoGuardFixture.AdoConnections | Should -Be 0
     $global:AdoGuardFixture.Builds | Should -Be 0
     $global:AdoGuardFixture.AzTokens | Should -Be 0
+    $global:AdoGuardFixture.AuthCalls | Should -Be 0
   }
   It 'preserves execution failure instead of calling it successful validation' {
     $global:AdoGuardFixture.Result='canceled'

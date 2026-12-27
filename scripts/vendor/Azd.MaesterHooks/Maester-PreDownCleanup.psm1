@@ -332,10 +332,10 @@ function Initialize-MaesterCleanupGraph {
   param($Journal, [switch]$AllowInteractiveGraphLogin, [switch]$AllowGraphContextReplacement, [switch]$RecoveryReadOnly)
   $binding = $Journal.binding
   $ambientClient = if (Get-Command Get-MgContext -ErrorAction SilentlyContinue) { [string](Get-MaesterCleanupField (Get-MgContext) 'ClientId') } else { '' }
-  $currentClient = if ($env:MAESTER_SETUP_CLIENT_ID) { $env:MAESTER_SETUP_CLIENT_ID } else { $binding.setupClientId }
   $selectedScopes = if ($RecoveryReadOnly) { @('Application.Read.All','Directory.Read.All') } else { @(Get-MaesterCleanupScopes $Journal) }
-  if (-not $RecoveryReadOnly) { Write-Host "Postdown selected delegated Graph scopes (Process context): $($selectedScopes -join ', ')" }
-  Assert-GraphAccess -TenantId $binding.tenantId -ClientId $currentClient -ExpectedAccount $env:MAESTER_SETUP_ACCOUNT -Scopes $selectedScopes -AllowInteractive:$AllowInteractiveGraphLogin -AllowContextReplacement:$AllowGraphContextReplacement
+  if (-not $RecoveryReadOnly) { Write-Host "Postdown selected delegated Graph scopes: $($selectedScopes -join ', ')" }
+  Assert-GraphAccess -TenantId $binding.tenantId -SubscriptionId $binding.subscriptionId -Scopes $selectedScopes -AllowInteractive:$AllowInteractiveGraphLogin -AllowContextReplacement:$AllowGraphContextReplacement
+  $currentClient = Get-MaesterGraphSetupClientId -TenantId $binding.tenantId
   $clients = @($binding.setupClientId, $currentClient, $ambientClient | Where-Object { $_ } | Sort-Object -Unique)
   $protectedIds = @()
   foreach ($client in $clients) {

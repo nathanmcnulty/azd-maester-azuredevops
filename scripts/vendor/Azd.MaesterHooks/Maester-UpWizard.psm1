@@ -324,20 +324,6 @@ function Read-SecurityGroupObjectId {
   }
 }
 
-function Read-MaesterSetupIdentity {
-  [CmdletBinding()]
-  param([Parameter(Mandatory)]$Values, [Parameter(Mandatory)][bool]$InteractiveWizard)
-
-  $clientId = Read-TextChoice -Prompt 'Tenant-owned setup application client ID (administrator bootstrap required)' -CurrentValue (Get-AzdEnvironmentValue -Values $Values -Name 'MAESTER_SETUP_CLIENT_ID') -AllowEmpty $false -InteractiveWizard $InteractiveWizard
-  $account = Read-TextChoice -Prompt 'Setup administrator account UPN' -CurrentValue (Get-AzdEnvironmentValue -Values $Values -Name 'MAESTER_SETUP_ACCOUNT') -AllowEmpty $false -InteractiveWizard $InteractiveWizard
-  $clientGuid = [guid]::Empty
-  if (-not [guid]::TryParse($clientId, [ref]$clientGuid) -or $clientGuid -eq [guid]::Empty -or
-      $clientGuid -eq [guid]'14d82eec-204b-4c2f-b7e8-296a70dab67e' -or $account -notmatch '^[^@\s]+@[^@\s]+$') {
-    throw 'MAESTER_SETUP_CLIENT_ID must identify your tenant-owned setup public client, and MAESTER_SETUP_ACCOUNT must be an explicit administrator UPN.'
-  }
-  return @{ ClientId = $clientGuid.ToString(); Account = $account }
-}
-
 function ConvertFrom-AzureScopes {
   param(
     [Parameter(Mandatory = $false)]
@@ -563,7 +549,6 @@ function Invoke-MaesterUpWizard {
     -ExistingScopes $azureScopesCurrent `
     -ResourceTypeName $SolutionName
 
-  $setupIdentity = Read-MaesterSetupIdentity -Values $envValues -InteractiveWizard $interactiveWizard
   if ($MaesterVersion -ceq '2.2.0') {
     $currentValues = Get-AzdEnvironmentValues @environmentRead
     $currentProfile = Resolve-Maester22PermissionProfile $currentValues['PERMISSION_PROFILE']
@@ -585,8 +570,6 @@ function Invoke-MaesterUpWizard {
   Set-AzdEnvValueStrict -Name 'INCLUDE_TEAMS' -Value $includeTeams.ToString().ToLower()
   Set-AzdEnvValueStrict -Name 'INCLUDE_AZURE' -Value $includeAzure.ToString().ToLower()
   Set-AzdEnvValueStrict -Name 'WEB_APP_SKU' -Value $webAppSku
-  Set-AzdEnvValueStrict -Name 'MAESTER_SETUP_CLIENT_ID' -Value $setupIdentity.ClientId
-  Set-AzdEnvValueStrict -Name 'MAESTER_SETUP_ACCOUNT' -Value $setupIdentity.Account
   Set-AzdEnvValueStrict -Name 'PERMISSION_PROFILE' -Value $permissionProfile
   Set-AzdEnvValueStrict -Name 'INCLUDE_REPORT_SETTINGS_WRITE' -Value $reportSettingsWrite.ToString().ToLower()
   Set-AzdEnvValueStrict -Name 'MAIL_RECIPIENT' -Value $mailRecipient

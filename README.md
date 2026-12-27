@@ -24,14 +24,7 @@ After `azd init -t nathanmcnulty/azd-maester-azuredevops`, run from the template
 For offline repository checks, see [the development validation guide](docs/development.md).
 For pipeline failures and report readback, see [assessment diagnostics](docs/assessment-diagnostics.md).
 
-Before setup, an administrator must prepare the dedicated setup public client.
-Postprovision is read-only by default. Fresh runtime identity creation uses
-separately reviewed bootstrap stages, followed by an approved unrun-pipeline
-preparation stage. Access changes then require a fresh aggregate plan hash
-bound to that exact pipeline ID. Follow [setup and consent](docs/setup-consent.md)
-for the complete scope union, bootstrap and apply commands. Existing runtime
-identities keep workload federation and do not receive permission-management
-authority.
+Follow the [administrator sign-in steps](docs/operator-authentication.md) before setup.
 
 ## Troubleshoot sign-in before provisioning
 
@@ -98,11 +91,11 @@ During interactive `azd up`, the preprovision wizard prompts for:
 - Azure RBAC scopes (when Azure is enabled)
 - Azure DevOps organization/project (required)
 - Separate default-off mail and report-write choices
-- Dedicated setup client/account and optional mail recipient
+- Optional mail recipient
 
 Storage and App Service reports do not require the Microsoft Graph application
 role `Mail.Send`. Leave mail disabled when you only use those report destinations.
-The locked 2.2 pipeline has no email delivery step. Approved drift rejects a configured mail recipient.
+The pipeline has no email delivery step. Approved drift rejects a configured mail recipient.
 
 For fresh environments, `preprovision` creates the selected absent dedicated resource group and records its exact creation outcome. Existing groups are never silently adopted for cleanup.
 
@@ -165,7 +158,7 @@ The Azure DevOps identity used for setup must have Code access in the organizati
 
 After Azure deletion, `scripts/Run-AzdPostDown.ps1` proves the bound group/runtime absent, previews the remaining exact external objects, and requires a new default-No confirmation or current plan hash before deletion. Unknown outcomes, foreign dependencies and unsupported restoration of shared changes block cleanup and retain the journal for retry. A generic `--force` does not approve either hook's plan.
 
-Preserve both `.azure/<env>/maester-*-ownership.json` receipts until cleanup is verified. The separately administrator-created setup client and access group remain external prerequisites. Deleting owned accounts removes their stored contents; owned ADO definition deletion also removes associated builds/history/artifacts. See [ownership and recovery limits](docs/ownership-lifecycle.md) before teardown. Live before/after acceptance is still required.
+Preserve both `.azure/<env>/maester-*-ownership.json` receipts until cleanup is verified. The Graph SDK client and selected report access group are outside deployment ownership. Deleting owned accounts removes their stored contents; owned ADO definition deletion also removes associated builds/history/artifacts. See [ownership and recovery limits](docs/ownership-lifecycle.md) before teardown. Live before/after acceptance is still required.
 
 ## Notes
 

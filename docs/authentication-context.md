@@ -23,4 +23,7 @@ credential-cache files, or unredacted authentication logs. The post-provision
 context regression tests provide offline boundary evidence; they do not
 prove the reported MFA failure is resolved.
 
-Microsoft Graph delegated setup uses the separately configured tenant-owned public client and canonical exact-tenant/client/account/scope coordinator. Azure CLI Graph tokens and shared SDK clients are not substitutes. See [setup consent](setup-consent.md) for the complete selected union and staged runtime bootstrap.
+Microsoft Graph delegated setup uses the standard SDK client and verifies the
+selected tenant, account and required scopes. Azure DevOps and ARM use Azure CLI
+credentials for the selected tenant and subscription. See
+[administrator sign-in](operator-authentication.md).
