@@ -39,7 +39,7 @@ Describe 'Inert fixture' {
     $second.ManifestSha256 | Should -BeExactly $built.ManifestSha256
     $verified = Read-MaesterCustomPackage $destination $built.ManifestSha256
     $verified.Manifest.Host | Should -BeExactly 'azure-devops'
-    $verified.Manifest.Maester | Should -BeExactly '2.2.0'
+    $verified.Manifest.Maester | Should -BeExactly '3.0.0'
     $verified.Manifest.ArchiveSha256 | Should -BeExactly $built.ArchiveSha256
   }
 
@@ -94,7 +94,8 @@ Describe 'Inert fixture' {
   }
 
   It 'rejects incompatible runtime metadata and a foreign host before discovery' -ForEach @(
-    @{ Key = 'Maester'; Value = '2.3.0' },
+    @{ Key = 'Maester'; Value = '2.2.0' },
+    @{ Key = 'SchemaVersion'; Value = 1 },
     @{ Key = 'Pester'; Value = '5.7.1' },
     @{ Key = 'PowerShellMinimum'; Value = '7.4' },
     @{ Key = 'Host'; Value = 'container-app-job' }
@@ -148,10 +149,13 @@ Describe 'Inert fixture' {
     $inventory = Add-MaesterCustomTests $package $composite
     $inventory['Custom/README.md'] | Should -BeExactly $hash
     Test-Path "$locked/notes.md" | Should -BeTrue
-    $packageCase = @{ ScriptBlockFile = "$composite/Custom/Arithmetic.Tests.ps1"; Id = 'CUSTOM.DEMO.1'; Result = 'Passed' }
+    $packageCase = @{ ScriptBlockFile = "$composite/Custom/Arithmetic.Tests.ps1"; Id = 'CUSTOM.DEMO.1'; Result = 'Passed'; Format = 'Pester'; ErrorRecord = @() }
     $lockedCase = @{ ScriptBlockFile = "$locked/Placeholder.Tests.ps1"; Id = 'LOCKED.1'; Result = 'Passed' }
-    $output = [pscustomobject]@{ Tests = @($lockedCase, $packageCase) }
+    $output = [pscustomobject]@{ CurrentVersion = [version]'3.0.0'; CatalogVersion = '3.0.0'; SchemaVersion = '2.1'; EndOfJson = 'EndOfJson'; Selection = @{ DryRun = $false }; Tests = @($lockedCase, $packageCase) }
     (Get-MaesterCustomEvidence $package @($output) $composite).ExecutedIds | Should -BeExactly 'CUSTOM.DEMO.1'
+    $output.CatalogVersion = '2.2.0'
+    { Get-MaesterCustomEvidence $package @($output) $composite } | Should -Throw '*custom.assessmentInvalid*'
+    $output.CatalogVersion = '3.0.0'
     $lockedCase.Id = 'custom.demo.1'
     { Get-MaesterCustomEvidence $package @($output) $composite } | Should -Throw '*custom.resultInventoryMismatch*'
     $lockedCase.Id = 'CUSTOM.DEMO.EXTRA'
@@ -186,55 +190,4 @@ Describe 'Inert fixture' {
     { Assert-MaesterCustomTarget $package $tenant $tenant $foreign } | Should -Throw '*custom.targetMismatch*'
   }
 
-}
-
-Describe 'Approved custom assessment artifacts' {
-  BeforeAll {
-    $root = Split-Path $PSScriptRoot -Parent
-    $customModule = Import-Module (Join-Path $root 'scripts/Maester.CustomTests.psm1') -Force -PassThru
-  }
-
-  It 'requires current, exact artifacts and reconciles structured counts' {
-    & $customModule {
-      param($OutputFolder)
-      $report = Join-Path $OutputFolder 'assessment.html'
-      $junit = Join-Path $OutputFolder 'pester.xml'
-      $foreign = Join-Path $OutputFolder 'foreign.html'
-      $result = [pscustomobject]@{
-        CurrentVersion = [version]'2.2.0'; EndOfJson = 'EndOfJson'; Result = 'Passed'; ErrorCount = 0
-        PassedCount = 1; FailedCount = 0; InvestigateCount = 0; SkippedCount = 0; NotRunCount = 0; TotalCount = 1
-        Tests = @([pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() })
-        OutputFiles = [pscustomobject]@{ OutputHtmlFile = $report }
-      }
-
-      { Assert-AzureDevOpsCustomAssessment @($result) 0 $junit $report } | Should -Throw '*custom.assessmentInvalid*'
-      '<testsuites tests="1" failures="0" errors="0" />' | Set-Content -LiteralPath $junit
-      '<html>Foreign output</html>' | Set-Content -LiteralPath $foreign
-      $result.OutputFiles.OutputHtmlFile = $foreign
-      { Assert-AzureDevOpsCustomAssessment @($result) 0 $junit $report } | Should -Throw '*custom.reportInvalid*'
-      $result.OutputFiles.OutputHtmlFile = $report
-      { Assert-AzureDevOpsCustomAssessment @($result) 0 $junit $report } | Should -Throw '*custom.reportInvalid*'
-      '<html>Exact output</html>' | Set-Content -LiteralPath $report
-
-      $accepted = Assert-AzureDevOpsCustomAssessment @($result) 0 $junit $report
-      $accepted.Path | Should -BeExactly $report
-      $accepted.FailedCount | Should -Be 0
-      $result.PassedCount = 0
-      { Assert-AzureDevOpsCustomAssessment @($result) 0 $junit $report } | Should -Throw '*custom.assessmentInvalid*'
-    } $TestDrive
-  }
-
-  It 'rejects an authorization-sensitive failed row without completion evidence in the custom lane' {
-    & $customModule {
-      $assertion = [Management.Automation.ErrorRecord]::new(
-        [Exception]::new('synthetic assertion'), 'PesterAssertionFailed', [Management.Automation.ErrorCategory]::InvalidResult, $null)
-      $assessment = [pscustomobject]@{
-        CurrentVersion = [version]'2.2.0'; EndOfJson = 'EndOfJson'; Result = 'Failed'; ErrorCount = 0
-        PassedCount = 0; FailedCount = 1; InvestigateCount = 0; SkippedCount = 0; NotRunCount = 0; TotalCount = 1
-        Tests = @([pscustomobject]@{ Id = 'MT.1070'; Result = 'Failed'; ErrorRecord = @($assertion); ResultDetail = @{} })
-      }
-      { Assert-AzureDevOpsCustomAssessment @($assessment) 1 'unused.xml' 'unused.html' } |
-        Should -Throw '*lacked completed policy evidence*'
-    }
-  }
 }

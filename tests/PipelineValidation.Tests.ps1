@@ -76,204 +76,13 @@ AfterAll { Remove-Item Function:\Invoke-ADOPSRestMethod -ErrorAction SilentlyCon
 
 Describe 'Maester assessment outcome boundary' {
   BeforeAll {
-    $runnerPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'scripts/Invoke-MaesterAzureDevOpsRun.ps1'
-    $parseErrors = $null
-    $ast = [Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$null, [ref]$parseErrors)
-    $parseErrors | Should -BeNullOrEmpty
-    $functionAst = $ast.Find({
-      param($node)
-      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-VerifiedMaesterFindingCount'
-    }, $true)
-    . ([scriptblock]::Create($functionAst.Extent.Text))
-    Import-Module (Join-Path (Split-Path $runnerPath) 'Maester.AssessmentAuthorization.psm1') -Force
-    $outputInitializer = $ast.Find({
+    $runner = Join-Path $PSScriptRoot '../scripts/Invoke-MaesterAzureDevOpsRun.ps1'
+    $ast = [Management.Automation.Language.Parser]::ParseFile($runner, [ref]$null, [ref]$null)
+    $initializer = $ast.Find({
       param($node)
       $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Initialize-MaesterPipelineOutputFolder'
     }, $true)
-    . ([scriptblock]::Create($outputInitializer.Extent.Text))
-    $policyAst = $ast.Find({
-      param($node)
-      $node -is [Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith('if ($failureCount -gt 0)')
-    }, $true)
-    $policyDecision = [scriptblock]::Create($policyAst.Extent.Text)
-  }
-
-  BeforeEach {
-    $path = Join-Path $TestDrive 'result.xml'
-    $assessment = [pscustomobject]@{
-      Result = 'Passed'; TotalCount = 1; PassedCount = 1; FailedCount = 0; ErrorCount = 0
-      InvestigateCount = 0; SkippedCount = 0; NotRunCount = 0; CurrentVersion = '2.2.0'; EndOfJson = 'EndOfJson'
-      Tests = @([pscustomobject]@{ Result = 'Passed'; ErrorRecord = @() })
-    }
-    Set-Content -LiteralPath $path -Value '<test-results failures="0" errors="0" />'
-  }
-
-  It 'distinguishes the MT.1024 request from unrelated or empty discovery at <Site>' -ForEach @(
-    @{ Site = 'exact-401'; Expected = '*could not read the Entra recommendations*'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 13; Status = 401; Blocked = $true }
-    @{ Site = 'exact-403'; Expected = '*could not read the Entra recommendations*'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 13; Status = 403; Blocked = $true }
-    @{ Site = 'empty-foreach'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Maester/Entra'; Line = 11; Status = 0; Blocked = $false }
-    @{ Site = 'foreign-file'; File = 'Test-EntraRecommendations.Tests.ps1'; Folder = 'Other/Entra'; Line = 13; Status = 401; Blocked = $false }
-    @{ Site = 'entitlement-403'; Expected = '*unauthorized or forbidden Graph read*'; Folder = 'Maester/Entra'; File = 'Test-MtEntitlementManagementValidResourceRoles.Tests.ps1'; Line = 3; Status = 403; Blocked = $true }
-    @{ Site = 'entitlement-404'; Folder = 'Maester/Entra'; File = 'Test-MtEntitlementManagementDeletedGroups.Tests.ps1'; Line = 3; Status = 404; Blocked = $false }
-    @{ Site = 'unrelated-403'; Folder = 'Maester/Entra'; File = 'Test-Unrelated.Tests.ps1'; Line = 3; Status = 403; Blocked = $false }
-  ) {
-    $testRoot = Join-Path $TestDrive $Site
-    $directory = Join-Path $testRoot $Folder
-    $null = New-Item -ItemType Directory -Path $directory -Force
-    $file = Join-Path $directory $File
-    $failure = if ($Status) { 'throw [Net.Http.HttpRequestException]::new("Synthetic denial", $null, [Net.HttpStatusCode]{0})' -f $Status }
-    else { 'throw [ArgumentException]::new("Empty ForEach", "ForEach")' }
-    Set-Content -LiteralPath $file -Value (@('# Fixture') * ($Line - 1) + $failure)
-    function Invoke-DiscoveryFixture {
-      [CmdletBinding()]
-      param([string]$Path)
-      try { & $Path } catch {}
-    }
-    Invoke-DiscoveryFixture -Path $file -ErrorVariable capturedErrors
-    @($capturedErrors).Count | Should -BeGreaterThan 0
-    if ($Blocked) {
-      { Assert-MaesterAssessmentRequests -TestsPath $testRoot -InvocationErrors $capturedErrors } |
-        Should -Throw $Expected
-    }
-    else {
-      { Assert-MaesterAssessmentRequests -TestsPath $testRoot -InvocationErrors $capturedErrors } |
-        Should -Not -Throw
-    }
-  }
-
-  It 'accepts a completed clean assessment and its NUnit evidence' {
-    Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath $path | Should -Be 0
-  }
-
-  It 'treats authenticated policy assertions according to FailOnTestFailures=<Fail>' -ForEach @(
-    @{ Fail = $false }
-    @{ Fail = $true }
-  ) {
-    $errorRecord = [Management.Automation.ErrorRecord]::new([Exception]::new('Synthetic assertion'), 'PesterAssertionFailed', 'InvalidResult', $null)
-    $assessment.Result = 'Failed'
-    $assessment.FailedCount = 1
-    $assessment.TotalCount = 2
-    $assessment.Tests += [pscustomobject]@{ Result = 'Failed'; ErrorRecord = @($errorRecord) }
-    Set-Content -LiteralPath $path -Value '<test-results failures="1" errors="0" />'
-    $failureCount = Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path
-    $failureCount | Should -Be 1
-    $failOnTestFailuresBool = $Fail
-    $messages = [Collections.Generic.List[string]]::new()
-    try {
-      & $policyDecision 6>&1 3>&1 | ForEach-Object { $messages.Add([string]$_) }
-      $threw = $false
-    } catch {
-      $threw = $true
-      $_.Exception.Message | Should -Match 'Maester test\(s\) failed'
-    }
-    $threw | Should -Be $Fail
-    ($messages -match 'AZD_MAESTER_RESULT=FINDINGS;FAILED=1').Count | Should -Be ([int]$Fail)
-  }
-
-  It 'rejects a provider error even if the NUnit result presents it as a failed test' {
-    $assessment.Result = 'Failed'
-    $assessment.ErrorCount = 1
-    $assessment.Tests[0] = [pscustomobject]@{
-      Result = 'Error'
-      ErrorRecord = @([Management.Automation.ErrorRecord]::new([System.Net.Http.HttpRequestException]::new('Synthetic provider failure'), 'ProviderFailure', 'ConnectionError', $null))
-    }
-    Set-Content -LiteralPath $path -Value '<test-results failures="1" errors="0" />'
-    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path } | Should -Throw '*1 structured execution error*'
-  }
-
-  It 'rejects a provider error projected as a policy failure even beside a valid assertion' {
-    $assertion = [Management.Automation.ErrorRecord]::new([Exception]::new('Synthetic assertion'), 'PesterAssertionFailed', 'InvalidResult', $null)
-    $provider = [Management.Automation.ErrorRecord]::new([Net.Http.HttpRequestException]::new('Synthetic authorization error'), 'ProviderFailure', 'PermissionDenied', $null)
-    $assessment.Result = 'Failed'
-    $assessment.PassedCount = 0
-    $assessment.FailedCount = 1
-    $assessment.Tests[0] = [pscustomobject]@{ Result = 'Failed'; ErrorRecord = @($assertion, $provider) }
-    Set-Content -LiteralPath $path -Value '<test-results failures="1" errors="0" />'
-    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path } |
-      Should -Throw '*execution error in an assessment row*'
-  }
-
-  It 'checks completion detail for <Id> with <Detail>' -ForEach @(
-    @{ Id = 'MT.1024.synthetic'; Detail = 'operational'; Blocked = $true }
-    @{ Id = 'MT.1070'; Detail = 'operational'; Blocked = $true }
-    @{ Id = 'MT.1106'; Detail = 'missing'; Blocked = $true }
-    @{ Id = 'MT.1107'; Detail = 'missing'; Blocked = $true }
-    @{ Id = 'MT.1108'; Detail = 'missing'; Blocked = $true }
-    @{ Id = 'MT.1109'; Detail = 'missing'; Blocked = $true }
-    @{ Id = 'MT.1110'; Detail = 'missing'; Blocked = $true }
-    @{ Id = 'MT.1070'; Detail = 'ordinary'; Blocked = $false }
-    @{ Id = 'MT.1024.synthetic'; Detail = 'ordinary'; Blocked = $false }
-    @{ Id = 'MT.10240.synthetic'; Detail = 'missing'; Blocked = $false }
-    @{ Id = 'MT.11060'; Detail = 'missing'; Blocked = $false }
-    @{ Id = 'MT.1005'; Detail = 'missing'; Blocked = $false }
-  ) {
-    $assertion = [Management.Automation.ErrorRecord]::new([Exception]::new('Synthetic assertion'), 'PesterAssertionFailed', 'InvalidResult', $null)
-    $assessment.Result = 'Failed'
-    $assessment.PassedCount = 0
-    $assessment.FailedCount = 1
-    $assessment.Tests[0] = [pscustomobject]@{
-      Id = $Id
-      Result = 'Failed'
-      ErrorRecord = @($assertion)
-      ResultDetail = switch -CaseSensitive ($Detail) {
-        'operational' { @{
-          TestSkipped = 'Error'
-          SkippedReason = 'An error occurred while running the test. Status: 401 (Unauthorized)'
-          TestResult = 'Error. An error occurred while running the test.'
-        } }
-        'ordinary' { @{
-          TestSkipped = ''
-          SkippedReason = $null
-          TestResult = 'Policy permits unauthorized devices and a catalog name contains Forbidden.'
-        } }
-      }
-    }
-    Set-Content -LiteralPath $path -Value '<testsuites failures="1" errors="0" />'
-    if ($Blocked) {
-      { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path } |
-        Should -Throw '*lacked completed policy evidence*'
-    }
-    else {
-      Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path | Should -Be 1
-    }
-  }
-
-  It 'reports only a bounded count when an otherwise clean result is accompanied by errors' {
-    $provider = [Management.Automation.ErrorRecord]::new([Exception]::new('private synthetic response'), 'ProviderFailure', 'PermissionDenied', $null)
-    { Get-VerifiedMaesterFindingCount -Output @($assessment, $provider) -PesterExitCode 0 -ResultPath $path } |
-      Should -Throw 'Maester emitted 1 execution error record(s) on the error stream.'
-  }
-
-  It 'rejects an incomplete or unpinned summary and inconsistent skip counts' {
-    $assessment.CurrentVersion = '2.3.0'
-    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath $path } | Should -Throw '*complete locked assessment*'
-    $assessment.CurrentVersion = '2.2.0'
-    $assessment.EndOfJson = $null
-    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath $path } | Should -Throw '*complete locked assessment*'
-    $assessment.EndOfJson = 'EndOfJson'
-    $assessment.SkippedCount = 1
-    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath $path } | Should -Throw '*do not reconcile*'
-  }
-
-  It 'rejects failed tests without affirmative assertion records' {
-    $assessment.Result = 'Failed'
-    $assessment.FailedCount = 1
-    $assessment.PassedCount = 0
-    $assessment.Tests[0].Result = 'Failed'
-    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path } | Should -Throw '*without a policy assertion*'
-  }
-
-  It 'rejects a Pester block or container failure even with a zero Maester ErrorCount' {
-    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 1 -ResultPath $path } | Should -Throw '*do not reconcile*'
-  }
-
-  It 'rejects missing, malformed, and inconsistent result artifacts' {
-    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath (Join-Path $TestDrive 'missing.xml') } |
-      Should -Throw '*not generated*'
-    Set-Content -LiteralPath $path -Value '<unknown />'
-    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath $path } | Should -Throw '*does not reconcile*'
-    Set-Content -LiteralPath $path -Value '<test-results failures="0" errors="1" />'
-    { Get-VerifiedMaesterFindingCount -Output @($assessment) -PesterExitCode 0 -ResultPath $path } | Should -Throw '*does not reconcile*'
+    . ([scriptblock]::Create($initializer.Extent.Text))
   }
 
   It 'accepts a fresh output directory and refuses stale XML or HTML before a new invocation' {
@@ -285,9 +94,10 @@ Describe 'Maester assessment outcome boundary' {
     Get-Content -LiteralPath (Join-Path $output 'assessment.html') | Should -BeExactly 'previous report'
   }
 
-  It 'keeps task failures fatal and publishes only the exact current NUnit path' {
+  It 'keeps task failures fatal and publishes only the exact current JUnit path' {
     $template = Get-Content (Join-Path $PSScriptRoot '../pipelines/template-maester.yml') -Raw
     $template | Should -Not -Match 'powerShellIgnoreLASTEXITCODE|continueOnError'
+    $template | Should -Match 'testResultsFormat: JUnit'
     $template | Should -Match "testResultsFiles: 'test-results\.xml'"
     $template | Should -Match 'failTaskOnMissingResultsFile: true'
     $template | Should -Match 'failTaskOnFailureToPublishResults: true'

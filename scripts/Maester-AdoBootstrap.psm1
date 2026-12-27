@@ -370,7 +370,7 @@ function Get-MaesterAdoBootstrapPlan {
   param([Parameter(Mandatory)][hashtable]$Parameters)
   $s = Get-MaesterAdoBootstrapSnapshot @Parameters
   $operator = Invoke-GraphRestRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/me?$select=id,userPrincipalName'
-  if ($operator.userPrincipalName -ine $env:MAESTER_SETUP_ACCOUNT) { throw 'Bootstrap requires the explicitly selected setup account.' }
+  if ($operator.userPrincipalName -ine (Get-MaesterGraphSetupAccount -TenantId $Parameters.TenantId)) { throw 'Bootstrap requires the explicitly selected setup account.' }
   $ops = [Collections.Generic.List[object]]::new()
   if (-not $s.repository) {
     if (-not $Parameters.CreateRepositoryIfMissing) { throw 'The selected repository is missing and repository creation is disabled.' }
@@ -413,7 +413,7 @@ function Get-MaesterAdoBootstrapPlan {
   $values = @($ops | ForEach-Object { "$($_.kind):$($_.method):$($_.uri)" })
   New-MaesterConsentPlan -TenantId $Parameters.TenantId -PrincipalObjectId $operator.id -Capability 'AzureDevOpsRuntimeBootstrap' `
     -ManifestVersion '1.0' -ManifestSha256 ((Get-FileHash $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()) `
-    -Desired $values -Missing $values -Details @{ setupClientId = $env:MAESTER_SETUP_CLIENT_ID; setupAccount = $env:MAESTER_SETUP_ACCOUNT; parameters = $requested; setupScopes = $Parameters.SetupScopes; inventory = $s; operations = @($ops.ToArray()); nextStep = 'Stop after these exact operations. Regenerate a fresh bootstrap plan for newly resolved identities or a separate setup access plan. No Graph grants, RBAC, pipeline permissions or assessment run is authorized here.' }
+    -Desired $values -Missing $values -Details @{ setupClientId = (Get-MaesterGraphSetupClientId -TenantId $Parameters.TenantId); setupAccount = (Get-MaesterGraphSetupAccount -TenantId $Parameters.TenantId); parameters = $requested; setupScopes = $Parameters.SetupScopes; inventory = $s; operations = @($ops.ToArray()); nextStep = 'Stop after these exact operations. Regenerate a fresh bootstrap plan for newly resolved identities or a separate setup access plan. No Graph grants, RBAC, pipeline permissions or assessment run is authorized here.' }
 }
 function Get-MaesterOwnershipOperationKey {
   param([Parameter(Mandatory)][string]$Kind, [Parameter(Mandatory)][string]$Target)
@@ -428,7 +428,7 @@ function Get-MaesterAdoOwnershipBinding {
     environmentName = $Parameters.EnvironmentName; tenantId = $Parameters.TenantId.ToLowerInvariant()
     subscriptionId = $Parameters.SubscriptionId.ToLowerInvariant(); solutionName = 'azure-devops'
     resourceGroupId = "/subscriptions/$($Parameters.SubscriptionId.ToLowerInvariant())/resourceGroups/$($Parameters.ResourceGroupName)"
-    setupClientId = $env:MAESTER_SETUP_CLIENT_ID.ToLowerInvariant()
+    setupClientId = (Get-MaesterGraphSetupClientId -TenantId $Parameters.TenantId)
     organizationName = [string]$Snapshot.organization.name; organizationId = [string]$Snapshot.organization.id
     projectName = [string]$Snapshot.project.name; projectId = [string]$Snapshot.project.id
     adoOrganizationUrl = "https://dev.azure.com/$($Snapshot.organization.name)"; adoProjectId = [string]$Snapshot.project.id
@@ -791,7 +791,7 @@ function Get-MaesterAdoPipelinePreparationPlan {
   New-MaesterConsentPlan -TenantId $Parameters.TenantId -PrincipalObjectId $Identity.principalId -Capability 'AdoPipelinePreparation' `
     -ManifestVersion '1.0' -ManifestSha256 ((Get-FileHash $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()) `
     -Desired $actions -Missing $actions -Details @{
-      setupClientId = $env:MAESTER_SETUP_CLIENT_ID; setupAccount = $env:MAESTER_SETUP_ACCOUNT
+      setupClientId = (Get-MaesterGraphSetupClientId -TenantId $Parameters.TenantId); setupAccount = (Get-MaesterGraphSetupAccount -TenantId $Parameters.TenantId)
       inventory = $Identity.inventory; pipelineInventory = $pipelineInventory; pipelineConfiguration = $Configuration; pipelineCreation = $creation
       nextStep = 'Publish only these reviewed files and create one unrun pipeline without CI, PR or scheduled triggers. Stop and review a fresh setup access plan binding its exact ID, revision and source commit. No access grants or run are authorized.'
     }

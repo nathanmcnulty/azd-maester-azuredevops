@@ -5,6 +5,7 @@ BeforeAll {
   Import-Module (Join-Path $root 'scripts/Maester-AdoBootstrap.psm1') -Force
   InModuleScope Maester-AdoBootstrap {
     function script:Invoke-GraphRestRequest { param($Method, $Uri, $Body, $ContentType) throw 'Unmocked Graph tripwire.' }
+    function script:Get-MaesterGraphSetupAccount { param($TenantId) $env:MAESTER_SETUP_ACCOUNT }
     function script:Get-MaesterGraphSetupClientId { param($TenantId) '99999999-9999-4999-8999-999999999999' }
     function script:Add-TestAdoOwnership {
       param([string[]]$Kinds = @('AdoServiceConnection', 'AdoRepository', 'AdoPipeline'))
@@ -405,7 +406,7 @@ Describe 'Azure DevOps runtime bootstrap and exact federation boundary' {
       $state.application = $app
       Mock Get-MaesterGraphSetupClientId { '99999999-9999-4999-8999-999999999999' }
       $null = Get-MaesterAdoBootstrapPlan -Parameters $parameters
-      Should -Invoke Get-MaesterGraphSetupClientId -Times 1 -Exactly -ParameterFilter { $TenantId -ceq $script:parameters.TenantId }
+      Should -Invoke Get-MaesterGraphSetupClientId -Times 2 -Exactly -ParameterFilter { $TenantId -ceq $script:parameters.TenantId }
     }
   }
   It 'rejects malformed credential inventories before any writes: <mode>' -ForEach @('missing','notArray','keyId','duplicate','date') {

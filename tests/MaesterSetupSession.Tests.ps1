@@ -15,7 +15,7 @@ Describe 'Canonical Maester setup Graph session boundary' {
   BeforeEach {
     $global:MaesterSetupSessionTestState = @{
       Tenant = '11111111-1111-4111-8111-111111111111'
-      Client = '22222222-2222-4222-8222-222222222222'
+      Client = '14d82eec-204b-4c2f-b7e8-296a70dab67e'
       Account = 'admin@example.com'
       Requests = [Collections.Generic.List[object]]::new()
       Connections = [Collections.Generic.List[object]]::new()
@@ -32,31 +32,16 @@ Describe 'Canonical Maester setup Graph session boundary' {
       Scopes = @(Get-MaesterSetupScopes -IncludeTeams -IncludeWebApp)
     }
     $state.Context = $state.ExpectedContext.PSObject.Copy()
-    $state.ServicePrincipal = [pscustomobject]@{
-      value = @([pscustomobject]@{
-        id = '33333333-3333-4333-8333-333333333333'
-        appId = $state.Client
-        appOwnerOrganizationId = $state.Tenant
-      })
-    }
-    $state.Application = [pscustomobject]@{
-      value = @([pscustomobject]@{
-        id = '44444444-4444-4444-8444-444444444444'
-        appId = $state.Client
-        signInAudience = 'AzureADMyOrg'
-        isFallbackPublicClient = $true
-        publicClient = [pscustomobject]@{ redirectUris = @('http://localhost') }
-      })
-    }
     $script:connectionParameters = @{
       TenantId = $state.Tenant
-      ClientId = $state.Client
       ExpectedAccount = $state.Account
       Scopes = @(Get-MaesterSetupScopes -IncludeTeams -IncludeWebApp)
     }
     InModuleScope Maester-SetupHelpers { $script:MaesterGraphSession = $null }
+    Mock az -ModuleName Maester-SetupHelpers { throw 'Unexpected Azure CLI account lookup.' }
 
     Mock Get-MgEnvironment -ModuleName Azd.GraphAuthentication { [pscustomobject]@{ Name = 'Global' } }
+    Mock Get-MgContext -ModuleName Maester-SetupHelpers { $global:MaesterSetupSessionTestState.Context }
     Mock Get-MgContext -ModuleName Azd.GraphAuthentication { $global:MaesterSetupSessionTestState.Context }
     Mock Connect-MgGraph -ModuleName Azd.GraphAuthentication {
       param($TenantId, $ClientId, $Environment, $Scopes, $ContextScope, $ClientTimeout, $NoWelcome, $UseDeviceAuthentication, $AccessToken)
@@ -66,6 +51,7 @@ Describe 'Canonical Maester setup Graph session boundary' {
         NoWelcome = $NoWelcome; UseDeviceAuthentication = $UseDeviceAuthentication; AccessToken = $AccessToken
       })
       $global:MaesterSetupSessionTestState.Context = $global:MaesterSetupSessionTestState.ExpectedContext.PSObject.Copy()
+      $global:MaesterSetupSessionTestState.Context.ContextScope = $ContextScope
     }
     Mock Invoke-MgGraphRequest -ModuleName Azd.GraphAuthentication {
       param($Method, $Uri)
@@ -78,8 +64,7 @@ Describe 'Canonical Maester setup Graph session boundary' {
       $global:MaesterSetupSessionTestState.Requests.Add([pscustomobject]@{
         Source = 'Helper'; Method = $Method; Uri = $Uri; Body = $Body; ContentType = $ContentType; OutputType = $OutputType
       })
-      if ($Uri -like '/v1.0/servicePrincipals?*') { return $global:MaesterSetupSessionTestState.ServicePrincipal }
-      if ($Uri -like '/v1.0/applications?*') { return $global:MaesterSetupSessionTestState.Application }
+      if ($OutputType -eq 'Json') { return '{"startDateTime":"2026-01-01T00:00:00.1234567+05:45"}' }
       [pscustomobject]@{ id = 'mock-response' }
     }
     Mock Get-AzCliAccessToken -ModuleName Maester-SetupHelpers { throw 'Graph setup must never acquire an Azure CLI token.' }
@@ -93,6 +78,20 @@ Describe 'Canonical Maester setup Graph session boundary' {
     Should -Invoke Read-Host -ModuleName Maester-SetupHelpers -Times 0 -Exactly
   }
 
+  It 'uses the selected Azure CLI user without a setup account input' {
+    $state = $global:MaesterSetupSessionTestState
+    Mock az -ModuleName Maester-SetupHelpers {
+      $global:LASTEXITCODE = 0
+      $state = $global:MaesterSetupSessionTestState
+      @{ tenantId = $state.Tenant; id = '55555555-5555-4555-8555-555555555555'; user = @{ type='user'; name=$state.Account } } | ConvertTo-Json -Compress
+    }
+    $connectionParameters.ExpectedAccount = ''
+    $connectionParameters.SubscriptionId = '55555555-5555-4555-8555-555555555555'
+    Assert-GraphAccess @connectionParameters
+    (Get-MaesterGraphSetupAccount -TenantId $state.Tenant) | Should -BeExactly $state.Account
+    Should -Invoke az -ModuleName Maester-SetupHelpers -Times 1 -Exactly
+  }
+
   It 'selects the complete exact scope union for <selection>' -ForEach @(
     @{ selection = 'base'; teams = $false; web = $false; extra = @() }
     @{ selection = 'Teams'; teams = $true; web = $false; extra = @('RoleManagement.ReadWrite.Directory') }
@@ -103,7 +102,7 @@ Describe 'Canonical Maester setup Graph session boundary' {
     @(Get-MaesterSetupScopes -IncludeTeams:$teams -IncludeWebApp:$web) | Should -Be $expected
   }
 
-  It 'reuses the exact Process delegated SDK session and verifies the tenant-owned public setup app' {
+  It 'reuses the matching delegated SDK session without app registration lookups' {
     Assert-GraphAccess @connectionParameters
 
     Test-MaesterGraphSession -TenantId $global:MaesterSetupSessionTestState.Tenant | Should -BeTrue
@@ -112,18 +111,18 @@ Describe 'Canonical Maester setup Graph session boundary' {
     Should -Invoke Invoke-MgGraphRequest -ModuleName Azd.GraphAuthentication -Times 1 -Exactly -ParameterFilter {
       $Method -eq 'GET' -and $Uri -eq '/v1.0/organization?$select=id&$top=1'
     }
-    @($global:MaesterSetupSessionTestState.Requests | Where-Object Source -eq 'Helper').Count | Should -Be 2
+    @($global:MaesterSetupSessionTestState.Requests | Where-Object Source -eq 'Helper').Count | Should -Be 0
     @($global:MaesterSetupSessionTestState.Requests | Where-Object Method -ne 'GET').Count | Should -Be 0
   }
 
   It 'returns only the captured setup client for the matching verified tenant' {
-    { Get-MaesterGraphSetupClientId -TenantId $connectionParameters.TenantId } | Should -Throw '*verified setup session*'
+    { Get-MaesterGraphSetupClientId -TenantId $connectionParameters.TenantId } | Should -Throw '*verified Graph setup session*'
     Assert-GraphAccess @connectionParameters
     $originalClient = $env:MAESTER_SETUP_CLIENT_ID
     try {
       $env:MAESTER_SETUP_CLIENT_ID = '99999999-9999-4999-8999-999999999999'
-      Get-MaesterGraphSetupClientId -TenantId $connectionParameters.TenantId | Should -BeExactly $connectionParameters.ClientId
-      { Get-MaesterGraphSetupClientId -TenantId '55555555-5555-4555-8555-555555555555' } | Should -Throw '*verified setup session*'
+      Get-MaesterGraphSetupClientId -TenantId $connectionParameters.TenantId | Should -BeExactly $global:MaesterSetupSessionTestState.Client
+      { Get-MaesterGraphSetupClientId -TenantId '55555555-5555-4555-8555-555555555555' } | Should -Throw '*verified Graph setup session*'
     } finally { $env:MAESTER_SETUP_CLIENT_ID = $originalClient }
     Should -Invoke Connect-MgGraph -ModuleName Azd.GraphAuthentication -Times 0 -Exactly
   }
@@ -144,27 +143,20 @@ Describe 'Canonical Maester setup Graph session boundary' {
 
     $global:MaesterSetupSessionTestState.Connections.Count | Should -Be 1
     $connection.TenantId | Should -BeExactly $connectionParameters.TenantId
-    $connection.ClientId | Should -BeExactly $connectionParameters.ClientId
+    $connection.ClientId | Should -BeNullOrEmpty
     $connection.Environment | Should -BeExactly 'Global'
-    $connection.ContextScope | Should -BeExactly 'Process'
+    $connection.ContextScope | Should -BeExactly 'CurrentUser'
     $connection.Scopes | Should -Be $connectionParameters.Scopes
     $connection.UseDeviceAuthentication | Should -BeNullOrEmpty
     $connection.AccessToken | Should -BeNullOrEmpty
     Test-MaesterGraphSession -TenantId $connectionParameters.TenantId | Should -BeTrue
   }
 
-  It 'rejects an otherwise matching CurrentUser setup context with <authorization>' -ForEach @(
-    @{ authorization = 'neither authorization'; interactive = $false; replacement = $false }
-    @{ authorization = 'interactive authorization only'; interactive = $true; replacement = $false }
-    @{ authorization = 'replacement authorization only'; interactive = $false; replacement = $true }
-    @{ authorization = 'both authorizations'; interactive = $true; replacement = $true }
-  ) {
+  It 'reuses a matching CurrentUser SDK session' {
     $global:MaesterSetupSessionTestState.Context.ContextScope = 'CurrentUser'
-    { Assert-GraphAccess @connectionParameters -AllowInteractive:$interactive -AllowContextReplacement:$replacement } |
-      Should -Throw '*cannot replace an inherited non-Process context*fresh pwsh -NoProfile*'
+    Assert-GraphAccess @connectionParameters
+    Test-MaesterGraphSession -TenantId $connectionParameters.TenantId | Should -BeTrue
     Should -Invoke Connect-MgGraph -ModuleName Azd.GraphAuthentication -Times 0 -Exactly
-    $global:MaesterSetupSessionTestState.Requests.Count | Should -Be 0
-    Test-MaesterGraphSession -TenantId $connectionParameters.TenantId | Should -BeFalse
   }
 
   It 'replaces a mismatched Process context only when explicitly authorized and never carries replacement authority into later writes' {
@@ -183,21 +175,10 @@ Describe 'Canonical Maester setup Graph session boundary' {
     Should -Invoke Connect-MgGraph -ModuleName Azd.GraphAuthentication -Times 1 -Exactly -ParameterFilter { $ContextScope -ceq 'Process' }
   }
 
-  It 'accepts a localhost public-client redirect without enabling fallback public-client flows' {
-    $global:MaesterSetupSessionTestState.Application.value[0].isFallbackPublicClient = $false
-    { Assert-GraphAccess @connectionParameters } | Should -Not -Throw
-    Test-MaesterGraphSession -TenantId $connectionParameters.TenantId | Should -BeTrue
-  }
-
   It 'rejects invalid <field> configuration before any SDK or CLI operation' -ForEach @(
     @{ field = 'TenantId'; value = '' }
     @{ field = 'TenantId'; value = 'not-a-guid' }
     @{ field = 'TenantId'; value = '00000000-0000-0000-0000-000000000000' }
-    @{ field = 'ClientId'; value = '' }
-    @{ field = 'ClientId'; value = 'not-a-guid' }
-    @{ field = 'ClientId'; value = '00000000-0000-0000-0000-000000000000' }
-    @{ field = 'ClientId'; value = '14d82eec-204b-4c2f-b7e8-296a70dab67e' }
-    @{ field = 'ExpectedAccount'; value = '' }
     @{ field = 'ExpectedAccount'; value = 'admin' }
   ) {
     $connectionParameters[$field] = $value
@@ -209,7 +190,6 @@ Describe 'Canonical Maester setup Graph session boundary' {
 
   It 'rejects inherited context drift in <field> without fallback authentication or consent' -ForEach @(
     @{ field = 'ClientId'; value = '55555555-5555-4555-8555-555555555555' }
-    @{ field = 'ClientId'; value = '14d82eec-204b-4c2f-b7e8-296a70dab67e' }
     @{ field = 'ClientId'; value = '' }
     @{ field = 'TenantId'; value = '55555555-5555-4555-8555-555555555555' }
     @{ field = 'Account'; value = 'other@example.com' }
@@ -255,41 +235,9 @@ Describe 'Canonical Maester setup Graph session boundary' {
     Test-MaesterGraphSession -TenantId $connectionParameters.TenantId | Should -BeTrue
   }
 
-  It 'fails closed for invalid tenant-owned setup-app metadata: <case>' -ForEach @(
-    @{ case = 'foreign app owner'; target = 'ServicePrincipal'; field = 'appOwnerOrganizationId'; value = '55555555-5555-4555-8555-555555555555' }
-    @{ case = 'missing app owner'; target = 'ServicePrincipal'; field = 'appOwnerOrganizationId'; value = $null }
-    @{ case = 'wrong service-principal client'; target = 'ServicePrincipal'; field = 'appId'; value = '55555555-5555-4555-8555-555555555555' }
-    @{ case = 'wrong application client'; target = 'Application'; field = 'appId'; value = '55555555-5555-4555-8555-555555555555' }
-    @{ case = 'multitenant application'; target = 'Application'; field = 'signInAudience'; value = 'AzureADMultipleOrgs' }
-    @{ case = 'missing audience'; target = 'Application'; field = 'signInAudience'; value = $null }
-    @{ case = 'missing public-client configuration'; target = 'Application'; field = 'publicClient'; value = $null }
-    @{ case = 'unapproved redirect'; target = 'Application'; field = 'publicClient'; value = [pscustomobject]@{ redirectUris = @('https://attacker.example/') } }
-  ) {
-    $global:MaesterSetupSessionTestState[$target].value[0].$field = $value
-    { Assert-GraphAccess @connectionParameters } | Should -Throw '*tenant-owned, single-tenant public client*'
-    Test-MaesterGraphSession -TenantId $connectionParameters.TenantId | Should -BeFalse
-    Should -Invoke Connect-MgGraph -ModuleName Azd.GraphAuthentication -Times 0 -Exactly
-    @($global:MaesterSetupSessionTestState.Requests | Where-Object Method -ne 'GET').Count | Should -Be 0
-  }
-
-  It 'rejects ambiguous, incomplete or paged <target> bootstrap metadata: <case>' -ForEach @(
-    @{ target = 'ServicePrincipal'; case = 'empty'; count = 0; paged = $false }
-    @{ target = 'ServicePrincipal'; case = 'duplicate'; count = 2; paged = $false }
-    @{ target = 'ServicePrincipal'; case = 'paged'; count = 1; paged = $true }
-    @{ target = 'Application'; case = 'empty'; count = 0; paged = $false }
-    @{ target = 'Application'; case = 'duplicate'; count = 2; paged = $false }
-    @{ target = 'Application'; case = 'paged'; count = 1; paged = $true }
-  ) {
-    $response = $global:MaesterSetupSessionTestState[$target]
-    $response.value = @($response.value * $count)
-    if ($paged) { $response | Add-Member -NotePropertyName '@odata.nextLink' -NotePropertyValue 'https://graph.microsoft.com/v1.0/applications?$skiptoken=next' }
-    { Assert-GraphAccess @connectionParameters } | Should -Throw '*tenant-owned, single-tenant public client*'
-    Test-MaesterGraphSession -TenantId $connectionParameters.TenantId | Should -BeFalse
-  }
-
   It 'clears the previous verified session when reinitialization fails' {
     Assert-GraphAccess @connectionParameters
-    $global:MaesterSetupSessionTestState.Application.value[0].signInAudience = 'AzureADMultipleOrgs'
+    $global:MaesterSetupSessionTestState.Context.Account = 'other-admin@example.com'
     { Assert-GraphAccess @connectionParameters } | Should -Throw
     Test-MaesterGraphSession -TenantId $connectionParameters.TenantId | Should -BeFalse
     { Invoke-GraphRestRequest -Method POST -Uri 'https://graph.microsoft.com/v1.0/servicePrincipals' -Body @{} } | Should -Throw '*Assert-GraphAccess*'
@@ -316,6 +264,17 @@ Describe 'Canonical Maester setup Graph session boundary' {
     $requests[5].ContentType | Should -BeExactly 'application/json'
     $requests[5].OutputType | Should -BeExactly 'PSObject'
     Should -Invoke Connect-MgGraph -ModuleName Azd.GraphAuthentication -Times 0 -Exactly
+  }
+
+  It 'preserves wire timestamps through the verified SDK session when requested' {
+    Assert-GraphAccess @connectionParameters
+    $global:MaesterSetupSessionTestState.Requests.Clear()
+    $response = Invoke-GraphRestRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/applications/example' -PreserveDateStrings
+    $response.startDateTime | Should -BeOfType [string]
+    $response.startDateTime | Should -BeExactly '2026-01-01T00:00:00.1234567+05:45'
+    $requests = @($global:MaesterSetupSessionTestState.Requests)
+    ($requests.Source -join ',') | Should -BeExactly 'Coordinator,Helper'
+    $requests[1].OutputType | Should -Be 'Json'
   }
 
   It 'rejects unsafe Graph URI <uri> before revalidation or transport' -ForEach @(

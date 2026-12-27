@@ -13,6 +13,8 @@ Deploys a production-style Maester monitoring solution using Azure DevOps Pipeli
 Local setup and pipeline execution require **PowerShell 7.6 or newer**. See
 [development validation](docs/development.md) for the test and agent requirements.
 
+The deployed assessment uses Maester **3.0.0** with the broad built-in assessment and the configured connectors. See the [coverage and permission changes](docs/maester-300-qualification.md).
+
 ## Quickstart (existing Azure DevOps project)
 
 After `azd init -t nathanmcnulty/azd-maester-azuredevops`, run from the template root:
@@ -22,14 +24,7 @@ After `azd init -t nathanmcnulty/azd-maester-azuredevops`, run from the template
 For offline repository checks, see [the development validation guide](docs/development.md).
 For pipeline failures and report readback, see [assessment diagnostics](docs/assessment-diagnostics.md).
 
-Before setup, an administrator must prepare the dedicated setup public client.
-Postprovision is read-only by default. Fresh runtime identity creation uses
-separately reviewed bootstrap stages, followed by an approved unrun-pipeline
-preparation stage. Access changes then require a fresh aggregate plan hash
-bound to that exact pipeline ID. Follow [setup and consent](docs/setup-consent.md)
-for the complete scope union, bootstrap and apply commands. Existing runtime
-identities keep workload federation and do not receive permission-management
-authority.
+Follow the [administrator sign-in steps](docs/operator-authentication.md) before setup.
 
 ## Troubleshoot sign-in before provisioning
 
@@ -81,7 +76,7 @@ failing step and status, keeping access tokens and account details private.
 
 ## Versioning and shared components
 
-This template uses the stable Maester module `2.2.0`. Shared azd hooks,
+This template uses the stable Maester module `3.0.0`. Shared azd hooks,
 permission setup, and the optional report web app are vendored from
 `nathanmcnulty/azd-reference` and recorded in `azd-components.lock.json`.
 
@@ -96,11 +91,11 @@ During interactive `azd up`, the preprovision wizard prompts for:
 - Azure RBAC scopes (when Azure is enabled)
 - Azure DevOps organization/project (required)
 - Separate default-off mail and report-write choices
-- Dedicated setup client/account and optional mail recipient
+- Optional mail recipient
 
 Storage and App Service reports do not require the Microsoft Graph application
 role `Mail.Send`. Leave mail disabled when you only use those report destinations.
-The locked 2.2 pipeline has no email delivery step. Approved drift rejects a configured mail recipient.
+The pipeline has no email delivery step. Approved drift rejects a configured mail recipient.
 
 For fresh environments, `preprovision` creates the selected absent dedicated resource group and records its exact creation outcome. Existing groups are never silently adopted for cleanup.
 
@@ -146,7 +141,7 @@ retrying. Keep the environment's deletion checkpoint for later cleanup retries.
 
 Some environments already have the required Microsoft Graph permissions consented and assigned. If Graph consent has not been completed previously, the deployment may require a **Global Administrator or Privileged Role Administrator**. See the selected profile and permission sections for solution-specific details. Optional Exchange, Teams, Azure, and Easy Auth setup has its own prerequisites, so a successful repository or service-connection setup is not proof that the monitoring workload is ready.
 
-The Azure DevOps identity used for setup must have Code access in the organization (for example, a Basic access level or a Visual Studio subscription) and `Create repository` permission in the target project. Stakeholder access cannot create or use the Azure Repos repository required by this template. The hooks use the selected Azure CLI token first and retain Azure PowerShell token acquisition as a fallback.
+The Azure DevOps identity used for setup must have Code access in the organization (for example, a Basic access level or a Visual Studio subscription) and `Create repository` permission in the target project. Stakeholder access cannot create or use the Azure Repos repository required by this template. The hooks use the selected Azure CLI account to acquire the Azure DevOps token.
 
 ## Operations
 
@@ -163,7 +158,7 @@ The Azure DevOps identity used for setup must have Code access in the organizati
 
 After Azure deletion, `scripts/Run-AzdPostDown.ps1` proves the bound group/runtime absent, previews the remaining exact external objects, and requires a new default-No confirmation or current plan hash before deletion. Unknown outcomes, foreign dependencies and unsupported restoration of shared changes block cleanup and retain the journal for retry. A generic `--force` does not approve either hook's plan.
 
-Preserve both `.azure/<env>/maester-*-ownership.json` receipts until cleanup is verified. The separately administrator-created setup client and access group remain external prerequisites. Deleting owned accounts removes their stored contents; owned ADO definition deletion also removes associated builds/history/artifacts. See [ownership and recovery limits](docs/ownership-lifecycle.md) before teardown. Live before/after acceptance is still required.
+Preserve both `.azure/<env>/maester-*-ownership.json` receipts until cleanup is verified. The Graph SDK client and selected report access group are outside deployment ownership. Deleting owned accounts removes their stored contents; owned ADO definition deletion also removes associated builds/history/artifacts. See [ownership and recovery limits](docs/ownership-lifecycle.md) before teardown. Live before/after acceptance is still required.
 
 ## Notes
 
@@ -188,3 +183,39 @@ Preserve both `.azure/<env>/maester-*-ownership.json` receipts until cleanup is 
 Configuration drift remains disabled: the runner isolates inherited drift input
 from the ordinary assessment. See [drift isolation and remaining gates](docs/drift-isolation.md)
 (MADO-011 and MADO-012).
+
+## Local template upgrades
+
+From the initialized project's root, run the helper from a separate trusted
+Git checkout of the reviewed target release. Both version tags must be
+available in that checkout. Use versions that match the installed source and
+the approved target. An installation without a verified source tag needs manual
+review.
+
+```powershell
+../upstream/scripts/Update-Solution.ps1 -Source ../upstream -From v0.1.0 -To v0.1.1
+```
+
+Review the proposed changes and release notes before repeating with `-Apply`.
+The helper changes local source files and preserves azd environments and their
+ownership records under `.azure/`, reports, and GitHub workflows. Review [Ownership and recovery](docs/ownership-lifecycle.md)
+before running any deployment or recovery operation.
+
+To prepare release metadata, use a full checkout of the exact approved tag
+and confirm that the version in `azure.yaml` matches the tag. Set `NOTES`
+to the release and migration guidance. Select `routine`, `permissions`,
+`configuration`, `both`, or `review` when uncertain. Review host-specific
+settings when selecting the impact, including settings outside the main Bicep
+files. Generate the asset for the existing release process.
+
+```powershell
+$env:NOTES = '<release and migration guidance>'
+python3 scripts/solution_release.py 0.1.1 (git rev-parse HEAD) review > azd-solution-update.json
+```
+
+Attach the asset to the approved release for that same tag. The generator
+describes only the previous stable tag, when one exists. It does not publish a
+release or grant approval for deployment.
+
+Keep the protected annotated-tag and source-attestation checks in the
+existing Azure DevOps template release workflow.

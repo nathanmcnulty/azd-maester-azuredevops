@@ -105,7 +105,7 @@ if ($InteractiveConsent -and -not $AllowInteractiveGraphLogin -and $scopes.Count
     throw "Azure has been removed; external cleanup is incomplete and the ownership journal is retained. Interactive teardown login is unavailable in this process. Use this entrypoint in an interactive terminal to select fresh normal-browser sign-in if needed and separately approve the fresh cleanup plan: $retry. Explicit noninteractive cleanup requires a verified session in this same process and fresh exact plan approval; a parent Process session is not transferred to an azd hook."
   }
   Write-Host 'These scopes must already have separately approved administrator consent. Stop if sign-in requests new consent or unexpected device-code authentication. Process token caching still uses the SDK shared authentication-record file.'
-  $answer = Read-Host "Allow normal browser sign-in if needed for setup account '$env:MAESTER_SETUP_ACCOUNT' in tenant '$TenantId', using only the scopes listed above? [y/N]"
+  $answer = Read-Host "Allow normal browser sign-in if needed for the selected setup account in tenant '$TenantId', using only the scopes listed above? [y/N]"
   $AllowInteractiveGraphLogin = $answer -match '^(?i:y|yes)$'
 }
 $cleanup = @{ProjectRoot=$ProjectRoot;Binding=$binding;AllowInteractiveGraphLogin=$AllowInteractiveGraphLogin;AllowGraphContextReplacement=$AllowGraphContextReplacement}

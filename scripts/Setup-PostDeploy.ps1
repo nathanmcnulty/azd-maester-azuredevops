@@ -114,56 +114,14 @@ function Get-EnvValue {
   return $null
 }
 
-function ConvertTo-PlainTextToken {
-  param(
-    [Parameter(Mandatory = $true)]
-    $TokenValue
-  )
-
-  if ($TokenValue -is [string]) {
-    return $TokenValue
-  }
-
-  if ($TokenValue -is [System.Security.SecureString]) {
-    $ptr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($TokenValue)
-    try {
-      return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
-    }
-    finally {
-      [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
-    }
-  }
-
-  return [string]$TokenValue
-}
-
 function Get-AzureDevOpsAccessToken {
-  param(
-    [Parameter(Mandatory = $false)]
-    [string]$TenantId
-  )
+  param([string]$TenantId)
 
-  $cliToken = Get-AzCliAccessToken -Resource '499b84ac-1321-427f-aa17-267ca6975798' -TenantId $TenantId
-  if (-not [string]::IsNullOrWhiteSpace($cliToken)) {
-    return $cliToken.Trim()
+  $token = Get-AzCliAccessToken -Resource '499b84ac-1321-427f-aa17-267ca6975798' -TenantId $TenantId
+  if ([string]::IsNullOrWhiteSpace($token)) {
+    throw 'Sign in to Azure CLI for the selected tenant to acquire an Azure DevOps token.'
   }
-
-  try {
-    $tokenParams = @{ ResourceUrl = '499b84ac-1321-427f-aa17-267ca6975798' }
-    if (-not [string]::IsNullOrWhiteSpace($TenantId)) {
-      $tokenParams['TenantId'] = $TenantId
-    }
-    $tokenResponse = Get-AzAccessToken @tokenParams
-    $azToken = ConvertTo-PlainTextToken -TokenValue $tokenResponse.Token
-    if (-not [string]::IsNullOrWhiteSpace($azToken)) {
-      return $azToken.Trim()
-    }
-  }
-  catch {
-    Write-Verbose "Azure PowerShell Azure DevOps token acquisition failed: $($_.Exception.Message)"
-  }
-
-  throw 'Could not acquire an Azure DevOps token. Ensure the selected Azure CLI or Azure PowerShell account is authenticated for the target tenant.'
+  return $token.Trim()
 }
 
 function Invoke-AdoRestMethod {
@@ -467,7 +425,6 @@ $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $projectRoot
 
 Import-Module (Join-Path $PSScriptRoot 'vendor\Azd.MaesterHooks\Maester-SetupHelpers.psm1') -Force
-Import-Module Az.Accounts -Force
 
 $initialEnvArgs = @('env', 'get-values', '--output', 'json')
 if ($EnvironmentName) { $initialEnvArgs += @('-e', $EnvironmentName) }
@@ -618,73 +575,24 @@ $selectedSubscription = Get-AzCliSubscriptionContext -SubscriptionId $Subscripti
 $SubscriptionId = $selectedSubscription.id
 $TenantId = $selectedSubscription.tenantId
 
-$existingContext = Get-AzContext -ErrorAction SilentlyContinue
-$requiresLogin = $true
-if ($existingContext -and $existingContext.Subscription -and $existingContext.Subscription.Id -eq $SubscriptionId) {
-  if (-not $TenantId -or ($existingContext.Tenant -and $existingContext.Tenant.Id -eq $TenantId)) {
-    $requiresLogin = $false
-  }
+$subscriptionName = $selectedSubscription.name
+$managementToken = Get-AzCliAccessToken -Resource 'https://management.azure.com/' -TenantId $TenantId -SubscriptionId $SubscriptionId
+if ([string]::IsNullOrWhiteSpace($managementToken)) {
+  throw 'Sign in to Azure CLI for the selected tenant and subscription to acquire an ARM token.'
 }
-
-$managementToken = Get-AzCliAccessToken `
-  -Resource 'https://management.azure.com/' `
-  -TenantId $TenantId `
-  -SubscriptionId $SubscriptionId
-if (-not [string]::IsNullOrWhiteSpace($managementToken)) {
-  # Refresh Az PowerShell from the target Azure CLI session so an expired
-  # cached Az context cannot block post-provision setup.
-  $accountId = (& az account show --subscription $SubscriptionId --query user.name -o tsv 2>$null)
-  if ([string]::IsNullOrWhiteSpace($accountId)) {
-    $accountId = 'azure-cli'
-  }
-
-  Connect-AzAccount `
-    -AccessToken $managementToken `
-    -AccountId $accountId `
-    -Tenant $TenantId `
-    -Subscription $SubscriptionId `
-    -SkipContextPopulation | Out-Null
-}
-elseif ($requiresLogin) {
-  $connectParameters = @{ Subscription = $SubscriptionId }
-  if ($TenantId) {
-    $connectParameters['Tenant'] = $TenantId
-  }
-  Connect-AzAccount @connectParameters | Out-Null
-}
-
-$currentContext = Get-AzContext
-if (-not $currentContext -or -not $currentContext.Subscription -or -not $currentContext.Tenant -or
-    [string]::IsNullOrWhiteSpace($currentContext.Tenant.Id) -or
-    $currentContext.Subscription.Id -ne $SubscriptionId -or
-    ($TenantId -and $currentContext.Tenant.Id -ne $TenantId)) {
-  throw 'Azure PowerShell context could not be confirmed for the selected subscription and tenant. Authenticate to the selected target and retry setup.'
-}
-if (-not $TenantId -and $currentContext -and $currentContext.Tenant) {
-  $TenantId = $currentContext.Tenant.Id
-}
-
-$subscriptionName = (Get-AzCliSubscriptionContext -SubscriptionId $SubscriptionId -TenantId $TenantId).name
-if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($subscriptionName)) {
-  if ($currentContext -and $currentContext.Subscription) {
-    $subscriptionName = $currentContext.Subscription.Name
-  }
-  else {
-    throw 'Could not determine subscription name from current Azure context.'
-  }
-}
+$armHeaders = @{ Authorization = "Bearer $managementToken" }
 
 . (Join-Path $PSScriptRoot 'Resolve-DeploymentTargets.ps1')
 $deploymentValues = Get-MaesterDeploymentValues -EnvironmentName $EnvironmentName -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName
 $targets = Resolve-MaesterDeploymentTargets -EnvironmentValues $deploymentValues -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -GetResource {
   param($path)
-  (Invoke-AzRestMethod -Method GET -Path $path).Content | ConvertFrom-Json
+  Invoke-RestMethod -Method GET -Uri "https://management.azure.com$path" -Headers $armHeaders -MaximumRedirection 0 -ErrorAction Stop
 }
 $storageResource = $targets.StorageAccount
 $webAppResource = $targets.WebApp
 
-# Authentication for Graph setup belongs exclusively to the dedicated public
-# client. Selected runtime capabilities are not approval of any access changes.
+# Use the selected operator's SDK session for setup. Workload identities and
+# access approvals remain bound to the reviewed deployment.
 Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-ConsentPlan.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-OwnershipJournal.psm1')
 Import-Module (Join-Path $PSScriptRoot 'vendor/Azd.MaesterHooks/Maester-InfrastructureOwnership.psm1')
@@ -693,7 +601,7 @@ Import-Module (Join-Path $PSScriptRoot 'Maester-SetupConsent.psm1') -Force
 $includeWebApp = $null -ne $webAppResource
 # A manual retry in a fresh shell reads configuration from the already-verified
 # named azd environment, without persisting or broadening any setup authority.
-foreach ($name in @('MAESTER_SETUP_CLIENT_ID','MAESTER_SETUP_ACCOUNT','MAESTER_SETUP_INCLUDE_RUNTIME_BOOTSTRAP','MAIL_RECIPIENT')) {
+foreach ($name in @('MAESTER_SETUP_ACCOUNT','MAESTER_SETUP_INCLUDE_RUNTIME_BOOTSTRAP','MAIL_RECIPIENT')) {
   if (-not [Environment]::GetEnvironmentVariable($name) -and $deploymentValues[$name]) {
     [Environment]::SetEnvironmentVariable($name, [string]$deploymentValues[$name])
   }
@@ -711,14 +619,14 @@ if ($Bootstrap -and ($Apply -or $ApprovedPlanHash)) { throw 'Bootstrap and setup
 if ($AllowGraphContextReplacement -and -not $AllowInteractiveGraphLogin) { throw 'Context replacement requires explicit interactive login and replacement approval.' }
 if ($InteractiveConsent -and -not $AllowInteractiveGraphLogin) {
   if ($env:CI -eq 'true' -or $env:AZD_NON_INTERACTIVE -eq 'true' -or [Console]::IsInputRedirected) { throw 'Interactive setup is unavailable; use an existing exact session and explicit approved plan hash.' }
-  $answer = Read-Host "Allow normal browser sign-in if needed for setup account '$env:MAESTER_SETUP_ACCOUNT' and tenant '$TenantId'? [y/N]"
+  $answer = Read-Host "Allow normal browser sign-in if needed for the selected setup account and tenant '$TenantId'? [y/N]"
   $AllowInteractiveGraphLogin = $answer -match '^(?i:y|yes)$'
 }
 if ($Bootstrap -or $env:MAESTER_SETUP_INCLUDE_RUNTIME_BOOTSTRAP -eq 'true') { $IncludeRuntimeApplicationBootstrap = $true }
 $setupScopes = @(Get-MaesterSetupScopes -IncludeTeams:$IncludeTeams -IncludeWebApp:$includeWebApp)
 if ($IncludeRuntimeApplicationBootstrap) { $setupScopes += 'Application.ReadWrite.All' }
 $setupScopes = @($setupScopes | Sort-Object -Unique)
-Assert-GraphAccess -TenantId $TenantId -ClientId $env:MAESTER_SETUP_CLIENT_ID -ExpectedAccount $env:MAESTER_SETUP_ACCOUNT `
+Assert-GraphAccess -TenantId $TenantId -SubscriptionId $SubscriptionId `
   -Scopes $setupScopes -AllowInteractive:$AllowInteractiveGraphLogin -AllowContextReplacement:$AllowGraphContextReplacement
 $adoParameters = @{
   TenantId = $TenantId; SubscriptionId = $SubscriptionId; ResourceGroupName = $ResourceGroupName; EnvironmentName = $EnvironmentName
@@ -748,7 +656,7 @@ if ($Bootstrap) {
   # remain held through all writes and exact readbacks in this invocation.
   $lockedValues = Get-ReviewedAdoSetupDeploymentValues
   $null = Resolve-MaesterDeploymentTargets -EnvironmentValues $lockedValues -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -GetResource {
-    param($path); (Invoke-AzRestMethod -Method GET -Path $path).Content | ConvertFrom-Json
+    param($path); Invoke-RestMethod -Method GET -Uri "https://management.azure.com$path" -Headers $armHeaders -MaximumRedirection 0 -ErrorAction Stop
   }
   $bootstrapResult = Invoke-MaesterAdoBootstrapPlan -Parameters $adoParameters -ApprovedPlanHash $ApprovedBootstrapPlanHash -OwnershipSession $ownershipSession
   if (@($bootstrapResult.AppliedPlan.details.operations | Where-Object kind -eq 'Repository').Count) {
@@ -778,12 +686,6 @@ $serviceConnectionId = [string]$adoIdentity.snapshot.endpoint.id
 $workloadIdentityDisplayName = [string]$aadApplication.displayName
 $repositoryCreatedByEnvironment = ConvertTo-BoolOrDefault -Value (Get-EnvValue $envLines 'AZDO_REPOSITORY_CREATED') -Default $false
 $securityGroupSource = if ($SecurityGroupObjectId) { 'explicit object ID' } else { 'explicit display name' }
-$armHeaders = @{ Authorization = "Bearer $managementToken" }
-if ([string]::IsNullOrWhiteSpace($managementToken)) {
-  $managementToken = ConvertTo-PlainTextToken (Get-AzAccessToken -ResourceUrl 'https://management.azure.com/' -TenantId $TenantId).Token
-  if ([string]::IsNullOrWhiteSpace($managementToken)) { throw 'A target-bound ARM token is required for complete access planning.' }
-  $armHeaders.Authorization = "Bearer $managementToken"
-}
 if ($IncludeExchange) {
   if (-not (Get-Module -ListAvailable -Name ExchangeOnlineManagement)) { throw 'Install the reviewed ExchangeOnlineManagement module before planning Exchange access.' }
   $orgResponse = Invoke-GraphRestRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/organization?$select=verifiedDomains'
@@ -923,7 +825,7 @@ if ($PreparePipeline -or -not $initialPipelineInventory.pipeline) {
   Assert-MaesterOwnershipApplyReady -Session $ownershipSession
   $lockedValues = Get-ReviewedAdoSetupDeploymentValues
   $null = Resolve-MaesterDeploymentTargets -EnvironmentValues $lockedValues -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -GetResource {
-    param($path); (Invoke-AzRestMethod -Method GET -Path $path).Content | ConvertFrom-Json
+    param($path); Invoke-RestMethod -Method GET -Uri "https://management.azure.com$path" -Headers $armHeaders -MaximumRedirection 0 -ErrorAction Stop
   }
   $adoIdentity = Get-MaesterAdoIdentity @adoParameters
   $freshPreparationPlan = Get-MaesterAdoPipelinePreparationPlan -Identity $adoIdentity -Configuration $preparationConfiguration -Parameters $adoParameters
@@ -987,7 +889,7 @@ Register-MaesterExternalSetupStarted -ProjectRoot $projectRoot -EnvironmentName 
 $ownershipSession = Open-MaesterOwnershipJournal -ProjectRoot $projectRoot -Binding (Get-MaesterAdoOwnershipBinding -Parameters $adoParameters -Snapshot $adoIdentity.snapshot)
 $lockedValues = Get-ReviewedAdoSetupDeploymentValues
 $lockedTargets = Resolve-MaesterDeploymentTargets -EnvironmentValues $lockedValues -SubscriptionId $SubscriptionId -ResourceGroupName $ResourceGroupName -EnvironmentName $EnvironmentName -SolutionName 'azure-devops' -GetResource {
-  param($path); (Invoke-AzRestMethod -Method GET -Path $path).Content | ConvertFrom-Json
+  param($path); Invoke-RestMethod -Method GET -Uri "https://management.azure.com$path" -Headers $armHeaders -MaximumRedirection 0 -ErrorAction Stop
 }
 $accessPlanParameters.StorageAccount = $lockedTargets.StorageAccount
 $accessPlanParameters.WebApp = $lockedTargets.WebApp

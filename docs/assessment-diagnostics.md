@@ -1,16 +1,17 @@
 # Azure DevOps assessment diagnostics
 
-The runner reconciles the Maester result, Pester exit code and NUnit or JUnit
-file before it publishes a verified report. An emitted execution error, an
-error in a result row, missing assessment data or inconsistent counts fails the
-job. A policy finding requires an actual Pester assertion. The
-`FailOnTestFailures` setting controls the job result for verified policy
-findings. Hosted diagnostic publishers use the existing `test-results` path.
-The runner requires that directory to be empty before enabling diagnostics for
-the request. If you run the script again in the same checkout, move or remove
-the previous output before rerunning. A job that never establishes fresh
-output leaves the publishers disabled. Once the directory is initialized, the
-publishers can retain diagnostics even for a failed assessment.
+The runner verifies Maester 3.0.0 result schema 2.1 and checks raw NUnit3
+whenever Pester discovers tests. The Maester JUnit export is published only
+after this gate. Emitted errors, failed discovery, missing evidence, or
+inconsistent counts fail the job. Native policy findings remain reportable.
+Approved Pester tests must use assertion evidence for failures. The
+`FailOnTestFailures` setting controls the job result for verified findings.
+
+Hosted diagnostic publishers use the existing `test-results` path. The runner
+requires the directory to be empty before enabling diagnostics for the request.
+A job that never establishes a fresh output directory leaves publishing
+disabled. Once initialized, publishers can retain diagnostics from a failed
+assessment.
 
 For verified assessments, the runner uploads the compressed archive before
 replacing `latest/latest.html`. Verify the archive and latest bytes through the
@@ -18,7 +19,7 @@ approved private storage route. When App Service reporting is enabled, select
 the exact app and resource group. Verify allowed and denied viewers separately
 from the assessment and deployment task status.
 
-## Microsoft Graph prerequisites for Maester 2.2.0
+## Existing Microsoft Graph permission profile
 
 Use the runtime lock to identify the actual test implementation. The table
 lists the first collection or policy read for the affected controls. Later reads
@@ -31,15 +32,12 @@ depend on the returned objects and test branches.
 | MT.1106, MT.1110 | `GET /beta/identityGovernance/entitlementManagement/accessPackageCatalogs` first, then `accessPackages` when applicable | `EntitlementManagement.Read.All` for these list APIs, or applicable catalog roles with verified scope. Maester requires a Graph connection and checks for Entra ID P2 or Governance before running these controls. [List access package catalogs](https://learn.microsoft.com/en-us/graph/api/entitlementmanagement-list-accesspackagecatalogs?view=graph-rest-beta), [List access packages](https://learn.microsoft.com/en-us/graph/api/entitlementmanagement-list-accesspackages?view=graph-rest-beta) |
 | MT.1107–MT.1109 | `GET /beta/identityGovernance/entitlementManagement/accessPackages` first, then package assignments, policies, resources or approvers as applicable | The same licensing and application prerequisites apply to the first read. Control-specific follow-up reads depend on catalog contents and policy configuration. [List access packages](https://learn.microsoft.com/en-us/graph/api/entitlementmanagement-list-accesspackages?view=graph-rest-beta) |
 
-The MT.1024 discovery block catches errors and can discover zero cases if the
-collection read fails. An individual recommendation row is a status assertion
-over a recommendation that was discovered. An authorization-related word in the
-row is insufficient to attribute a provider response to the collection
-endpoint. Check the workload identity and endpoint result separately. Compare
-approved role assignments with evidence from the actual job. A directory
-assignment readback establishes configuration, while the job's effective token
-and provider response establish runtime access. Retain only sanitized test IDs,
-categories and counts in public evidence.
+MT.1024 discovers native instances from the recommendations collection. An
+individual row evaluates a discovered recommendation. To investigate a provider
+error, compare the approved role assignments with the job's effective token
+and endpoint response. Retain only sanitized test IDs, categories and counts
+in public evidence.
 
-The workload permission profile is configured at setup. This runner neither
-adds Graph permissions nor excludes controls because an endpoint denies access.
+The existing workload permission profile is configured at setup. Coverage
+changes for the additional Graph permissions are listed in
+[setup consent](setup-consent.md).

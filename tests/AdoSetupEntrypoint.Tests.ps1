@@ -42,7 +42,8 @@ Describe 'Azure DevOps setup entrypoint and reviewed planner integration (offlin
       if ($args[0] -eq 'rest' -and $args[2] -eq 'get') { return ($f.SubscriptionMetadata | ConvertTo-Json -Compress) }
       if ($args[0] -eq 'account' -and $args[1] -eq 'get-access-token') {
         if ('--subscription' -notin $args -and '--tenant' -notin $args) { throw 'Unscoped token request.' }
-        return (@{ accessToken = 'offline-token'; tenant = $f.Tenant; subscription = $f.Subscription } | ConvertTo-Json -Compress)
+        $tokenTenant = if ('https://management.azure.com/' -in $args) { $f.ArmTokenTenant } else { $f.Tenant }
+        return (@{ accessToken = 'offline-token'; tenant = $tokenTenant; subscription = $f.Subscription } | ConvertTo-Json -Compress)
       }
       if (($args -join ' ') -like 'account show *--query user.name*') { return 'operator@example.test' }
       throw "Unexpected offline az invocation: $($args -join ' ')"
@@ -163,9 +164,14 @@ Describe 'Azure DevOps setup entrypoint and reviewed planner integration (offlin
     }
     InModuleScope Maester-AdoBootstrap {
       function script:Invoke-GraphRestRequest { param($Method, $Uri, $Body, $ContentType) }
-      function script:Get-MaesterGraphSetupClientId { $env:MAESTER_SETUP_CLIENT_ID }
+      function script:Get-MaesterGraphSetupAccount { 'operator@example.test' }
+      function script:Get-MaesterGraphSetupClientId { '99999999-9999-4999-8999-999999999999' }
     }
-    InModuleScope Maester-SetupConsent { function script:Invoke-GraphRestRequest { param($Method, $Uri, $Body, $ContentType) } }
+    InModuleScope Maester-SetupConsent {
+      function script:Get-MaesterGraphSetupAccount { 'operator@example.test' }
+      function script:Get-MaesterGraphSetupClientId { '99999999-9999-4999-8999-999999999999' }
+      function script:Invoke-GraphRestRequest { param($Method, $Uri, $Body, $ContentType) }
+    }
     $script:grantFixture = Join-Path $TestDrive 'Grant-EntrypointFixture.ps1'
     Set-Content $script:grantFixture @'
 param($TenantId, $PrincipalObjectId, $MaesterVersion, $PermissionProfile, $IncludeMailSend, $IncludeReportSettingsWrite,
@@ -214,7 +220,7 @@ if ($Apply) {
     $fic = [pscustomobject]@{ id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; name = 'ado-offline'; issuer = $endpoint.authorization.parameters.workloadIdentityFederationIssuer; subject = $endpoint.authorization.parameters.workloadIdentityFederationSubject; audiences = @('api://AzureADTokenExchange') }
     $journalRoot = New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))
     $global:AdoEntrypointFixture = @{
-      OwnershipRoot = $journalRoot.FullName;
+      OwnershipRoot = $journalRoot.FullName; ArmTokenTenant = $tenant
       OwnAccessTargets = $true; SeedAccessOwnership = $false
       ScriptsRoot = $script:entryScripts; GrantFixture = $script:grantFixture; Tenant = $tenant; Subscription = $subscription; Operator = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
       OrganizationId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; Project = $project; Repository = $repo; Endpoint = $endpoint; Application = $app; Principal = $principal; Federations = @($fic)
@@ -274,19 +280,18 @@ if ($Apply) {
     Mock Write-Warning { }
     Mock Connect-AzAccount { $global:AdoEntrypointFixture.Events.Add('AzContextRefresh') }
     Mock Assert-GraphAccess {
-      $global:AdoEntrypointFixture.GraphSessions.Add(@{ TenantId = $TenantId; ClientId = $ClientId; Account = $ExpectedAccount; Scopes = @($Scopes); AllowInteractive = [bool]$AllowInteractive; AllowContextReplacement = [bool]$AllowContextReplacement })
+      $global:AdoEntrypointFixture.GraphSessions.Add(@{ TenantId = $TenantId; SubscriptionId = $SubscriptionId; Scopes = @($Scopes); AllowInteractive = [bool]$AllowInteractive; AllowContextReplacement = [bool]$AllowContextReplacement })
       $global:AdoEntrypointFixture.Events.Add('GraphSession')
     }
-    Mock Invoke-AzRestMethod {
-      if ($Method -cne 'GET') { throw 'Unexpected ARM discovery mutation.' }
+    Mock Invoke-RestMethod {
+      if ($Method -cne 'GET' -or $Uri -notlike 'https://management.azure.com/*') { throw 'Unexpected script-level HTTP call.' }
       $global:AdoEntrypointFixture.Events.Add('TargetMetadata')
-      if ($Path -like '*/Microsoft.Web/sites/*') {
+      if ($Uri -like '*/Microsoft.Web/sites/*') {
         $f = $global:AdoEntrypointFixture
-        return [pscustomobject]@{ Content = (@{ id = "/subscriptions/$($f.Subscription)/resourceGroups/rg-offline/providers/Microsoft.Web/sites/offline-webapp"; name = 'offline-webapp'; type = 'Microsoft.Web/sites'; kind = 'app'; properties = @{ defaultHostName = 'offline-webapp.azurewebsites.net' }; tags = $f.Storage.tags } | ConvertTo-Json -Depth 20) }
+        return [pscustomobject]@{ id = "/subscriptions/$($f.Subscription)/resourceGroups/rg-offline/providers/Microsoft.Web/sites/offline-webapp"; name = 'offline-webapp'; type = 'Microsoft.Web/sites'; kind = 'app'; properties = [pscustomobject]@{ defaultHostName = 'offline-webapp.azurewebsites.net' }; tags = $f.Storage.tags }
       }
-      [pscustomobject]@{ Content = ($global:AdoEntrypointFixture.Storage | ConvertTo-Json -Depth 20) }
+      return $global:AdoEntrypointFixture.Storage
     }
-    Mock Invoke-RestMethod { throw 'Unexpected script-level HTTP call.' }
     Mock Invoke-GraphRestRequest { throw 'Unexpected script-level Graph call.' }
     Mock Connect-ADOPS { $global:AdoEntrypointFixture.Events.Add('ADOPSConnect') }
     Mock Get-ADOPSPipeline { $global:AdoEntrypointFixture.Pipeline }
@@ -469,8 +474,7 @@ if ($Apply) {
     $f.Environment.MAIL_RECIPIENT = 'saved-reports@example.test'
     $plan = Invoke-OfflineAdoEntrypoint -ActualFile
     $f.GraphSessions.Count | Should -Be 1
-    $f.GraphSessions[0].ClientId | Should -BeExactly $f.Environment.MAESTER_SETUP_CLIENT_ID
-    $f.GraphSessions[0].Account | Should -BeExactly $f.Environment.MAESTER_SETUP_ACCOUNT
+    $f.GraphSessions[0].SubscriptionId | Should -BeExactly $f.Subscription
     $f.GraphSessions[0].Scopes | Should -Contain 'Application.ReadWrite.All'
     $env:MAIL_RECIPIENT | Should -BeExactly 'saved-reports@example.test'
     $plan.details.includeMailSend | Should -BeFalse
@@ -594,8 +598,7 @@ if ($Apply) {
     $sessions = $global:AdoEntrypointFixture.GraphSessions
     $sessions.Count | Should -Be 1
     $sessions[0].TenantId | Should -BeExactly $global:AdoEntrypointFixture.Tenant
-    $sessions[0].ClientId | Should -BeExactly $env:MAESTER_SETUP_CLIENT_ID
-    $sessions[0].Account | Should -BeExactly $env:MAESTER_SETUP_ACCOUNT
+    $sessions[0].SubscriptionId | Should -BeExactly $global:AdoEntrypointFixture.Subscription
     $expected = @('Application.Read.All', 'AppRoleAssignment.ReadWrite.All', 'Directory.Read.All')
     if ($mode -ne 'access') { $expected += 'Application.ReadWrite.All' }
     if ($mode -in @('teamsBootstrap', 'webTeamsBootstrap')) { $expected += 'RoleManagement.ReadWrite.Directory' }
@@ -777,13 +780,13 @@ if ($Apply) {
     $global:AdoEntrypointFixture.GraphSessions.Count | Should -Be 0
     Assert-NoAdoEntrypointWrites
   }
-  It 'checks every target boundary before any writes: <_>' -ForEach @('subscriptionTenant', 'subscriptionState', 'azContext', 'environment', 'storageScope', 'storageTags', 'endpointTenant', 'endpointScope', 'principalOwner', 'federationAudience', 'pipelineRepository', 'pipelineYaml', 'pipelineBranch') {
+  It 'checks every target boundary before any writes: <_>' -ForEach @('subscriptionTenant', 'subscriptionState', 'armTokenTenant', 'environment', 'storageScope', 'storageTags', 'endpointTenant', 'endpointScope', 'principalOwner', 'federationAudience', 'pipelineRepository', 'pipelineYaml', 'pipelineBranch') {
     $target = $_
     $f = $global:AdoEntrypointFixture
     switch ($target) {
       subscriptionTenant { $f.SubscriptionMetadata.tenantId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }
       subscriptionState { $f.SubscriptionMetadata.state = 'Disabled' }
-      azContext { $f.Context.Tenant.Id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }
+      armTokenTenant { $f.ArmTokenTenant = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }
       environment { $f.Environment.AZURE_ENV_NAME = 'other' }
       storageScope { $f.Storage.id = $f.Storage.id.Replace('rg-offline', 'rg-other') }
       storageTags { $f.Storage.tags.solution = 'other' }
@@ -797,7 +800,7 @@ if ($Apply) {
     }
     { Invoke-OfflineAdoEntrypoint @{ Apply = $true; ApprovedPlanHash = 'a' * 64 } } | Should -Throw
     Assert-NoAdoEntrypointWrites
-    if ($target -in @('subscriptionTenant', 'subscriptionState', 'azContext', 'environment', 'storageScope', 'storageTags')) { $f.GraphSessions.Count | Should -Be 0 }
+    if ($target -in @('subscriptionTenant', 'subscriptionState', 'armTokenTenant', 'environment', 'storageScope', 'storageTags')) { $f.GraphSessions.Count | Should -Be 0 }
   }
 
 

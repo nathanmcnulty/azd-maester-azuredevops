@@ -34,14 +34,15 @@ Describe 'Azure CLI target context' {
     }
   }
 
-  It 'refreshes a stale Az PowerShell context from the target Azure CLI token' {
+  It 'binds ARM requests to the validated Azure CLI target' {
     $setup = Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'scripts\Setup-PostDeploy.ps1')
 
     $setup | Should -Match 'Get-AzCliAccessToken'
     $setup | Should -Match 'https://management.azure.com/'
     $setup | Should -Match '-SubscriptionId \$SubscriptionId'
     $setup | Should -Match '\$managementToken\s*=\s*Get-AzCliAccessToken'
-    $setup | Should -Match '-AccessToken \$managementToken'
+    $setup | Should -Match 'Bearer \$managementToken'
+    $setup | Should -Not -Match 'Connect-AzAccount'
   }
 }
 
