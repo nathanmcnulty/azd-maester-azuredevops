@@ -183,3 +183,39 @@ Preserve both `.azure/<env>/maester-*-ownership.json` receipts until cleanup is 
 Configuration drift remains disabled: the runner isolates inherited drift input
 from the ordinary assessment. See [drift isolation and remaining gates](docs/drift-isolation.md)
 (MADO-011 and MADO-012).
+
+## Local template upgrades
+
+From the initialized project's root, run the helper from a separate trusted
+Git checkout of the reviewed target release. Both version tags must be
+available in that checkout. Use versions that match the installed source and
+the approved target. An installation without a verified source tag needs manual
+review.
+
+```powershell
+../upstream/scripts/Update-Solution.ps1 -Source ../upstream -From v0.1.0 -To v0.1.1
+```
+
+Review the proposed changes and release notes before repeating with `-Apply`.
+The helper changes local source files and preserves azd environments and their
+ownership records under `.azure/`, reports, and GitHub workflows. Review [Ownership and recovery](docs/ownership-lifecycle.md)
+before running any deployment or recovery operation.
+
+To prepare release metadata, use a full checkout of the exact approved tag
+and confirm that the version in `azure.yaml` matches the tag. Set `NOTES`
+to the release and migration guidance. Select `routine`, `permissions`,
+`configuration`, `both`, or `review` when uncertain. Review host-specific
+settings when selecting the impact, including settings outside the main Bicep
+files. Generate the asset for the existing release process.
+
+```powershell
+$env:NOTES = '<release and migration guidance>'
+python3 scripts/solution_release.py 0.1.1 (git rev-parse HEAD) review > azd-solution-update.json
+```
+
+Attach the asset to the approved release for that same tag. The generator
+describes only the previous stable tag, when one exists. It does not publish a
+release or grant approval for deployment.
+
+Keep the protected annotated-tag and source-attestation checks in the
+existing Azure DevOps template release workflow.

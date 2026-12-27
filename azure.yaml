@@ -1,6 +1,6 @@
 name: azd-maester-azuredevops
 metadata:
-  template: azd-maester-azuredevops@0.1.0
+  template: azd-maester-azuredevops@0.1.1
 infra:
   provider: bicep
   path: infra
