@@ -7,11 +7,11 @@ Describe 'Reviewed canonical component and permission evidence' {
   It 'pins the reviewed consent components and validates every vendored hash' {
     $hooks.version | Should -Be '4.6.0'
     $hooks.sourceRepository | Should -Be 'https://github.com/nathanmcnulty/azd-reference'
-    $hooks.sourceRevision | Should -Be '3d460b06a603b198772b55ee8626d4409c8efbec'
+    $hooks.sourceRevision | Should -Be '40013324a7025303a1520da5bef07761f4329caf'
     $hooks.files.Count | Should -Be 14
     $coordinator = @($lock.components | Where-Object id -eq 'graph-delegated-authentication')[0]
     $coordinator.version | Should -Be '1.3.0'
-    $coordinator.sourceRevision | Should -Be 'a62e59c6d1e0bd519f8c2c9e82c2aa76fa70d345'
+    $coordinator.sourceRevision | Should -Be '40013324a7025303a1520da5bef07761f4329caf'
     foreach ($file in @($lock.components | ForEach-Object files)) {
       (Get-FileHash -LiteralPath (Join-Path $root $file.target) -Algorithm SHA256).Hash.ToLowerInvariant() | Should -Be $file.sha256
     }
