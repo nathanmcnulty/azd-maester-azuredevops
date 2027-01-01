@@ -1,5 +1,6 @@
 {
   "manifestVersion": "1.0",
+  "baseline": "2026.09",
   "components": [
     {
       "id": "graph-delegated-authentication",
