@@ -3,7 +3,7 @@
 The runtime uses Maester 3.0.0. The existing 2.2.0 permission profile contract remains the basis of consent. Shared hooks 4.6.0 are
 vendored at the exact source revision in [the component lockfile](../azd-components.lock.json).
 The separate delegated-session coordinator 1.3.0 is pinned to Reference revision
-`a62e59c6d1e0bd519f8c2c9e82c2aa76fa70d345`. Both components have per-file lock hashes. The wizard preserves **Extended (19 read roles)** or **Minimal (8)** in the selected azd environment. Blank selects Extended. Selecting a profile does not grant permissions. Neither Extended nor
+`40013324a7025303a1520da5bef07761f4329caf`. Both components have per-file lock hashes. The wizard preserves **Extended (19 read roles)** or **Minimal (8)** in the selected azd environment. Blank selects Extended. Selecting a profile does not grant permissions. Neither Extended nor
 Minimal promises complete app-only, license, workload or test coverage.
 
 `INCLUDE_MAIL_SEND` and `INCLUDE_REPORT_SETTINGS_WRITE` are independent,
